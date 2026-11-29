@@ -1,4 +1,4 @@
-.TH GIT-BRANCH 1 "2026-11-25" "git-branch 2026.11.25.2" "User Commands"
+.TH GIT-BRANCH 1 "2026-11-30" "git-branch 2026.11.30.1" "User Commands"
 .SH NAME
 git-branch \- Manage Git branch lifecycles (batch deletion and single addition)
 
@@ -36,7 +36,7 @@ git-branch \- Manage Git branch lifecycles (batch deletion and single addition)
 .SH DESCRIPTION
 Git 저장소에서 로컬 및 원격(\fIorigin\fR) 브랜치를 일괄 삭제(\fBdelete\fR)하거나 안전하게 신규 브랜치를 단일 추가(\fBadd\fR)하는 브랜치 라이프사이클 관리 CLI 도구입니다.
 
-보안 원칙에 따라 스크립트 자체는 일반 사용자 권한으로 실행되어야 하며(외부 \fBsudo\fR 직접 실행 차단), 핵심 보호 브랜치(\fImain\fR, \fImaster\fR, \fIdevelop\fR, \fIrelease\fR, \fIstaging\fR, \fIproduction\fR)는 삭제 대상에서 원천 차단됩니다. 또한 현재 체크아웃된 브랜치(\fIHEAD\fR)가 삭제 대상에 포함된 경우, 저장소의 기본 브랜치(\fIdevelop\fR 또는 \fImain\fR)로 자동 전환한 후 안전하게 삭제합니다.
+보안 원칙에 따라 스크립트 자체는 일반 사용자 권한으로 실행되어야 하며(외부 \fBsudo\fR 직접 실행 차단), 원격 저장소(GitHub/GitLab API 및 원격 서버 정책)의 보호 브랜치(Protected Branch) 설정에 따라 \fBboth\fR/\fBremote\fR 삭제 대상에서 자동 보호됩니다. 또한 현재 체크아웃된 브랜치(\fIHEAD\fR)가 삭제 대상에 포함된 경우, 저장소의 기본 브랜치(\fIdevelop\fR 또는 \fImain\fR)로 자동 전환한 후 안전하게 삭제합니다.
 
 .SH SUBCOMMANDS
 .TP

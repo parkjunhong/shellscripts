@@ -10,7 +10,7 @@
 #   2. 시스템 전역: utils/scriptctl/scriptctl install --script ./git-branch --target global
 # ==============================================================================
 
-readonly SCRIPT_FILE_VERSION="2026.11.25.2"
+readonly SCRIPT_FILE_VERSION="2026.11.30.1"
 
 set -Eeuo pipefail
 
@@ -50,8 +50,74 @@ OPT_DRY_RUN=false
 OPT_FROM=""
 OPT_PUSH=true
 
-# 보호 브랜치 목록 (어떠한 경우에도 삭제 불가)
-PROTECTED_BRANCHES=("main" "master" "develop" "release" "staging" "production")
+# 원격 저장소에서 조회한 보호 브랜치 목록/패턴 및 조회 상태
+REMOTE_PROTECTED_PATTERNS=()
+REMOTE_PROTECTION_SOURCE="none"
+REMOTE_PROTECTION_NOTE=""
+
+# 진행 스피너 상태 변수
+SPINNER_PID=""
+SPINNER_LABEL=""
+SPINNER_START_TS=0
+
+##
+# 백그라운드 스피너 안전 종료 (EXIT / INT / TERM 트랩용)
+##
+cleanup_spinner() {
+  if [[ -n "${SPINNER_PID:-}" ]]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=""
+    if [[ -t 2 ]]; then
+      printf "\r\033[K" >&2
+    fi
+  fi
+}
+
+trap cleanup_spinner EXIT INT TERM
+
+##
+# 장시간 작업 진행 스피너 시작 (stderr TTY 연결 시에만 출력)
+#
+# @param $1 {string} 작업 라벨
+##
+start_step_spinner() {
+  local label="$1"
+  SPINNER_LABEL="$label"
+  SPINNER_START_TS="$(date +%s)"
+  if [[ -t 2 ]]; then
+    (
+      local -a frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+      local idx=0
+      local elapsed=0
+      while true; do
+        elapsed=$(( $(date +%s) - SPINNER_START_TS ))
+        printf "\r\033[K  \033[36m%s\033[0m %s: \033[2m진행 중... (%ds)\033[0m" "${frames[$idx]}" "$label" "$elapsed" >&2
+        idx=$(( (idx + 1) % ${#frames[@]} ))
+        sleep 0.15
+      done
+    ) &
+    SPINNER_PID=$!
+  fi
+}
+
+##
+# 장시간 작업 진행 스피너 종료
+#
+# @param $1 {string} 완료 상태 메시지 (기본값: 완료)
+##
+stop_step_spinner() {
+  local result_text="${1:-완료}"
+  if [[ -n "${SPINNER_PID:-}" ]]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=""
+  fi
+  if [[ -t 2 ]]; then
+    local elapsed=$(( $(date +%s) - SPINNER_START_TS ))
+    printf "\r\033[K  ✓ %s: %s (%ds)\n" "$SPINNER_LABEL" "$result_text" "$elapsed" >&2
+  fi
+}
 
 ##
 # 보안 정책 검증: 스크립트 자체의 sudo 또는 root 직접 실행 차단
@@ -94,15 +160,156 @@ get_default_branch() {
 }
 
 ##
-# 보호 브랜치 여부 검사
+# 원격 URL에서 호스트와 저장소 경로(owner/repo) 추출
+#
+# @param $1 {string} 원격 저장소 URL
+# @return stdout: "<host>\t<repo_path>", 0: 성공, 1: 파싱 불가
+##
+parse_remote_repo_info() {
+  local remote_url="$1"
+  local host=""
+  local repo_path=""
+
+  if [[ "$remote_url" =~ ^https?://([^/@]+@)?([^/:]+)(:[0-9]+)?/(.+)$ ]]; then
+    host="${BASH_REMATCH[2]}"
+    repo_path="${BASH_REMATCH[4]}"
+  elif [[ "$remote_url" =~ ^ssh://([^/@]+@)?([^/:]+)(:[0-9]+)?/(.+)$ ]]; then
+    host="${BASH_REMATCH[2]}"
+    repo_path="${BASH_REMATCH[4]}"
+  elif [[ "$remote_url" =~ ^([^/@]+@)?([^:]+):(.+)$ ]]; then
+    host="${BASH_REMATCH[2]}"
+    repo_path="${BASH_REMATCH[3]}"
+  else
+    return 1
+  fi
+
+  repo_path="${repo_path%.git}"
+  repo_path="${repo_path#/}"
+  repo_path="${repo_path%/}"
+
+  if [[ -z "$host" || -z "$repo_path" ]]; then
+    return 1
+  fi
+
+  printf "%s\t%s\n" "$host" "$repo_path"
+  return 0
+}
+
+##
+# 원격 저장소의 보호 브랜치(Protected Branch) 설정 조회
+#
+# @return 0 (항상 정상 반환, 조회 상태는 REMOTE_PROTECTION_SOURCE에 기록)
+##
+fetch_remote_protected_branches() {
+  REMOTE_PROTECTED_PATTERNS=()
+  REMOTE_PROTECTION_SOURCE="none"
+  REMOTE_PROTECTION_NOTE=""
+
+  if [[ "$OPT_SCOPE" == "local" ]]; then
+    REMOTE_PROTECTION_SOURCE="local-only"
+    return 0
+  fi
+
+  local remote_url=""
+  remote_url="$(git remote get-url "$OPT_REMOTE" 2>/dev/null || echo '')"
+  if [[ -z "$remote_url" ]]; then
+    REMOTE_PROTECTION_SOURCE="unavailable"
+    REMOTE_PROTECTION_NOTE="원격 저장소 '${OPT_REMOTE}' URL을 찾을 수 없음"
+    return 0
+  fi
+
+  local repo_info=""
+  if ! repo_info="$(parse_remote_repo_info "$remote_url")"; then
+    REMOTE_PROTECTION_SOURCE="unsupported"
+    REMOTE_PROTECTION_NOTE="원격 URL 형식 미지원"
+    return 0
+  fi
+
+  local repo_host="${repo_info%%$'\t'*}"
+  local repo_path="${repo_info#*$'\t'}"
+
+  if [[ "$repo_host" == *"github"* ]]; then
+    if ! command -v gh >/dev/null 2>&1; then
+      REMOTE_PROTECTION_SOURCE="unavailable"
+      REMOTE_PROTECTION_NOTE="'gh' CLI 미설치"
+      return 0
+    fi
+    if ! GH_HOST="$repo_host" gh auth status >/dev/null 2>&1; then
+      REMOTE_PROTECTION_SOURCE="unavailable"
+      REMOTE_PROTECTION_NOTE="'gh' CLI 미인증"
+      return 0
+    fi
+
+    start_step_spinner "원격 보호 브랜치 설정 조회 중 (GitHub: ${repo_path})"
+    local gh_out=""
+    if gh_out="$(GH_HOST="$repo_host" gh api "repos/${repo_path}/branches?protected=true&per_page=100" --paginate --jq '.[].name' 2>/dev/null)"; then
+      while IFS= read -r pb; do
+        [[ -n "$pb" ]] && REMOTE_PROTECTED_PATTERNS+=("$pb")
+      done <<< "$gh_out"
+      REMOTE_PROTECTION_SOURCE="github"
+      stop_step_spinner "원격 보호 브랜치 ${#REMOTE_PROTECTED_PATTERNS[@]}개 확인"
+    else
+      REMOTE_PROTECTION_SOURCE="unavailable"
+      REMOTE_PROTECTION_NOTE="GitHub API 조회 실패"
+      stop_step_spinner "조회 실패 (삭제 시 원격 서버 정책에 따름)"
+    fi
+    return 0
+  fi
+
+  if [[ "$repo_host" == *"gitlab"* ]]; then
+    if ! command -v glab >/dev/null 2>&1; then
+      REMOTE_PROTECTION_SOURCE="unavailable"
+      REMOTE_PROTECTION_NOTE="'glab' CLI 미설치"
+      return 0
+    fi
+    if ! GITLAB_HOST="$repo_host" glab auth status >/dev/null 2>&1; then
+      REMOTE_PROTECTION_SOURCE="unavailable"
+      REMOTE_PROTECTION_NOTE="'glab' CLI 미인증"
+      return 0
+    fi
+
+    local encoded_path="${repo_path//\//%2F}"
+    start_step_spinner "원격 보호 브랜치 설정 조회 중 (GitLab: ${repo_path})"
+    local glab_out=""
+    if glab_out="$(GITLAB_HOST="$repo_host" glab api "projects/${encoded_path}/protected_branches?per_page=100" 2>/dev/null)"; then
+      local parsed_names=""
+      if command -v jq >/dev/null 2>&1; then
+        parsed_names="$(printf "%s" "$glab_out" | jq -r '.[].name // empty' 2>/dev/null || echo '')"
+      else
+        parsed_names="$(printf "%s" "$glab_out" | grep -oE '"name":"[^"]+"' | sed -E 's/^"name":"([^"]+)"$/\1/' || echo '')"
+      fi
+      while IFS= read -r pb; do
+        [[ -n "$pb" ]] && REMOTE_PROTECTED_PATTERNS+=("$pb")
+      done <<< "$parsed_names"
+      REMOTE_PROTECTION_SOURCE="gitlab"
+      stop_step_spinner "원격 보호 브랜치 ${#REMOTE_PROTECTED_PATTERNS[@]}개 확인"
+    else
+      REMOTE_PROTECTION_SOURCE="unavailable"
+      REMOTE_PROTECTION_NOTE="GitLab API 조회 실패"
+      stop_step_spinner "조회 실패 (삭제 시 원격 서버 정책에 따름)"
+    fi
+    return 0
+  fi
+
+  REMOTE_PROTECTION_SOURCE="unsupported"
+  REMOTE_PROTECTION_NOTE="지원되지 않는 원격 호스트(${repo_host})"
+  return 0
+}
+
+##
+# 원격 보호 브랜치 여부 검사 (글롭 패턴 매칭 지원)
 #
 # @param $1 {string} 브랜치명
-# @return 0 (보호 브랜치임), 1 (일반 브랜치임)
+# @return 0 (원격 보호 브랜치임), 1 (일반 브랜치임)
 ##
 is_protected_branch() {
   local target="$1"
-  for pb in "${PROTECTED_BRANCHES[@]}"; do
-    if [[ "$target" == "$pb" ]]; then
+  (( ${#REMOTE_PROTECTED_PATTERNS[@]} == 0 )) && return 1
+
+  local pb
+  for pb in "${REMOTE_PROTECTED_PATTERNS[@]}"; do
+    # shellcheck disable=SC2053
+    if [[ "$target" == $pb ]]; then
       return 0
     fi
   done
@@ -127,7 +334,7 @@ show_help() {
   브랜치 라이프사이클 관리 CLI 도구입니다.
 
 서브커맨드:
-  delete                 로컬 및 원격 브랜치 일괄 삭제 (보호 브랜치 자동 보호)
+  delete                 로컬 및 원격 브랜치 일괄 삭제 (원격 저장소 보호 브랜치 설정 준수)
                          현재 체크아웃된 브랜치 삭제 시 기본 브랜치로 자동 전환 후 삭제
   add                    신규 브랜치 단일 생성 및 원격 자동 푸시
 
@@ -393,11 +600,29 @@ run_delete_command() {
     fi
   fi
 
+  # 원격 저장소 보호 브랜치 설정 조회
+  fetch_remote_protected_branches
+
   echo "$SEPARATOR_LINE"
   echo -e "${CLR_BOLD}🌿 [git-branch delete] 브랜치 일괄 삭제 및 정리${CLR_RESET}"
   echo "$SEPARATOR_LINE"
   echo -e "  - 삭제 대상 범위   : ${CLR_CYAN}${OPT_SCOPE^^}${CLR_RESET} (local: 로컬, remote: 원격, both: 로컬+원격)"
   echo -e "  - 원격 저장소 명   : ${CLR_BOLD}${OPT_REMOTE}${CLR_RESET}"
+  case "$REMOTE_PROTECTION_SOURCE" in
+    github|gitlab)
+      if (( ${#REMOTE_PROTECTED_PATTERNS[@]} > 0 )); then
+        echo -e "  - 원격 보호 브랜치 : ${CLR_YELLOW}${REMOTE_PROTECTED_PATTERNS[*]}${CLR_RESET} (${REMOTE_PROTECTION_SOURCE} 설정 기준)"
+      else
+        echo -e "  - 원격 보호 브랜치 : ${CLR_GRAY}없음 (${REMOTE_PROTECTION_SOURCE} 설정 기준)${CLR_RESET}"
+      fi
+      ;;
+    local-only)
+      echo -e "  - 원격 보호 브랜치 : ${CLR_GRAY}검사 생략 (--scope local)${CLR_RESET}"
+      ;;
+    *)
+      echo -e "  - 원격 보호 브랜치 : ${CLR_GRAY}사전 조회 불가 (${REMOTE_PROTECTION_NOTE:-원격 서버 정책에 따름})${CLR_RESET}"
+      ;;
+  esac
   echo -e "  - 현재 작업 브랜치 : ${CLR_BOLD}${current_branch}${CLR_RESET}"
   echo -e "  - 기본 전환 브랜치 : ${CLR_GREEN}${default_branch}${CLR_RESET}"
   if [[ -n "$OPT_BRANCH" ]]; then
@@ -486,10 +711,10 @@ run_delete_command() {
   fi
 
   for b in "${unique_targets[@]}"; do
-    # 2-1. 보호 브랜치 필터링
-    if is_protected_branch "$b"; then
-      echo -e "   ${CLR_YELLOW}🛡️  [보호 브랜치] '${b}' 은(는) 핵심 보호 브랜치이므로 삭제 대상에서 제외합니다.${CLR_RESET}"
-      skipped_list+=("${b} (보호 브랜치)")
+    # 2-1. 원격 보호 브랜치 필터링 (--scope local이 아닌 경우 원격 저장소 보호 설정 적용)
+    if [[ "$OPT_SCOPE" != "local" ]] && is_protected_branch "$b"; then
+      echo -e "   ${CLR_YELLOW}🛡️  [원격 보호 브랜치] '${b}' 은(는) 원격 저장소('${OPT_REMOTE}') 보호 설정에 의해 삭제 대상에서 제외합니다.${CLR_RESET}"
+      skipped_list+=("${b} (원격 보호 브랜치)")
       continue
     fi
 
@@ -621,11 +846,18 @@ run_delete_command() {
   if (( ${#remote_del_list[@]} > 0 )); then
     echo -e "\n  [원격 브랜치 삭제 (원격: ${OPT_REMOTE})]:"
     for b in "${remote_del_list[@]}"; do
-      if git push "$OPT_REMOTE" --delete "$b" >/dev/null 2>&1; then
+      local remote_del_err=""
+      if remote_del_err="$(git push "$OPT_REMOTE" --delete "$b" 2>&1)"; then
         echo -e "   ${CLR_GREEN}✅ [원격 삭제 완료] '${OPT_REMOTE}/${b}'${CLR_RESET}"
         remote_success_count=$((remote_success_count + 1))
       else
-        echo -e "   ${CLR_RED}❌ [원격 삭제 실패] '${OPT_REMOTE}/${b}' 삭제 실패 (권한 또는 원격 상태 확인 필요)${CLR_RESET}" >&2
+        if echo "$remote_del_err" | grep -qiE "protected branch|GH006|not allowed to delete|pre-receive hook|default branch|cannot delete.*default"; then
+          echo -e "   ${CLR_YELLOW}🛡️  [원격 보호 거부] '${OPT_REMOTE}/${b}' 은(는) 원격 저장소의 보호 브랜치 설정으로 인해 삭제가 거부되었습니다.${CLR_RESET}" >&2
+        else
+          local first_err=""
+          first_err="$(echo "$remote_del_err" | grep -m1 -E "error:|fatal:|remote:" || echo "$remote_del_err" | head -n 1)"
+          echo -e "   ${CLR_RED}❌ [원격 삭제 실패] '${OPT_REMOTE}/${b}' 삭제 실패 (${first_err:-권한 또는 원격 상태 확인 필요})${CLR_RESET}" >&2
+        fi
         remote_fail_count=$((remote_fail_count + 1))
       fi
     done
