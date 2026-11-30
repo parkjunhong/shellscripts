@@ -40,6 +40,11 @@
 env/
 ├── README.md                                               # 환경 프로비저닝 카테고리 종합 안내 (본 문서)
 ├── sciectl/
+│   ├── man/
+│   │   ├── man1/
+│   │   │   └── sciectl.1                                   # sciectl CLI 매뉴얼 페이지 (섹션 1)
+│   │   └── man5/
+│   │       └── sciectl-catalog.5                           # sciectl 카탈로그 포맷 매뉴얼 페이지 (섹션 5)
 │   ├── sciectl                                             # 통합 환경 및 패키지 프로비저닝 CLI 도구
 │   ├── sciectl.completion                                  # Bash 자동완성 스크립트 (Long Option 전용)
 │   └── README.md                                           # sciectl 상세 사용 설명서
@@ -88,27 +93,18 @@ env/
 
 ### 1. 신규 환경에서 원격 다운로드 및 초기 등록 절차
 
-저장소 전체를 Clone하지 않은 신규 서버 환경에서는 아래 코드 스니펫을 복사하여 한 번에 실행하면 `scriptctl`과 `sciectl`(및 각각의 Bash 자동완성)이 시스템에 자동으로 등록됩니다.
+저장소 전체를 Clone하지 않은 신규 서버 환경에서는 아래 코드 스니펫을 복사하여 한 번에 실행하면 `sciectl`(및 Bash 자동완성, `man` 페이지)이 시스템에 자동으로 등록됩니다.
 
 ```bash
 download_dir="/tmp/sciectl-init"
 mkdir -p "${download_dir}"
 
-# 1) shellscripts/utils/scriptctl 파일 및 자동완성 다운로드
-curl -sfLo "${download_dir}/scriptctl" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/utils/scriptctl/scriptctl
-curl -sfLo "${download_dir}/scriptctl.completion" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/utils/scriptctl/scriptctl.completion
-chmod +x "${download_dir}/scriptctl"
-
-# 2) 다운로드 받은 scriptctl 파일이 자신을 시스템에 등록
-"${download_dir}/scriptctl" install --script "${download_dir}/scriptctl" --force
-
-# 3) shellscripts/env/sciectl/sciectl 파일 및 자동완성 다운로드
+# 1) sciectl 다운로드 및 실행 권한 부여
 curl -sfLo "${download_dir}/sciectl" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/sciectl
-curl -sfLo "${download_dir}/sciectl.completion" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/sciectl.completion
 chmod +x "${download_dir}/sciectl"
 
-# 4) 다운로드한 sciectl 파일을 시스템에 등록 및 임시 디렉토리 정리
-"$HOME/bin/scriptctl" install --script "${download_dir}/sciectl" --force
+# 2) sciectl 자체 명령으로 본체, Bash 자동완성, man 페이지(man1, man5) 일괄 설치 및 임시 디렉토리 정리
+"${download_dir}/sciectl" install --tool env/sciectl --yes --force --no-update
 rm -rf "${download_dir}"
 ```
 
