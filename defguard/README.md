@@ -21,7 +21,13 @@ Docker 기반 Defguard VPN 인프라의 운영 상태 점검 및 관리를 지�
 ```
 
 ## 🛠️ 공통 설치 안내
+
+`sciectl` 도구를 사용하여 원격 저장소 `clone` 없이 개인 환경(`~/bin`) 또는 시스템 전역 경로(`/usr/local/bin`)에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
+
 ```bash
-# 개인 환경 설치 예시
-../utils/scriptctl/scriptctl install --script ./defguard-versions/defguard-versions --target local
+# 개인 환경 설치 (~/bin, 사용자 자동완성 등록)
+sciectl install --tool defguard/defguard-versions --target local
+
+# 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
+sciectl install --tool defguard/defguard-versions --target global
 ```

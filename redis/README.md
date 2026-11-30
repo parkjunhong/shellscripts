@@ -27,12 +27,12 @@ redis/
 
 ## 🛠️ 공통 설치 안내
 
-저장소의 `utils/scriptctl` 도구를 사용하여 개인 환경(`~/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
+`sciectl` 도구를 사용하여 원격 저장소 `clone` 없이 개인 환경(`~/bin`) 또는 시스템 전역 경로(`/usr/local/bin`)에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
 # 개인 환경 설치 (~/bin, 사용자 자동완성 등록)
-../utils/scriptctl/scriptctl install --script ./redis-search/redis-search --target local
+sciectl install --tool redis/redis-search --target local
 
 # 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
-../utils/scriptctl/scriptctl install --script ./redis-search/redis-search --target global
+sciectl install --tool redis/redis-search --target global
 ```

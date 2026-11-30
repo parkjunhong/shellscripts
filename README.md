@@ -24,20 +24,24 @@
 
 ---
 
-## 🚀 도구 및 Bash 자동완성 설치 (`scriptctl`)
+## 🚀 도구 및 Bash 자동완성 설치 (`sciectl` / `scriptctl`)
 
-본 저장소의 모든 스크립트와 Bash 자동완성(`.completion`)은 저장소 내장 설치 관리자인 [**`scriptctl`**](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/utils/scriptctl/README.md)을 통해 설치하는 것을 기본 원칙으로 합니다.
-
-`scriptctl`은 실행 스크립트를 지정된 경로에 설치함과 동시에, 최신 리눅스 표준 자동완성 디렉토리인 `/usr/share/bash-completion/completions/<스크립트명>`(또는 사용자 환경)에 자동완성 규칙을 자동으로 등록합니다.
+본 저장소의 모든 스크립트, Bash 자동완성(`.completion`) 및 `man` 매뉴얼 페이지는 통합 프로비저닝 도구인 [**`sciectl`**](env/sciectl/README.md)을 통해 원격 저장소 `clone` 없이 간편하게 설치·업데이트·관리하는 것을 기본 원칙으로 합니다.
 
 ```bash
-# scriptctl 실행 권한 부여
-chmod +x utils/scriptctl/scriptctl
+# 1. 개별 도구 설치 (개인 환경 ~/bin, 기본값)
+sciectl install --tool <카테고리>/<도구명> --target local
 
-# 1. 개인 환경 설치 (~/bin 및 사용자 자동완성 등록)
-./utils/scriptctl/scriptctl install --script <카테고리>/<도구명>/<도구명> --target local
+# 2. 개별 도구 설치 (시스템 전역 /usr/local/bin)
+sciectl install --tool <카테고리>/<도구명> --target global
 
-# 2. 시스템 전역 설치 (/usr/local/bin 및 /usr/share/bash-completion/completions/ 등록)
-# ※ 주의: scriptctl 자체의 권한 상승 차단을 위해 명령어 앞에 sudo를 붙이지 않습니다.
-./utils/scriptctl/scriptctl install --script <카테고리>/<도구명>/<도구명> --target global
+# 3. 카탈로그 단위 일괄 설치 (예: default-server, docker, git 등)
+sciectl install --catalog <카탈로그ID>
 ```
+
+> [!NOTE]
+> 저장소를 로컬에 `clone`하여 스크립트를 직접 개발·수정하는 경우에는 로컬 등록 도구인 [**`scriptctl`**](utils/scriptctl/README.md)을 사용할 수 있습니다.
+> ```bash
+> chmod +x utils/scriptctl/scriptctl
+> ./utils/scriptctl/scriptctl install --script <카테고리>/<도구명>/<도구명> --target local
+> ```

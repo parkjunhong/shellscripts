@@ -142,7 +142,30 @@ sciectl remove --ssh-key ymtech-internal --yes
 
 ## 💻 설치 안내
 
-저장소의 `utils/scriptctl` 도구를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트와 `man` 매뉴얼 페이지도 시스템 표준 경로에 자동으로 등록됩니다.
+### 1. 신규 환경에서 원격 다운로드 및 초기 등록 (권장)
+저장소 전체를 `clone`하지 않은 환경에서는 아래 명령으로 `sciectl` 본체, Bash 자동완성(`.completion`) 및 `man` 매뉴얼 페이지(`man1`, `man5`)를 한 번에 설치할 수 있습니다.
+
+```bash
+download_dir="/tmp/sciectl-init"
+mkdir -p "${download_dir}"
+
+# 1) sciectl 다운로드 및 실행 권한 부여
+curl -sfLo "${download_dir}/sciectl" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/sciectl
+chmod +x "${download_dir}/sciectl"
+
+# 2) sciectl 자체 명령으로 본체, Bash 자동완성, man 페이지 일괄 설치 및 임시 디렉토리 정리
+"${download_dir}/sciectl" install --tool env/sciectl --yes --force --no-update
+rm -rf "${download_dir}"
+```
+
+이미 `sciectl`이 설치되어 있다면 아래 명령으로 최신 버전으로 업데이트할 수 있습니다.
+
+```bash
+sciectl update --tool env/sciectl
+```
+
+### 2. 로컬 저장소(`shellscripts`) Clone 환경에서의 설치 (개발용)
+저장소가 로컬에 `clone`되어 있는 경우, `utils/scriptctl` 도구를 사용하여 직접 설치할 수 있습니다.
 
 ```bash
 # 개인 환경 설치 (~/bin, 사용자 자동완성 및 ~/.local/share/man 등록)
