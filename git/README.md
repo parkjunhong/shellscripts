@@ -36,34 +36,34 @@ shellscripts/git/
 ## 🛠️ 기능별 도구 색인
 
 ### 1. 🌿 브랜치 및 저장소 라이프사이클 (Branch & Repository)
-| 도구 이름 (Canonical Name) | 주요 역할 및 설명 | 바로가기 |
-| :--- | :--- | :---: |
-| **`git-init`** | 기존 폴더를 Git 초기화하고 원격 브랜치 연결 후 신규 또는 히스토리 병합 푸시 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-init/README.md) |
-| **`git-branch`** | 로컬 및 원격 브랜치 일괄 삭제(delete) 및 신규 단일 브랜치 안전 추가(add) | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-branch/README.md) |
-| **`git-branch-cmd`** | 다중 저장소 브랜치 복제·삭제·검색 및 GitHub(`gh`)/GitLab(`glab`) 보호 브랜치 설정 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-branch-cmd/README.md) |
-| **`git-merge`** | 타겟 브랜치로 최신화(Pull) &rarr; 병합(Merge) &rarr; 반영(Push) &rarr; 복귀(Checkout) 자동화 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-merge/README.md) |
-| **`git-ff-sync`** | 원격 소스 브랜치를 대상 브랜치로 Fast-Forward 전진 병합 및 푸시 선형 동기화 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-ff-sync/README.md) |
-| **`git-mrq`** | 플랫폼별 CLI(gh/glab/git)를 활용한 원격 Merge/Pull Request 생성 및 푸시 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-mrq/README.md) |
-| **`git-pull`** | 현재 또는 지정 브랜치 최신화(Pull) 후 원래 작업 브랜치로 안전 자동 복귀 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-pull/README.md) |
-| **`git-getpr`** | 전체 복제 없이 Sparse-Checkout을 활용하여 특정 파일/디렉토리만 고속 다운로드 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-getpr/README.md) |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **git-init** | [`git-init/`](git-init/git-init) | 기존 폴더를 Git 초기화하고 원격 브랜치 연결 후 신규 또는 히스토리 병합 푸시 | ✅ 지원 | [상세보기](git-init/README.md) |
+| **git-branch** | [`git-branch/`](git-branch/git-branch) | 로컬 및 원격 브랜치 일괄 삭제(delete) 및 신규 단일 브랜치 안전 추가(add) | ✅ 지원 | [상세보기](git-branch/README.md) |
+| **git-branch-cmd** | [`git-branch-cmd/`](git-branch-cmd/git-branch-cmd) | 다중 저장소 브랜치 복제·삭제·검색 및 GitHub(`gh`)/GitLab(`glab`) 보호 브랜치 설정 | ✅ 지원 | [상세보기](git-branch-cmd/README.md) |
+| **git-merge** | [`git-merge/`](git-merge/git-merge) | 타겟 브랜치로 최신화(Pull) &rarr; 병합(Merge) &rarr; 반영(Push) &rarr; 복귀(Checkout) 자동화 | ✅ 지원 | [상세보기](git-merge/README.md) |
+| **git-ff-sync** | [`git-ff-sync/`](git-ff-sync/git-ff-sync) | 원격 소스 브랜치를 대상 브랜치로 Fast-Forward 전진 병합 및 푸시 선형 동기화 | ✅ 지원 | [상세보기](git-ff-sync/README.md) |
+| **git-mrq** | [`git-mrq/`](git-mrq/git-mrq) | 플랫폼별 CLI(gh/glab/git)를 활용한 원격 Merge/Pull Request 생성 및 푸시 | ✅ 지원 | [상세보기](git-mrq/README.md) |
+| **git-pull** | [`git-pull/`](git-pull/git-pull) | 현재 또는 지정 브랜치 최신화(Pull) 후 원래 작업 브랜치로 안전 자동 복귀 | ✅ 지원 | [상세보기](git-pull/README.md) |
+| **git-getpr** | [`git-getpr/`](git-getpr/git-getpr) | 전체 복제 없이 Sparse-Checkout을 활용하여 특정 파일/디렉토리만 고속 다운로드 | ✅ 지원 | [상세보기](git-getpr/README.md) |
 
 ### 2. 📦 커밋, 태그 및 설정 관리 (Commit, Tag & Config)
-| 도구 이름 (Canonical Name) | 주요 역할 및 설명 | 바로가기 |
-| :--- | :--- | :---: |
-| **`git-commit`** | 커밋+푸시(`push`), 커밋 취소(`cancel`), 언스테이징(`unstaged`), 롤백(`rollback`) 통합 관리 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-commit/README.md) |
-| **`git-tags`** | 표준 명명 규칙(`<prefix>-<type>-<YYYYMMDD>`) 기반 Annotated Tag 일괄 생성 및 푸시 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-tags/README.md) |
-| **`git-config`** | 현재 저장소의 로컬 사용자 이름(`user.name`)과 이메일(`user.email`) 설정 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-config/README.md) |
-| **`git-modify`** | 다중 저장소 원격 URL(`remote.origin.url`) 및 사용자 정보(`userinfo`) 일괄 변경 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-modify/README.md) |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **git-commit** | [`git-commit/`](git-commit/git-commit) | 커밋+푸시(`push`), 커밋 취소(`cancel`), 언스테이징(`unstaged`), 롤백(`rollback`) 통합 관리 | ✅ 지원 | [상세보기](git-commit/README.md) |
+| **git-tags** | [`git-tags/`](git-tags/git-tags) | 표준 명명 규칙(`<prefix>-<type>-<YYYYMMDD>`) 기반 Annotated Tag 일괄 생성 및 푸시 | ✅ 지원 | [상세보기](git-tags/README.md) |
+| **git-config** | [`git-config/`](git-config/git-config) | 현재 저장소의 로컬 사용자 이름(`user.name`)과 이메일(`user.email`) 설정 | ❌ 미지원 | [상세보기](git-config/README.md) |
+| **git-modify** | [`git-modify/`](git-modify/git-modify) | 다중 저장소 원격 URL(`remote.origin.url`) 및 사용자 정보(`userinfo`) 일괄 변경 | ✅ 지원 | [상세보기](git-modify/README.md) |
 
 ### 3. 🔄 다중 저장소 일괄 배치 작업 (Multi-Repo Batch Operations)
-| 도구 이름 (Canonical Name) | 주요 역할 및 설명 | 바로가기 |
-| :--- | :--- | :---: |
-| **`git-status-all`** | 지정한 디렉토리 하위의 모든 Git 프로젝트 변경 상태(`git status`) 일괄 점검 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-status-all/README.md) |
-| **`git-log-all`** | 지정한 디렉토리 하위의 모든 Git 프로젝트 커밋 히스토리(`git log`) 일괄 출력 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-log-all/README.md) |
-| **`git-pull-all`** | 지정한 디렉토리 하위의 모든 Git 프로젝트 최신 변경사항(`git pull`) 일괄 동기화 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-pull-all/README.md) |
-| **`git-push-all`** | 다중 Git 프로젝트를 순회하며 일괄 `add + commit + push` 및 브랜치 병합 수행 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-push-all/README.md) |
-| **`git-push-after-sync`** | 원본 파일을 Git 저장소로 동기화 후 자동 커밋/푸시, 실패 시 원자적 자동 롤백 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-push-after-sync/README.md) |
-| **`git-log-abbr`** | 현재 저장소의 커밋 로그를 축약 해시 기반 한 줄 요약(`--oneline`)으로 간결하게 출력 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/git/git-log-abbr/README.md) |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **git-status-all** | [`git-status-all/`](git-status-all/git-status-all) | 지정한 디렉토리 하위의 모든 Git 프로젝트 변경 상태(`git status`) 일괄 점검 | ❌ 미지원 | [상세보기](git-status-all/README.md) |
+| **git-log-all** | [`git-log-all/`](git-log-all/git-log-all) | 지정한 디렉토리 하위의 모든 Git 프로젝트 커밋 히스토리(`git log`) 일괄 출력 | ❌ 미지원 | [상세보기](git-log-all/README.md) |
+| **git-pull-all** | [`git-pull-all/`](git-pull-all/git-pull-all) | 지정한 디렉토리 하위의 모든 Git 프로젝트 최신 변경사항(`git pull`) 일괄 동기화 | ❌ 미지원 | [상세보기](git-pull-all/README.md) |
+| **git-push-all** | [`git-push-all/`](git-push-all/git-push-all) | 다중 Git 프로젝트를 순회하며 일괄 `add + commit + push` 및 브랜치 병합 수행 | ❌ 미지원 | [상세보기](git-push-all/README.md) |
+| **git-push-after-sync** | [`git-push-after-sync/`](git-push-after-sync/git-push-after-sync) | 원본 파일을 Git 저장소로 동기화 후 자동 커밋/푸시, 실패 시 원자적 자동 롤백 | ✅ 지원 | [상세보기](git-push-after-sync/README.md) |
+| **git-log-abbr** | [`git-log-abbr/`](git-log-abbr/git-log-abbr) | 현재 저장소의 커밋 로그를 축약 해시 기반 한 줄 요약(`--oneline`)으로 간결하게 출력 | ✅ 지원 | [상세보기](git-log-abbr/README.md) |
 
 ---
 

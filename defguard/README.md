@@ -2,10 +2,10 @@
 
 Docker 기반 Defguard VPN 인프라의 운영 상태 점검 및 관리를 지원하는 CLI 도구 모음입니다.
 
-## 📦 제공 도구 목록
-| 도구명 | 설명 | 바로가기 |
-| :--- | :--- | :--- |
-| `defguard-versions` | Docker 기반 Defguard VPN 스택(Core, Gateway, Proxy, PostgreSQL) 상태 및 버전 점검 | [README](./defguard-versions/README.md) |
+## 🛠️ 제공 도구 목록
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **defguard-versions** | [`defguard-versions/`](defguard-versions/defguard-versions) | Docker 기반 Defguard VPN 스택(Core, Gateway, Proxy, PostgreSQL) 상태 및 버전 점검 | ✅ 지원 | [상세보기](defguard-versions/README.md) |
 
 ## 📂 디렉토리 구조
 ```text

@@ -8,9 +8,9 @@ Nginx 웹 서버의 설정 관리, 가상 호스트 옵션 제어, 성능 최적
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 매뉴얼 (`man`) | 개별 문서 |
-| :--- | :--- | :--- | :---: | :---: | :---: |
-| **ngxconf-ctl** | [`ngxconf-ctl/`](ngxconf-ctl/ngxconf-ctl) | Nginx 버전 감지 기반 가상 호스트 설정 파일(`*.conf`)의 HTTP/2 활성화/비활성화 제어 CLI | ✅ 지원 | [ngxconf-ctl(1)](ngxconf-ctl/man/man1/ngxconf-ctl.1) | [상세보기](ngxconf-ctl/README.md) |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **ngxconf-ctl** | [`ngxconf-ctl/`](ngxconf-ctl/ngxconf-ctl) | Nginx 버전 감지 기반 가상 호스트 설정 파일(`*.conf`)의 HTTP/2 활성화/비활성화 제어 CLI | ✅ 지원 | [상세보기](ngxconf-ctl/README.md) |
 
 ---
 

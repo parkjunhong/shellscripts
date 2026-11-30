@@ -6,11 +6,11 @@ Java 환경 변수(`JAVA_HOME`) 설정, 버전 전환 및 링크 관리 유틸�
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | 지원 OS | 설명 | 지원 기능 |
-| :--- | :---: | :--- | :--- |
-| [`update-java-config`](./update-java-config/README.md) | **Linux** | Linux Java 버전 전환 및 `~/.java_env` 생성 도구 | `update-alternatives` 연동, 물리 경로 역추적, 환경 파일 생성 |
-| [`mac-update-java-config`](./mac-update-java-config/README.md) | **macOS** | macOS `jenv` 기반 Java 버전 전환 도구 | `jenv` 등록 버전 탐색, `jenv global` 및 `JAVA_HOME` 동기화 |
-| [`mac-clean-java-config`](./mac-clean-java-config/README.md) | **macOS** | macOS `jenv` 깨진 심볼릭 링크 정리 도구 | 깨진 JDK 링크 감지, 삭제 전 목록 확인 및 일괄 정리 |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **update-java-config** | [`update-java-config/`](update-java-config/update-java-config) | [**Linux**] Linux Java 버전 전환 및 `~/.java_env` 생성 도구 (`update-alternatives` 연동, 물리 경로 역추적, 환경 파일 생성) | ✅ 지원 | [상세보기](update-java-config/README.md) |
+| **mac-update-java-config** | [`mac-update-java-config/`](mac-update-java-config/mac-update-java-config) | [**macOS**] macOS `jenv` 기반 Java 버전 전환 도구 (`jenv` 등록 버전 탐색, `jenv global` 및 `JAVA_HOME` 동기화) | ✅ 지원 | [상세보기](mac-update-java-config/README.md) |
+| **mac-clean-java-config** | [`mac-clean-java-config/`](mac-clean-java-config/mac-clean-java-config) | [**macOS**] macOS `jenv` 깨진 심볼릭 링크 정리 도구 (깨진 JDK 링크 감지, 삭제 전 목록 확인 및 일괄 정리) | ✅ 지원 | [상세보기](mac-clean-java-config/README.md) |
 
 ---
 

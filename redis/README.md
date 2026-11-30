@@ -6,9 +6,9 @@ Redis 데이터베이스 조회, 검색, 스캔 및 정규식 필터링 도구�
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | 설명 | 지원 기능 |
-| :--- | :--- | :--- |
-| [`redis-search`](./redis-search/README.md) | Redis 고급 검색, 정규식 필터링 및 커서 기반 전체 스캔 도구 | 정규식 필터링(`__filter_in__`, `__filter_out__`), 안전한 커서 스캔(`__get_all__`), Key-Value 동시 출력 |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **redis-search** | [`redis-search/`](redis-search/redis-search) | Redis 고급 검색, 정규식 필터링 및 커서 기반 전체 스캔 도구 (정규식 필터링(`__filter_in__`, `__filter_out__`), 안전한 커서 스캔(`__get_all__`), Key-Value 동시 출력) | ✅ 지원 | [상세보기](redis-search/README.md) |
 
 ---
 
