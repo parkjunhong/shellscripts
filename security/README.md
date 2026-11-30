@@ -4,15 +4,15 @@ SSL/TLS 인증서 다운로드·설치·삭제 라이프사이클 관리 및 보
 
 ---
 
-## 📂 도구 목록 및 디렉토리 구조
+## 🛠️ 제공 도구 목록
 
 모든 도구는 표준 **Canonical Directory** 구조로 배치되어 있으며, 각 디렉토리 내에 독립 실행 스크립트, Bash 자동 완성(`.completion`), 상세 `README.md`를 포함합니다.
 
-| 도구 이름 (Canonical Name) | 주요 역할 및 설명 | 바로가기 |
-| :--- | :--- | :---: |
-| **`authelia-crypto-hash`** | Docker 기반 Authelia 암호화 해시(Argon2, bcrypt, scrypt 등) 안전 생성 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/security/authelia-crypto-hash/README.md) |
-| **`ssl-inst`** | 원격 SSL/TLS 서버 인증서 다운로드 및 Java / IDE cacerts 자동 등록 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/security/ssl-inst/README.md) |
-| **`ssl-del`** | Java TrustStore 및 추가 cacerts 파일에서 특정 인증서 별칭 일괄 삭제 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/security/ssl-del/README.md) |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **authelia-crypto-hash** | [`authelia-crypto-hash/`](authelia-crypto-hash/authelia-crypto-hash) | Docker 기반 Authelia 암호화 해시(Argon2, bcrypt, scrypt 등) 안전 생성 | ✅ 지원 | [상세보기](authelia-crypto-hash/README.md) |
+| **ssl-inst** | [`ssl-inst/`](ssl-inst/ssl-inst) | 원격 SSL/TLS 서버 인증서 다운로드 및 Java / IDE cacerts 자동 등록 | ✅ 지원 | [상세보기](ssl-inst/README.md) |
+| **ssl-del** | [`ssl-del/`](ssl-del/ssl-del) | Java TrustStore 및 추가 cacerts 파일에서 특정 인증서 별칭 일괄 삭제 | ✅ 지원 | [상세보기](ssl-del/README.md) |
 
 ---
 

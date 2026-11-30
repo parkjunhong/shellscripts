@@ -6,13 +6,13 @@ Sonatype Nexus Repository 다중 인스턴스 설치, 데이터 아카이빙/내
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | 설명 | 지원 기능 |
-| :--- | :--- | :--- |
-| [`nexus-installer`](./nexus-installer/README.md) | Nexus Repository 설치 및 다중 인스턴스/언인스톨 관리 도구 | 원격/로컬 패키지 설치, systemd 등록, 다중 인스턴스 격리, 대화형 완전 삭제 |
-| [`nexus-maven-export`](./nexus-maven-export/README.md) | Nexus Maven 아티팩트 일괄 내보내기/백업 도구 | 대용량 저장소 안전 순회, 다중 저장소 지정, 원본 계층 경로 보존 |
-| [`nexus-maven-import`](./nexus-maven-import/README.md) | Nexus Maven 아티팩트 일괄 업로드 및 마이그레이션 도구 | 저장소 1:1 매핑, 원격 중복 사전 검증, 실패 시 자동 재시도, 체크섬 필터링 |
-| [`nexus-snapshot-manager`](./nexus-snapshot-manager/README.md) | Nexus Maven SNAPSHOT 아티팩트 선별 정리 도구 | 대화형/옵션형 대상 선택, 버전별 타임스탬프 빌드 보관 개수 제어 |
-| [`nexus-assets-analyze`](./nexus-assets-analyze/README.md) | Nexus 저장소 Asset 통계 및 확장자 분포 분석 도구 | 자산 전수 조사, 총 용량/건수 요약, 확장자별 분포 리포트 생성 |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **nexus-installer** | [`nexus-installer/`](nexus-installer/nexus-installer) | Nexus Repository 설치 및 다중 인스턴스/언인스톨 관리 도구 (원격/로컬 패키지 설치, systemd 등록, 다중 인스턴스 격리, 대화형 완전 삭제) | ✅ 지원 | [상세보기](nexus-installer/README.md) |
+| **nexus-maven-export** | [`nexus-maven-export/`](nexus-maven-export/nexus-maven-export) | Nexus Maven 아티팩트 일괄 내보내기/백업 도구 (대용량 저장소 안전 순회, 다중 저장소 지정, 원본 계층 경로 보존) | ✅ 지원 | [상세보기](nexus-maven-export/README.md) |
+| **nexus-maven-import** | [`nexus-maven-import/`](nexus-maven-import/nexus-maven-import) | Nexus Maven 아티팩트 일괄 업로드 및 마이그레이션 도구 (저장소 1:1 매핑, 원격 중복 사전 검증, 실패 시 자동 재시도, 체크섬 필터링) | ✅ 지원 | [상세보기](nexus-maven-import/README.md) |
+| **nexus-snapshot-manager** | [`nexus-snapshot-manager/`](nexus-snapshot-manager/nexus-snapshot-manager) | Nexus Maven SNAPSHOT 아티팩트 선별 정리 도구 (대화형/옵션형 대상 선택, 버전별 타임스탬프 빌드 보관 개수 제어) | ✅ 지원 | [상세보기](nexus-snapshot-manager/README.md) |
+| **nexus-assets-analyze** | [`nexus-assets-analyze/`](nexus-assets-analyze/nexus-assets-analyze) | Nexus 저장소 Asset 통계 및 확장자 분포 분석 도구 (자산 전수 조사, 총 용량/건수 요약, 확장자별 분포 리포트 생성) | ✅ 지원 | [상세보기](nexus-assets-analyze/README.md) |
 
 ---
 

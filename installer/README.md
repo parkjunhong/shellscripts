@@ -6,11 +6,11 @@ Google Antigravity Core CLI, Antigravity IDE, Albert 등 다양한 프로그램�
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | 설명 | 지원 기능 |
-| :--- | :--- | :--- |
-| [`install-antigravity-x64`](./install-antigravity-x64/README.md) | Antigravity Core/CLI x64 버전 설치 도구 | 공식 저장소 버전 목록 동적 조회, 대화형 선택 설치, 데스크톱 바로가기/심볼릭 링크 등록, Dry-run 지원 |
-| [`install-antigravity-ide`](./install-antigravity-ide/README.md) | Antigravity IDE 설치 도구 | 공식 저장소 2.x+ 버전 동적 조회, Electron 샌드박스 보안 설정, 데스크톱 바로가기 등록, Dry-run 지원 |
-| [`install-albert-with-socket`](./install-albert-with-socket/README.md) | Albert 런처 및 Wayland IPC Socket 토글 설치 도구 | 공식 OBS 저장소 연동, Ubuntu 버전 자동 감지, Wayland 고속 IPC 소켓 토글러 생성, GNOME 단축키 연동 가이드, Dry-run 지원 |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **install-antigravity-x64** | [`install-antigravity-x64/`](install-antigravity-x64/install-antigravity-x64) | Antigravity Core/CLI x64 버전 설치 도구 (공식 저장소 버전 목록 동적 조회, 대화형 선택 설치, 데스크톱 바로가기/심볼릭 링크 등록, Dry-run 지원) | ✅ 지원 | [상세보기](install-antigravity-x64/README.md) |
+| **install-antigravity-ide** | [`install-antigravity-ide/`](install-antigravity-ide/install-antigravity-ide) | Antigravity IDE 설치 도구 (공식 저장소 2.x+ 버전 동적 조회, Electron 샌드박스 보안 설정, 데스크톱 바로가기 등록, Dry-run 지원) | ✅ 지원 | [상세보기](install-antigravity-ide/README.md) |
+| **install-albert-with-socket** | [`install-albert-with-socket/`](install-albert-with-socket/install-albert-with-socket) | Albert 런처 및 Wayland IPC Socket 토글 설치 도구 (공식 OBS 저장소 연동, Ubuntu 버전 자동 감지, Wayland 고속 IPC 소켓 토글러 생성, GNOME 단축키 연동 가이드, Dry-run 지원) | ✅ 지원 | [상세보기](install-albert-with-socket/README.md) |
 
 ---
 

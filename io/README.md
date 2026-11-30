@@ -4,16 +4,16 @@
 
 ---
 
-## 📂 도구 목록 및 디렉토리 구조
+## 🛠️ 제공 도구 목록
 
 모든 도구는 표준 **Canonical Directory** 구조로 배치되어 있으며, 각 디렉토리 내에 독립 실행 스크립트, Bash 자동 완성(`.completion`), 상세 `README.md`를 포함합니다.
 
-| 도구 이름 (Canonical Name) | 주요 역할 및 설명 | 바로가기 |
-| :--- | :--- | :---: |
-| **`validate-csv`** | 따옴표 이스케이프 고려 CSV 컬럼 수 정합성 전수 검증 및 불량 레코드 격리 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/io/validate-csv/README.md) |
-| **`csv-column-required`** | CSV 컬럼별 빈 값(empty/null) 허용 여부 분석 및 Required 제약조건 판별 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/io/csv-column-required/README.md) |
-| **`concat-files`** | 여러 파일을 단일 파일로 순차 병합하며 특정 문자열 라인 필터링 및 행 수 추적 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/io/concat-files/README.md) |
-| **`cplines`** | 파일의 N번째 행부터 M개 행을 지정 추출 복사하며 진행률 및 소요시간 통계 출력 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/io/cplines/README.md) |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **validate-csv** | [`validate-csv/`](validate-csv/validate-csv) | 따옴표 이스케이프 고려 CSV 컬럼 수 정합성 전수 검증 및 불량 레코드 격리 | ✅ 지원 | [상세보기](validate-csv/README.md) |
+| **csv-column-required** | [`csv-column-required/`](csv-column-required/csv-column-required) | CSV 컬럼별 빈 값(empty/null) 허용 여부 분석 및 Required 제약조건 판별 | ✅ 지원 | [상세보기](csv-column-required/README.md) |
+| **concat-files** | [`concat-files/`](concat-files/concat-files) | 여러 파일을 단일 파일로 순차 병합하며 특정 문자열 라인 필터링 및 행 수 추적 | ✅ 지원 | [상세보기](concat-files/README.md) |
+| **cplines** | [`cplines/`](cplines/cplines) | 파일의 N번째 행부터 M개 행을 지정 추출 복사하며 진행률 및 소요시간 통계 출력 | ✅ 지원 | [상세보기](cplines/README.md) |
 
 ---
 

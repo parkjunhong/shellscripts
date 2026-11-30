@@ -6,9 +6,9 @@ Oracle SQL*Loader 관련 로그 분석 및 데이터 로딩 지원 유틸리티 
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | 설명 | 지원 기능 |
-| :--- | :--- | :--- |
-| [`match-error-lnb`](./match-error-lnb/README.md) | Oracle SQL*Loader 에러 로그와 Badfile 라인 매핑 도구 | 거부 레코드 정규식 감지, 원본-badfile 라인 번호 매핑, 진행률 표시 |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **match-error-lnb** | [`match-error-lnb/`](match-error-lnb/match-error-lnb) | Oracle SQL*Loader 에러 로그와 Badfile 라인 매핑 도구 (거부 레코드 정규식 감지, 원본-badfile 라인 번호 매핑, 진행률 표시) | ✅ 지원 | [상세보기](match-error-lnb/README.md) |
 
 ---
 

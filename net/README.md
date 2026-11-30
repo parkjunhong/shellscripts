@@ -4,20 +4,20 @@
 
 ---
 
-## 📂 도구 목록 및 디렉토리 구조
+## 🛠️ 제공 도구 목록
 
 모든 도구는 표준 **Canonical Directory** 구조로 배치되어 있으며, 각 디렉토리 내에 독립 실행 스크립트, Bash 자동 완성(`.completion`), 상세 `README.md`를 포함합니다.
 
-| 도구 이름 (Canonical Name) | 주요 역할 및 설명 | 바로가기 |
-| :--- | :--- | :---: |
-| **`ssh-proxy`** | 바스천(Jump) 프록시 경유 SSH 접속 및 목적지 서비스 별칭 관리 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/net/ssh-proxy/README.md) |
-| **`sshctl`** | OpenSSH 접속 자격증명 암호화 관리, 표현식 검색 및 대화형 연결 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/net/sshctl/README.md) |
-| **`add-vlan-routes`** | Linux 및 macOS 환경에서 물리 인터페이스 자동 감지 기반 영구 VLAN 정적 라우팅 제어 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/net/add-vlan-routes/README.md) |
-| **`ps-port`** | 프로세스 커맨드라인 패턴 매칭 기반 리슨 및 활성 네트워크 포트 추적 (JSON 지원) | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/net/ps-port/README.md) |
-| **`fwc-docker-policy`** | 외부 유입 트래픽을 Docker 컨테이너로 연결하는 firewalld Policy 자동 생성 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/net/fwc-docker-policy/README.md) |
-| **`fwc-cli`** | firewalld Zone별 규칙(IP, 포트, 서비스, 리치룰 등) 조회·추가·삭제·초기화 CLI 래퍼 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/net/fwc-cli/README.md) |
-| **`mtr-netstat-conns`** | netstat 연결 상태 모니터링 및 다중 파이프라인 필터링·정렬 | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/net/mtr-netstat-conns/README.md) |
-| **`scp-dir`** | `sshpass` 기반 비밀번호 자동 인증을 통한 원격 디렉토리 생성 및 파일/디렉토리 복사(SCP) | [README](file:///home/parkjunhong/dev/bashshell-projects/github/shellscripts/net/scp-dir/README.md) |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **ssh-proxy** | [`ssh-proxy/`](ssh-proxy/ssh-proxy) | 바스천(Jump) 프록시 경유 SSH 접속 및 목적지 서비스 별칭 관리 | ✅ 지원 | [상세보기](ssh-proxy/README.md) |
+| **sshctl** | [`sshctl/`](sshctl/sshctl) | OpenSSH 접속 자격증명 암호화 관리, 표현식 검색 및 대화형 연결 | ✅ 지원 | [상세보기](sshctl/README.md) |
+| **add-vlan-routes** | [`add-vlan-routes/`](add-vlan-routes/add-vlan-routes) | Linux 및 macOS 환경에서 물리 인터페이스 자동 감지 기반 영구 VLAN 정적 라우팅 제어 | ✅ 지원 | [상세보기](add-vlan-routes/README.md) |
+| **ps-port** | [`ps-port/`](ps-port/ps-port) | 프로세스 커맨드라인 패턴 매칭 기반 리슨 및 활성 네트워크 포트 추적 (JSON 지원) | ✅ 지원 | [상세보기](ps-port/README.md) |
+| **fwc-docker-policy** | [`fwc-docker-policy/`](fwc-docker-policy/fwc-docker-policy) | 외부 유입 트래픽을 Docker 컨테이너로 연결하는 firewalld Policy 자동 생성 | ✅ 지원 | [상세보기](fwc-docker-policy/README.md) |
+| **fwc-cli** | [`fwc-cli/`](fwc-cli/fwc-cli) | firewalld Zone별 규칙(IP, 포트, 서비스, 리치룰 등) 조회·추가·삭제·초기화 CLI 래퍼 | ✅ 지원 | [상세보기](fwc-cli/README.md) |
+| **mtr-netstat-conns** | [`mtr-netstat-conns/`](mtr-netstat-conns/mtr-netstat-conns) | netstat 연결 상태 모니터링 및 다중 파이프라인 필터링·정렬 | ✅ 지원 | [상세보기](mtr-netstat-conns/README.md) |
+| **scp-dir** | [`scp-dir/`](scp-dir/scp-dir) | `sshpass` 기반 비밀번호 자동 인증을 통한 원격 디렉토리 생성 및 파일/디렉토리 복사(SCP) | ✅ 지원 | [상세보기](scp-dir/README.md) |
 
 ---
 
