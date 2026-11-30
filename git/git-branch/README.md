@@ -116,18 +116,12 @@ git-branch add --branch feature/user-profile --from develop
 
 ## 💻 설치 및 자동완성 안내
 
-저장소의 `utils/scriptctl` 도구를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트와 `man` 매뉴얼 페이지도 시스템 표준 경로에 자동으로 등록됩니다.
-
-### Bash Completion 주요 기능
-- `git-branch delete <TAB>` 입력 시 사용 가능한 옵션 및 **로컬과 원격(`remotes/<remote>/` 제거) 브랜치의 고유 머지 목록**을 즉시 제안합니다.
-- 명령줄에 `--remote <원격명>` 지정 시 해당 원격 저장소 기준 브랜치를 파싱합니다 (기본값: `origin`).
-- `--branch` 뒤에서 콤마(`,`) 다중 입력 시 연속 브랜치 자동완성을 지원합니다.
+`sciectl` 도구를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트와 `man` 매뉴얼 페이지도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 개인 환경 설치 (~/bin, 사용자 자동완성 및 매뉴얼 등록)
-../../utils/scriptctl/scriptctl install --script ./git-branch --target local
+# 개인 환경 설치 (~/bin, 사용자 자동완성 등록)
+sciectl install --tool git/git-branch --target local
 
-# 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/, /usr/share/man/ 등록)
-# ※ 주의: scriptctl 자체의 권한 상승 차단을 위해 명령어 앞에 sudo를 붙이지 않습니다.
-../../utils/scriptctl/scriptctl install --script ./git-branch --target global
+# 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
+sciectl install --tool git/git-branch --target global
 ```

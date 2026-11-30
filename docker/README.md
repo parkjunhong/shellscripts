@@ -59,18 +59,27 @@ docker/
 
 ## 🛠️ 공통 설치 안내
 
-각 도구는 독립 실행형 CLI 도구로, 저장소의 `utils/scriptctl` 유틸리티를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로(`/usr/local/bin`)에 간편하게 설치할 수 있습니다. 스크립트 설치 시 연관된 Bash 자동완성 규칙이 시스템 표준 경로(`/usr/share/bash-completion/completions/`)에 자동으로 등록됩니다.
-
-### `scriptctl` 도구를 사용한 설치
+`sciectl` 도구를 사용하여 원격 저장소 `clone` 없이 카탈로그 일괄 설치 또는 개별 도구 설치를 수행할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 개인 환경 설치 예시 (~/bin, 사용자 자동완성 등록)
-../utils/scriptctl/scriptctl install --script ./dkcontls/dkcontls --target local
-../utils/scriptctl/scriptctl install --script ./dknetcli/dknetcli --target local
-../utils/scriptctl/scriptctl install --script ./setup-compose-service/setup-compose-service --target local
+# 1. 카탈로그 일괄 설치 (개인 환경 ~/bin)
+sciectl install --catalog docker --target local
 
-# 시스템 전역 설치 예시 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
-# ※ 주의: scriptctl 자체의 권한 상승 차단을 위해 명령어 앞에 sudo를 붙이지 않습니다.
-../utils/scriptctl/scriptctl install --script ./dkcontls/dkcontls --target global
-../utils/scriptctl/scriptctl install --script ./dknetcli/dknetcli --target global
+# 2. 개별 도구 설치 (개인 환경 ~/bin, 사용자 자동완성 등록)
+sciectl install --tool docker/dkcontls --target local
+sciectl install --tool docker/dknetcli --target local
+sciectl install --tool docker/install-docker --target local
+sciectl install --tool docker/install-docker-dev-config --target local
+sciectl install --tool docker/pull-gitlab-images --target local
+sciectl install --tool docker/setup-compose-service --target local
+sciectl install --tool docker/setup-docker-compose --target local
+
+# 3. 개별 도구 설치 (시스템 전역 /usr/local/bin, /usr/share/bash-completion/completions/ 등록)
+sciectl install --tool docker/dkcontls --target global
+sciectl install --tool docker/dknetcli --target global
+sciectl install --tool docker/install-docker --target global
+sciectl install --tool docker/install-docker-dev-config --target global
+sciectl install --tool docker/pull-gitlab-images --target global
+sciectl install --tool docker/setup-compose-service --target global
+sciectl install --tool docker/setup-docker-compose --target global
 ```

@@ -23,15 +23,29 @@
 
 ## 🛠️ 공통 설치 안내
 
-각 도구는 독립 실행형 CLI 도구로, 개인 실행 경로(`~/bin` 또는 `~/.local/bin`) 또는 전역 경로(`/usr/local/bin`)에 설치하여 바로 사용할 수 있습니다.
-
-### `scriptctl` 도구를 사용한 간편 설치
-저장소의 `utils/scriptctl` 유틸리티를 사용하면 스크립트와 Bash 자동 완성을 시스템에 한 번에 설치할 수 있습니다:
+`sciectl` 도구를 사용하여 원격 저장소 `clone` 없이 카탈로그 일괄 설치 또는 개별 도구 설치를 수행할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 예: ssh-proxy 설치 (개인 환경: ~/bin)
-../utils/scriptctl/scriptctl install --script ./ssh-proxy/ssh-proxy --target local
+# 1. 카탈로그 일괄 설치 (개인 환경 ~/bin)
+sciectl install --catalog network --target local
 
-# 예: ps-port 설치
-../utils/scriptctl/scriptctl install --script ./ps-port/ps-port --target local
+# 2. 개별 도구 설치 (개인 환경 ~/bin, 사용자 자동완성 등록)
+sciectl install --tool net/add-vlan-routes --target local
+sciectl install --tool net/fwc-cli --target local
+sciectl install --tool net/fwc-docker-policy --target local
+sciectl install --tool net/mtr-netstat-conns --target local
+sciectl install --tool net/ps-port --target local
+sciectl install --tool net/scp-dir --target local
+sciectl install --tool net/ssh-proxy --target local
+sciectl install --tool net/sshctl --target local
+
+# 3. 개별 도구 설치 (시스템 전역 /usr/local/bin, /usr/share/bash-completion/completions/ 등록)
+sciectl install --tool net/add-vlan-routes --target global
+sciectl install --tool net/fwc-cli --target global
+sciectl install --tool net/fwc-docker-policy --target global
+sciectl install --tool net/mtr-netstat-conns --target global
+sciectl install --tool net/ps-port --target global
+sciectl install --tool net/scp-dir --target global
+sciectl install --tool net/ssh-proxy --target global
+sciectl install --tool net/sshctl --target global
 ```
