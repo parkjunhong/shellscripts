@@ -66,19 +66,20 @@ Google Antigravity 공식 저장소에서 사용 가능한 **Antigravity IDE(2.x
 ## 💻 설치 안내
 
 ### 1. `sciectl` 카탈로그를 통한 설치 (권장)
-이 도구는 `shellscripts/env/catalogs/installer.catalog`의 `TOOLS`에 포함되어 있어 `sciectl`을 통해 원클릭으로 설치할 수 있습니다:
+이 도구는 `env/catalogs/installer.catalog`의 `TOOLS`에 포함되어 있어 `sciectl`을 통해 일괄 설치할 수 있습니다.
+
 ```bash
-sciectl --catalog installer
+sciectl install --catalog installer
 ```
 
-### 2. `scriptctl` 도구를 통한 단독 설치
-저장소의 `utils/scriptctl` 도구를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
+### 2. `sciectl`을 통한 개별 도구 설치
+`sciectl` 도구를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로에 간편하게 단독 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
 # 개인 환경 설치 (~/bin, 사용자 자동완성 등록)
-../../utils/scriptctl/scriptctl install --script ./install-antigravity-ide --target local
+sciectl install --tool installer/install-antigravity-ide --target local
 
 # 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
-../../utils/scriptctl/scriptctl install --script ./install-antigravity-ide --target global
+sciectl install --tool installer/install-antigravity-ide --target global
 ```
 

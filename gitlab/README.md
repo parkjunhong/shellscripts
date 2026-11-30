@@ -35,15 +35,17 @@ GitLab 프로젝트 일괄 복제 CLI 도구 및 GitLab API 연동 참조 모듈
 
 ## 🛠️ 공통 설치 안내
 
-각 도구는 독립 실행형 CLI 도구로, 저장소의 `utils/scriptctl` 유틸리티를 사용하여 개인 실행 경로(`~/bin`) 또는 전역 경로(`/usr/local/bin`)에 간편하게 설치할 수 있습니다. 스크립트 설치 시 연관된 Bash 자동완성 규칙이 시스템 표준 경로에 자동으로 등록됩니다.
-
-### `scriptctl` 도구를 사용한 설치
+`sciectl` 도구를 사용하여 원격 저장소 `clone` 없이 카탈로그 일괄 설치 또는 개별 도구 설치를 수행할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 예 1: gitlab-clone 설치 (개인 환경: ~/bin)
-../utils/scriptctl/scriptctl install --script ./gitlab-clone/gitlab-clone --target local
+# 1. 카탈로그 일괄 설치 (개인 환경 ~/bin)
+sciectl install --catalog gitlab --target local
 
-# 예 2: clone-gitlab-projects 설치
-../utils/scriptctl/scriptctl install --script ./clone-gitlab-projects/clone-gitlab-projects --target local
+# 2. 개별 도구 설치 (개인 환경 ~/bin, 사용자 자동완성 등록)
+sciectl install --tool gitlab/clone-gitlab-projects --target local
+sciectl install --tool gitlab/gitlab-clone --target local
+
+# 3. 개별 도구 설치 (시스템 전역 /usr/local/bin, /usr/share/bash-completion/completions/ 등록)
+sciectl install --tool gitlab/clone-gitlab-projects --target global
+sciectl install --tool gitlab/gitlab-clone --target global
 ```
-

@@ -19,15 +19,18 @@
 
 ## 🛠️ 공통 설치 안내
 
-각 도구는 독립 실행형 CLI 도구로, 개인 실행 경로(`~/bin` 또는 `~/.local/bin`) 또는 전역 경로(`/usr/local/bin`)에 설치하여 바로 사용할 수 있습니다.
-
-### `scriptctl` 도구를 사용한 간편 설치
-저장소의 `utils/scriptctl` 유틸리티를 사용하면 스크립트와 Bash 자동 완성을 시스템에 한 번에 설치할 수 있습니다:
+`sciectl` 도구를 사용하여 원격 저장소 `clone` 없이 개인 환경(`~/bin`) 또는 시스템 전역 경로(`/usr/local/bin`)에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 예: validate-csv 설치 (개인 환경: ~/bin)
-../utils/scriptctl/scriptctl install --script ./validate-csv/validate-csv --target local
+# 개인 환경 설치 (~/bin, 사용자 자동완성 등록)
+sciectl install --tool io/concat-files --target local
+sciectl install --tool io/cplines --target local
+sciectl install --tool io/csv-column-required --target local
+sciectl install --tool io/validate-csv --target local
 
-# 예: concat-files 설치
-../utils/scriptctl/scriptctl install --script ./concat-files/concat-files --target local
+# 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
+sciectl install --tool io/concat-files --target global
+sciectl install --tool io/cplines --target global
+sciectl install --tool io/csv-column-required --target global
+sciectl install --tool io/validate-csv --target global
 ```

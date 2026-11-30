@@ -69,18 +69,49 @@ shellscripts/git/
 
 ## 🛠️ 공통 설치 안내
 
-각 도구는 독립 실행형 CLI 도구로, 개인 실행 경로(`~/bin` 또는 `~/.local/bin`) 또는 전역 경로(`/usr/local/bin`)에 설치하여 바로 사용할 수 있습니다.
-
-### `scriptctl` 도구를 사용한 간편 설치
-저장소의 `utils/scriptctl` 유틸리티를 사용하면 스크립트와 Bash 자동 완성을 시스템에 한 번에 설치할 수 있습니다:
+`sciectl` 도구를 사용하여 원격 저장소 `clone` 없이 카탈로그 일괄 설치 또는 개별 도구 설치를 수행할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 예 1: git-commit 설치 (개인 환경: ~/bin)
-../utils/scriptctl/scriptctl install --script ./git-commit/git-commit --target local
+# 1. 카탈로그 일괄 설치 (개인 환경 ~/bin)
+sciectl install --catalog git --target local
 
-# 예 2: git-branch-cmd 설치
-../utils/scriptctl/scriptctl install --script ./git-branch-cmd/git-branch-cmd --target local
+# 2. 개별 도구 설치 (개인 환경 ~/bin, 사용자 자동완성 등록)
+sciectl install --tool git/git-branch --target local
+sciectl install --tool git/git-branch-cmd --target local
+sciectl install --tool git/git-commit --target local
+sciectl install --tool git/git-config --target local
+sciectl install --tool git/git-ff-sync --target local
+sciectl install --tool git/git-getpr --target local
+sciectl install --tool git/git-init --target local
+sciectl install --tool git/git-log-abbr --target local
+sciectl install --tool git/git-log-all --target local
+sciectl install --tool git/git-merge --target local
+sciectl install --tool git/git-modify --target local
+sciectl install --tool git/git-mrq --target local
+sciectl install --tool git/git-pull --target local
+sciectl install --tool git/git-pull-all --target local
+sciectl install --tool git/git-push-after-sync --target local
+sciectl install --tool git/git-push-all --target local
+sciectl install --tool git/git-status-all --target local
+sciectl install --tool git/git-tags --target local
 
-# 예 3: git-status-all 설치
-../utils/scriptctl/scriptctl install --script ./git-status-all/git-status-all --target local
+# 3. 개별 도구 설치 (시스템 전역 /usr/local/bin, /usr/share/bash-completion/completions/ 등록)
+sciectl install --tool git/git-branch --target global
+sciectl install --tool git/git-branch-cmd --target global
+sciectl install --tool git/git-commit --target global
+sciectl install --tool git/git-config --target global
+sciectl install --tool git/git-ff-sync --target global
+sciectl install --tool git/git-getpr --target global
+sciectl install --tool git/git-init --target global
+sciectl install --tool git/git-log-abbr --target global
+sciectl install --tool git/git-log-all --target global
+sciectl install --tool git/git-merge --target global
+sciectl install --tool git/git-modify --target global
+sciectl install --tool git/git-mrq --target global
+sciectl install --tool git/git-pull --target global
+sciectl install --tool git/git-pull-all --target global
+sciectl install --tool git/git-push-after-sync --target global
+sciectl install --tool git/git-push-all --target global
+sciectl install --tool git/git-status-all --target global
+sciectl install --tool git/git-tags --target global
 ```
