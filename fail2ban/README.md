@@ -6,9 +6,9 @@ Fail2ban 보안 침입 차단 및 IP 관리 유틸리티 도구를 제공하는 
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | 설명 | 지원 기능 |
-| :--- | :--- | :--- |
-| [`fail2ban-unbanip`](./fail2ban-unbanip/README.md) | Fail2ban Jail 차단 현황 조회 및 대화형 IP 차단 해제 도구 | 활성 Jail 및 차단 IP 목록 테이블 시각화, 대화형 번호 선택 해제, 다중 IP 일괄 해제, 실시간 결과 검증 |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **fail2ban-unbanip** | [`fail2ban-unbanip/`](fail2ban-unbanip/fail2ban-unbanip) | Fail2ban Jail 차단 현황 조회 및 대화형 IP 차단 해제 도구 (활성 Jail 및 차단 IP 목록 테이블 시각화, 대화형 번호 선택 해제, 다중 IP 일괄 해제, 실시간 결과 검증) | ✅ 지원 | [상세보기](fail2ban-unbanip/README.md) |
 
 ---
 

@@ -8,9 +8,9 @@ Docker 및 컨테이너 환경에서 운영 중인 **PowerDNS 에코시스템**(
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 매뉴얼 (`man`) | 개별 문서 |
-| :--- | :--- | :--- | :---: | :---: | :---: |
-| **pdns-versions** | [`pdns-versions/`](pdns-versions/pdns-versions) | Docker 기반 PowerDNS 스택 5대 컴포넌트(Auth, Recursor, dnsdist, Admin, MariaDB)의 실행 상태 및 내부 바이너리 버전 점검 | ✅ 지원 | [pdns-versions(1)](pdns-versions/man/man1/pdns-versions.1) | [상세보기](pdns-versions/README.md) |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **pdns-versions** | [`pdns-versions/`](pdns-versions/pdns-versions) | Docker 기반 PowerDNS 스택 5대 컴포넌트(Auth, Recursor, dnsdist, Admin, MariaDB)의 실행 상태 및 내부 바이너리 버전 점검 | ✅ 지원 | [상세보기](pdns-versions/README.md) |
 
 ---
 

@@ -4,12 +4,12 @@ GitLab 프로젝트 일괄 복제 CLI 도구 및 GitLab API 연동 참조 모듈
 
 ---
 
-## 🚀 독립 실행형 CLI 도구 (Canonical Directories)
+## 🛠️ 제공 도구 목록
 
-| 도구명 | 경로 | 설명 |
-| :--- | :--- | :--- |
-| **[`gitlab-clone`](./gitlab-clone/README.md)** | [`gitlab/gitlab-clone/`](./gitlab-clone/) | GitLab REST API(v4)를 통해 대상 그룹 및 하위 서브그룹을 재귀 탐색하여 전체 프로젝트를 일괄 복제하는 핵심 CLI 도구 |
-| **[`clone-gitlab-projects`](./clone-gitlab-projects/README.md)** | [`gitlab/clone-gitlab-projects/`](./clone-gitlab-projects/) | 원격 `gitlab-clone` 스크립트의 무결성 검증·자동 업데이트를 수행하고 사전 정의된 URL/PAT를 주입하여 실행하는 래퍼 도구 |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **gitlab-clone** | [`gitlab-clone/`](gitlab-clone/gitlab-clone) | GitLab REST API(v4)를 통해 대상 그룹 및 하위 서브그룹을 재귀 탐색하여 전체 프로젝트를 일괄 복제하는 핵심 CLI 도구 | ✅ 지원 | [상세보기](gitlab-clone/README.md) |
+| **clone-gitlab-projects** | [`clone-gitlab-projects/`](clone-gitlab-projects/clone-gitlab-projects) | 원격 `gitlab-clone` 스크립트의 무결성 검증·자동 업데이트를 수행하고 사전 정의된 URL/PAT를 주입하여 실행하는 래퍼 도구 | ✅ 지원 | [상세보기](clone-gitlab-projects/README.md) |
 
 ---
 

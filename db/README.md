@@ -6,11 +6,11 @@
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | 설명 | 지원 기능 |
-| :--- | :--- | :--- |
-| [`mariadb-backup`](./mariadb-backup/README.md) | MariaDB 전체 데이터베이스 백업 도구 | 전체 DB 덤프, gzip 압축, 보관 주기 초과 백업 자동 삭제 |
-| [`mariadb-restore`](./mariadb-restore/README.md) | MariaDB 데이터베이스 복원 도구 | 복원 전 사전 안전 백업, 대화형 파일 선택 및 직접 파일 복원 지원 |
-| [`h2-db-migrate`](./h2-db-migrate/README.md) | H2 데이터베이스 버전 마이그레이션 도구 | 대화형 마이그레이션/추출/복원, 버전 간 호환 처리 및 자동 롤백 |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **mariadb-backup** | [`mariadb-backup/`](mariadb-backup/mariadb-backup) | MariaDB 전체 데이터베이스 백업 도구 (전체 DB 덤프, gzip 압축, 보관 주기 초과 백업 자동 삭제) | ✅ 지원 | [상세보기](mariadb-backup/README.md) |
+| **mariadb-restore** | [`mariadb-restore/`](mariadb-restore/mariadb-restore) | MariaDB 데이터베이스 복원 도구 (복원 전 사전 안전 백업, 대화형 파일 선택 및 직접 파일 복원 지원) | ✅ 지원 | [상세보기](mariadb-restore/README.md) |
+| **h2-db-migrate** | [`h2-db-migrate/`](h2-db-migrate/h2-db-migrate) | H2 데이터베이스 버전 마이그레이션 도구 (대화형 마이그레이션/추출/복원, 버전 간 호환 처리 및 자동 롤백) | ✅ 지원 | [상세보기](h2-db-migrate/README.md) |
 
 ---
 

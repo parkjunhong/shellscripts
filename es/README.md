@@ -6,10 +6,10 @@ Elasticsearch 모니터링, 통계 및 데이터 검색 유틸리티 도구를 �
 
 ## 🛠️ 제공 도구 목록
 
-| 도구명 | 설명 | 지원 기능 |
-| :--- | :--- | :--- |
-| [`es-index-usage`](./es-index-usage/README.md) | Elasticsearch 인덱스별 샤드/문서수/저장용량 통계 집계 도구 | 샤드 수, 문서 수, 용량(GB/TB) 정밀 계산, 접두어 지원 |
-| [`es-search-index`](./es-search-index/README.md) | Elasticsearch 타임스탬프 범위 기반 문서 검색 및 필드 추출 도구 | 타임스탬프 범위 조회, 특정 필드 추출, 크기 제어 |
+| 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
+| :--- | :--- | :--- | :---: | :---: |
+| **es-index-usage** | [`es-index-usage/`](es-index-usage/es-index-usage) | Elasticsearch 인덱스별 샤드/문서수/저장용량 통계 집계 도구 (샤드 수, 문서 수, 용량(GB/TB) 정밀 계산, 접두어 지원) | ✅ 지원 | [상세보기](es-index-usage/README.md) |
+| **es-search-index** | [`es-search-index/`](es-search-index/es-search-index) | Elasticsearch 타임스탬프 범위 기반 문서 검색 및 필드 추출 도구 (타임스탬프 범위 조회, 특정 필드 추출, 크기 제어) | ✅ 지원 | [상세보기](es-search-index/README.md) |
 
 ---
 
