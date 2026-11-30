@@ -32,7 +32,7 @@ from typing import Dict, List, Optional, Tuple
 import urllib.error
 import urllib.request
 
-SCRIPT_FILE_VERSION="2026.11.30.1"
+SCRIPT_FILE_VERSION="2026.11.30.2"
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[mK]")
 STEP_PREFIX_RE = re.compile(r"^ \[([0-9]+단계)\] ", re.MULTILINE)
@@ -1428,7 +1428,10 @@ def main() -> int:
             )
         ]
         if needs_cl_verify and candidate_cl_pkgs:
-            for c_pkg in candidate_cl_pkgs:
+            total_cl = len(candidate_cl_pkgs)
+            spinner.start(f"로컬 체인지로그 교차 검증 중 (0/{total_cl}개 패키지)")
+            for cl_idx, c_pkg in enumerate(candidate_cl_pkgs, start=1):
+                spinner.update_label(f"로컬 체인지로그 교차 검증 중 ({cl_idx}/{total_cl} - {c_pkg})")
                 if c_pkg not in changelog_cache:
                     changelog_cache[c_pkg] = fetch_changelog(c_pkg, os_info.pkg_mgr, cfg.online_mode, log)
             for adv in needs_cl_verify:
@@ -1442,6 +1445,7 @@ def main() -> int:
                         if src_tag not in adv.sources:
                             adv.sources.append(src_tag)
                         break
+            spinner.clear_all()
 
         sub2_hdr = "\n" + format_sub_header(" 🔎 취약점별 분석 결과 입니다.")
         sys.stdout.write(sub2_hdr)
@@ -1545,22 +1549,26 @@ def main() -> int:
             cve_hl_re = re.compile("|".join(re.escape(c) for c in unique_cves))
             use_color = sys.stdout.isatty()
 
-            for pkg in audit_pkgs:
+            total_audit = len(audit_pkgs)
+            for audit_idx, pkg in enumerate(audit_pkgs, start=1):
                 pkg_hdr = format_sub_header(f"🔍 \033[1;34m[패키지]\033[0m \033[1m{pkg}\033[0m")
                 sys.stdout.write(pkg_hdr)
                 sys.stdout.flush()
                 sec_step3 += pkg_hdr
 
+                spinner.start(f"[3단계] '{pkg}' 체인지로그 조회 및 분석 중 ({audit_idx}/{total_audit})")
                 if pkg in changelog_cache:
                     raw_cl = changelog_cache[pkg]
                 else:
                     raw_cl = fetch_changelog(pkg, os_info.pkg_mgr, cfg.online_mode, log)
                 if not raw_cl:
+                    spinner.clear_all()
                     log.warn(f"'{pkg}' 패키지의 체인지로그를 찾을 수 없습니다.")
                     sec_step3 += f"[WARN] '{pkg}' 패키지의 체인지로그를 찾을 수 없습니다.\n"
                     continue
 
                 matched_blocks = extract_changelog_blocks(raw_cl, unique_cves, os_info.pkg_mgr)
+                spinner.clear_all()
                 if matched_blocks:
                     all_cl_matched_text += "\n" + matched_blocks
                     ok_hdr = "\033[1;32m[패치 확인됨]\033[0m 현재 설치된 패키지에 관련 CVE 보안 패치가 반영되어 있습니다:"
