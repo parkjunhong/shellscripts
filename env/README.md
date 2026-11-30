@@ -93,32 +93,18 @@ env/
 
 ### 1. 신규 환경에서 원격 다운로드 및 초기 등록 절차
 
-저장소 전체를 Clone하지 않은 신규 서버 환경에서는 아래 코드 스니펫을 복사하여 한 번에 실행하면 `scriptctl`과 `sciectl`(및 각각의 Bash 자동완성, `man` 페이지)이 시스템에 자동으로 등록됩니다.
+저장소 전체를 Clone하지 않은 신규 서버 환경에서는 아래 코드 스니펫을 복사하여 한 번에 실행하면 `sciectl`(및 Bash 자동완성, `man` 페이지)이 시스템에 자동으로 등록됩니다.
 
 ```bash
 download_dir="/tmp/sciectl-init"
-mkdir -p "${download_dir}/scriptctl/man/man1" \
-         "${download_dir}/sciectl/man/man1" \
-         "${download_dir}/sciectl/man/man5"
+mkdir -p "${download_dir}"
 
-# 1) shellscripts/utils/scriptctl 파일, 자동완성 및 man 페이지 다운로드
-curl -sfLo "${download_dir}/scriptctl/scriptctl" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/utils/scriptctl/scriptctl
-curl -sfLo "${download_dir}/scriptctl/scriptctl.completion" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/utils/scriptctl/scriptctl.completion
-curl -sfLo "${download_dir}/scriptctl/man/man1/scriptctl.1" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/utils/scriptctl/man/man1/scriptctl.1
-chmod +x "${download_dir}/scriptctl/scriptctl"
+# 1) sciectl 다운로드 및 실행 권한 부여
+curl -sfLo "${download_dir}/sciectl" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/sciectl
+chmod +x "${download_dir}/sciectl"
 
-# 2) 다운로드 받은 scriptctl 파일이 자신을 시스템에 등록
-"${download_dir}/scriptctl/scriptctl" install --script "${download_dir}/scriptctl/scriptctl" --force
-
-# 3) shellscripts/env/sciectl/sciectl 파일, 자동완성 및 man 페이지 다운로드
-curl -sfLo "${download_dir}/sciectl/sciectl" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/sciectl
-curl -sfLo "${download_dir}/sciectl/sciectl.completion" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/sciectl.completion
-curl -sfLo "${download_dir}/sciectl/man/man1/sciectl.1" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/man/man1/sciectl.1
-curl -sfLo "${download_dir}/sciectl/man/man5/sciectl-catalog.5" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/man/man5/sciectl-catalog.5
-chmod +x "${download_dir}/sciectl/sciectl"
-
-# 4) 다운로드한 sciectl 파일을 시스템에 등록 및 임시 디렉토리 정리
-"$HOME/bin/scriptctl" install --script "${download_dir}/sciectl/sciectl" --force
+# 2) sciectl 자체 명령으로 본체, Bash 자동완성, man 페이지(man1, man5) 일괄 설치 및 임시 디렉토리 정리
+"${download_dir}/sciectl" install --tool env/sciectl --yes --force --no-update
 rm -rf "${download_dir}"
 ```
 
