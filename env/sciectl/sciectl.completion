@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/sciectl.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 #   2. copy the completion file to /usr/share/bash-completion/completions/sciectl (1st) or /etc/bash_completion.d/sciectl.completion (2nd) for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.01.7"
+# readonly SCRIPT_FILE_VERSION="2026.12.01.8"
 
 # =======================================
 # [Bash Completion Parameter Description]
@@ -226,7 +226,7 @@ _sciectl_load_candidates() {
   # 1. Fallback 기본값 (네트워크 단절 및 최초 실행 비상용)
   catalog_candidates="setup-env default-server default-devops network docker install-lets-encrypt-certificate git gitlab ai-agent installer security powerdns nginx all-scripts"
   tool_candidates="ai-agent/asr-cli build/clean-project build/deploy-profile build/remove-deploy db/h2-db-migrate db/mariadb-backup db/mariadb-restore defguard/defguard-versions docker/dkcontls docker/dknetcli docker/install-docker docker/install-docker-dev-config docker/pull-gitlab-images docker/setup-compose-service docker/setup-docker-compose env/sciectl es/es-index-usage es/es-search-index fail2ban/fail2ban-unbanip git/git-branch git/git-branch-cmd git/git-commit git/git-config git/git-ff-sync git/git-getpr git/git-init git/git-log-abbr git/git-log-all git/git-merge git/git-modify git/git-mrq git/git-pull git/git-pull-all git/git-push-after-sync git/git-push-all git/git-status-all git/git-tags gitlab/clone-gitlab-projects gitlab/gitlab-clone installer/install-albert-with-socket installer/install-antigravity-ide installer/install-antigravity-x64 java/mac-clean-java-config java/mac-update-java-config java/update-java-config maven/build-deploy-all maven/build-mvn-package maven/mvn-deploy maven/update-mvn-config maven/upload-mvn-dependencies net/add-vlan-routes net/fwc-cli net/fwc-docker-policy net/mtr-netstat-conns net/ps-port net/scp-dir net/ssh-proxy net/sshctl nginx/ngxconf-ctl powerdns/pdns-versions redis/redis-search security/authelia-crypto-hash security/ssl-del security/ssl-inst sudo/sudoers-cli sys/cat-cli sys/copy-suffix sys/disk-size sys/patch-info sys/remove-service sys/ren-files sys/sys-info sys/vim-cli utils/autotail utils/canonical-status utils/check-number-inline utils/csv-count-checker utils/diff-file utils/grep-files utils/gz-ext-latest utils/modify-enc-str utils/replace-codeblock utils/replace-files utils/scp-con-gen utils/scriptctl utils/sna-files utils/ssh-con-gen utils/uuid-list"
-  installer_candidates="docker/install-docker install-htop install-maven-3.9.15 install-temurin-25-jdk install-update-java-config install-update-mvn-config"
+  installer_candidates="docker/install-docker install-htop install-maven-3.9.15 install-temurin-25-jdk"
   command_candidates="firewall-cmd-set-priority"
   key_candidates="letsencrypt ymtech-internal"
   step_candidates="sudoers remove-packages install-packages default-opts installers tools commands ssh-key"
@@ -477,6 +477,69 @@ _sciectl_filter_candidates() {
 }
 
 ##
+# 이미 입력된 단일 옵션 및 상호 배타적 옵션(--local/--remote, --only/--skip 등)을
+# 옵션 플래그 후보 목록에서 제외합니다. (콤마 다중 입력이 가능한 컴포넌트 옵션은 반복 허용)
+#
+# @param $1 {string} 전체 옵션 후보 목록 (공백 구분)
+#
+# @return 필터링된 옵션 목록 (공백 구분 문자열)
+##
+_sciectl_filter_used_options() {
+  local all_opts="$1"
+  local -A excluded_opts=()
+  local i w opt_name
+
+  for (( i=1; i < COMP_CWORD; i++ )); do
+    w="${COMP_WORDS[i]:-}"
+    [[ "$w" == --* ]] || continue
+    opt_name="${w%%=*}"
+
+    case "$opt_name" in
+      --catalog|--tool|--installer|--command|--ssh-key)
+        # 반복 지정 가능한 컴포넌트 옵션은 제외하지 않음
+        ;;
+      --local)
+        excluded_opts["--local"]=1
+        excluded_opts["--remote"]=1
+        ;;
+      --remote)
+        excluded_opts["--remote"]=1
+        excluded_opts["--local"]=1
+        ;;
+      --only)
+        excluded_opts["--only"]=1
+        excluded_opts["--skip"]=1
+        ;;
+      --skip)
+        excluded_opts["--skip"]=1
+        excluded_opts["--only"]=1
+        ;;
+      --no-update)
+        excluded_opts["--no-update"]=1
+        excluded_opts["--force-update"]=1
+        ;;
+      --force-update)
+        excluded_opts["--force-update"]=1
+        excluded_opts["--no-update"]=1
+        ;;
+      *)
+        excluded_opts["$opt_name"]=1
+        ;;
+    esac
+  done
+
+  local -a remaining=()
+  local opt
+  for opt in $all_opts; do
+    if [[ -z "${excluded_opts[$opt]:-}" ]]; then
+      remaining+=("$opt")
+    fi
+  done
+
+  printf '%s\n' "${remaining[*]}"
+}
+
+##
 # 콤마(,)로 구분된 다중 값 입력 시 마지막 토큰 기준으로 자동 완성을 수행합니다.
 # 이미 입력된 값은 후보에서 자동으로 제외(중복 제안 금지)합니다.
 #
@@ -644,7 +707,7 @@ _sciectl_completion() {
 
       case "$cur" in
         --catalog=*)
-          _sciectl_complete_csv_values "$catalog_candidates" "${cur#--catalog=}" "--catalog=" "--catalog"
+          _sciectl_complete_csv_values "$catalog_candidates" "${cur#--catalog=}" "--catalog=" "--catalog" "prefix_or_substr"
           return 0
           ;;
         --tool=*)
@@ -652,15 +715,15 @@ _sciectl_completion() {
           return 0
           ;;
         --installer=*)
-          _sciectl_complete_csv_values "$installer_candidates" "${cur#--installer=}" "--installer=" "--installer"
+          _sciectl_complete_csv_values "$installer_candidates" "${cur#--installer=}" "--installer=" "--installer" "prefix_or_substr"
           return 0
           ;;
         --command=*)
-          _sciectl_complete_csv_values "$command_candidates" "${cur#--command=}" "--command=" "--command"
+          _sciectl_complete_csv_values "$command_candidates" "${cur#--command=}" "--command=" "--command" "prefix_or_substr"
           return 0
           ;;
         --ssh-key=*)
-          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key"
+          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key" "prefix_or_substr"
           return 0
           ;;
         --only=*)
@@ -679,7 +742,7 @@ _sciectl_completion() {
 
       case "$prev" in
         --catalog)
-          _sciectl_complete_csv_values "$catalog_candidates" "$cur" "" "--catalog"
+          _sciectl_complete_csv_values "$catalog_candidates" "$cur" "" "--catalog" "prefix_or_substr"
           return 0
           ;;
         --tool)
@@ -687,15 +750,15 @@ _sciectl_completion() {
           return 0
           ;;
         --installer)
-          _sciectl_complete_csv_values "$installer_candidates" "$cur" "" "--installer"
+          _sciectl_complete_csv_values "$installer_candidates" "$cur" "" "--installer" "prefix_or_substr"
           return 0
           ;;
         --command)
-          _sciectl_complete_csv_values "$command_candidates" "$cur" "" "--command"
+          _sciectl_complete_csv_values "$command_candidates" "$cur" "" "--command" "prefix_or_substr"
           return 0
           ;;
         --ssh-key)
-          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key"
+          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key" "prefix_or_substr"
           return 0
           ;;
         --only)
@@ -716,7 +779,7 @@ _sciectl_completion() {
           ;;
       esac
 
-      COMPREPLY=( $(compgen -W "${install_opts[*]}" -- "$cur") )
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${install_opts[*]}")" -- "$cur") )
       return 0
       ;;
 
@@ -740,7 +803,7 @@ _sciectl_completion() {
 
       case "$cur" in
         --catalog=*)
-          _sciectl_complete_csv_values "$catalog_candidates" "${cur#--catalog=}" "--catalog=" "--catalog"
+          _sciectl_complete_csv_values "$catalog_candidates" "${cur#--catalog=}" "--catalog=" "--catalog" "prefix_or_substr"
           return 0
           ;;
         --tool=*)
@@ -748,7 +811,7 @@ _sciectl_completion() {
           return 0
           ;;
         --ssh-key=*)
-          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key"
+          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key" "prefix_or_substr"
           return 0
           ;;
         --target=*)
@@ -758,7 +821,7 @@ _sciectl_completion() {
       esac
       case "$prev" in
         --catalog)
-          _sciectl_complete_csv_values "$catalog_candidates" "$cur" "" "--catalog"
+          _sciectl_complete_csv_values "$catalog_candidates" "$cur" "" "--catalog" "prefix_or_substr"
           return 0
           ;;
         --tool)
@@ -766,7 +829,7 @@ _sciectl_completion() {
           return 0
           ;;
         --ssh-key)
-          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key"
+          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key" "prefix_or_substr"
           return 0
           ;;
         --target)
@@ -774,18 +837,18 @@ _sciectl_completion() {
           return 0
           ;;
       esac
-      COMPREPLY=( $(compgen -W "${manage_opts[*]}" -- "$cur") )
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${manage_opts[*]}")" -- "$cur") )
       return 0
       ;;
 
     refresh)
       local -a refresh_opts=("--local" "--remote" "--no-update" "--force-update" "--version" "--help")
-      COMPREPLY=( $(compgen -W "${refresh_opts[*]}" -- "$cur") )
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${refresh_opts[*]}")" -- "$cur") )
       return 0
       ;;
     rebuild)
       local -a rebuild_opts=("--dry-run" "--local" "--remote" "--no-update" "--force-update" "--version" "--help")
-      COMPREPLY=( $(compgen -W "${rebuild_opts[*]}" -- "$cur") )
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${rebuild_opts[*]}")" -- "$cur") )
       return 0
       ;;
 
@@ -804,7 +867,7 @@ _sciectl_completion() {
           return 0
           ;;
         --ssh-key=*)
-          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key"
+          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key" "prefix_or_substr"
           return 0
           ;;
         --target=*)
@@ -826,7 +889,7 @@ _sciectl_completion() {
           return 0
           ;;
         --ssh-key)
-          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key"
+          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key" "prefix_or_substr"
           return 0
           ;;
         --target)
@@ -838,7 +901,7 @@ _sciectl_completion() {
           return 0
           ;;
       esac
-      COMPREPLY=( $(compgen -W "${list_opts[*]}" -- "$cur") )
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${list_opts[*]}")" -- "$cur") )
       return 0
       ;;
 
@@ -863,7 +926,7 @@ _sciectl_completion() {
 
       case "$cur" in
         --catalog=*)
-          _sciectl_complete_csv_values "$catalog_candidates" "${cur#--catalog=}" "--catalog=" "--catalog"
+          _sciectl_complete_csv_values "$catalog_candidates" "${cur#--catalog=}" "--catalog=" "--catalog" "prefix_or_substr"
           return 0
           ;;
         --tool=*)
@@ -871,21 +934,21 @@ _sciectl_completion() {
           return 0
           ;;
         --installer=*)
-          _sciectl_complete_csv_values "$installer_candidates" "${cur#--installer=}" "--installer=" "--installer"
+          _sciectl_complete_csv_values "$installer_candidates" "${cur#--installer=}" "--installer=" "--installer" "prefix_or_substr"
           return 0
           ;;
         --command=*)
-          _sciectl_complete_csv_values "$command_candidates" "${cur#--command=}" "--command=" "--command"
+          _sciectl_complete_csv_values "$command_candidates" "${cur#--command=}" "--command=" "--command" "prefix_or_substr"
           return 0
           ;;
         --ssh-key=*)
-          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key"
+          _sciectl_complete_csv_values "$key_candidates" "${cur#--ssh-key=}" "--ssh-key=" "--ssh-key" "prefix_or_substr"
           return 0
           ;;
       esac
       case "$prev" in
         --catalog)
-          _sciectl_complete_csv_values "$catalog_candidates" "$cur" "" "--catalog"
+          _sciectl_complete_csv_values "$catalog_candidates" "$cur" "" "--catalog" "prefix_or_substr"
           return 0
           ;;
         --tool)
@@ -893,19 +956,19 @@ _sciectl_completion() {
           return 0
           ;;
         --installer)
-          _sciectl_complete_csv_values "$installer_candidates" "$cur" "" "--installer"
+          _sciectl_complete_csv_values "$installer_candidates" "$cur" "" "--installer" "prefix_or_substr"
           return 0
           ;;
         --command)
-          _sciectl_complete_csv_values "$command_candidates" "$cur" "" "--command"
+          _sciectl_complete_csv_values "$command_candidates" "$cur" "" "--command" "prefix_or_substr"
           return 0
           ;;
         --ssh-key)
-          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key"
+          _sciectl_complete_csv_values "$key_candidates" "$cur" "" "--ssh-key" "prefix_or_substr"
           return 0
           ;;
       esac
-      COMPREPLY=( $(compgen -W "${info_opts[*]}" -- "$cur") )
+      COMPREPLY=( $(compgen -W "$(_sciectl_filter_used_options "${info_opts[*]}")" -- "$cur") )
       return 0
       ;;
   esac
