@@ -8,6 +8,7 @@
 # 1. insert 'source <path>/ssh-proxy.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 # 2. copy the above file to /usr/share/bash-completion/completions/ssh-proxy (1st) or /etc/bash_completion.d/ssh-proxy.completion (2nd) for all users.
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.10.28.1"
 
 # =======================================
 # [Bash Completion Parameter Description]

@@ -24,6 +24,7 @@
 # - $2: arg4
 # - $3: arg3
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.10.28.1"
 
 ##
 # mtr-netstat-conns 스크립트의 자동완성(Auto-completion)을 지원하는 함수입니다.

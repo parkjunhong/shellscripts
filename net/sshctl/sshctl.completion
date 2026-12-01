@@ -9,6 +9,7 @@
 #   2. copy the above file to /etc/bash_completion.d/ or insert 'source <path>/sshctl.completion' into
 #      /etc/bashrc for all users.
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.11.27.3"
 
 # =======================================
 # Global Reserved Variables

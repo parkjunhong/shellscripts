@@ -8,6 +8,7 @@
 #   1. insert 'source <path>/replace-codeblock.completion' into ~/bin/.bashrc or ~/bin/.bash_profile for personal usage.
 #   2. copy the file to /etc/bash_completion.d/ or insert 'source <path>/replace-codeblock.completion' into /etc/bashrc for all users.
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.10.28.1"
 
 # =======================================
 # Global Reserved Variables
