@@ -8,6 +8,7 @@
 # 1. insert 'source <path>/asr-cli.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 # 2. copy the completion file to /usr/share/bash-completion/completions/asr-cli (1st) or /etc/bash_completion.d/asr-cli.completion (2nd) for all users.
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.11.04.1"
 
 # =======================================
 # [Bash Completion Parameter Description]

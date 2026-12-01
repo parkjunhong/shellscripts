@@ -8,6 +8,7 @@
 # 1. insert 'source <path>/scp-dir.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 # 2. copy the above file to /usr/share/bash-completion/completions/scp-dir (1st) or /etc/bash_completion.d/scp-dir.completion (2nd) for all users.
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.10.28.1"
 
 # =======================================
 # [Bash Completion Parameter Description]

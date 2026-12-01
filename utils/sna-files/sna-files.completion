@@ -1,4 +1,5 @@
 # Bash completion script for sna-files
+# readonly SCRIPT_FILE_VERSION="2026.10.28.1"
 
 # =======================================
 # @author   : parkjunhong77@gmail.com
