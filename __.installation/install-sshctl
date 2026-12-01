@@ -45,7 +45,7 @@ SSHCTL_MAN7_URL="https://raw.githubusercontent.com/parkjunhong/shellscripts/refs
 # 설치 경로 정의
 # ----------------------------------------------------------------------
 # sshctl 실행 파일 설치 경로
-SSHCTL_TARGET_DIR="${HOME}/bin"
+SSHCTL_TARGET_DIR="${HOME}/.local/bin"
 
 # bash completion 설치 경로
 COMPLETION_TARGET_DIR="/etc/bash_completion.d"

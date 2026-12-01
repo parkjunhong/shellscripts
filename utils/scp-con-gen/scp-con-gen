@@ -9,7 +9,7 @@
 # @installation : scriptctl install --script scp-con-gen
 # ==============================================================================
 
-readonly SCRIPT_FILE_VERSION="2026.10.28.1"
+readonly SCRIPT_FILE_VERSION="2026.12.01.1"
 
 FILENAME=$(basename $0)
 help(){
@@ -85,7 +85,8 @@ do
 	((idx++))
 done
 
-FILENAME="$HOME/bin/$filename"
+mkdir -p "$HOME/.local/bin"
+FILENAME="$HOME/.local/bin/$filename"
 if [ -d $FILENAME ];
 then
 	help "$FILENAME is not valid. It is a directory."
@@ -135,7 +136,7 @@ echo "" >> "$FILENAME"
 echo "exit 0" >> "$FILENAME"
 
 echo
-echo "*** '$filename' was created at $HOME/bin"
+echo "*** '$filename' was created at $HOME/.local/bin"
 echo
 echo "*** chmod +x $FILENAME"
 chmod +x $FILENAME
