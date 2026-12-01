@@ -13,7 +13,7 @@
 set -Eeuo pipefail
 
 readonly FILENAME="$(basename "$0")"
-readonly SCRIPT_FILE_VERSION="2026.11.24.1"
+readonly SCRIPT_FILE_VERSION="2026.12.01.1"
 readonly REPO_BASE_URL="${SCRIPTCTL_REPO_URL:-https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main}"
 
 # OS 핵심 유틸리티 보호 블랙리스트 (설치 덮어쓰기 및 삭제 양방향 차단)
@@ -86,14 +86,14 @@ help() {
   $FILENAME install --help
 
 📝 설명 (Description):
-  지정된 커스텀 스크립트를 개인 실행 공간(\$HOME/bin) 또는 전역 실행 공간(/usr/local/bin)에 설치하고,
+  지정된 커스텀 스크립트를 개인 실행 공간(\$HOME/.local/bin) 또는 전역 실행 공간(/usr/local/bin)에 설치하고,
   동일 디렉토리에 연관된 '<script>.completion' 파일 및 'man/' 디렉토리 하위의 매뉴얼 페이지(*.1, *.5, *.7 등)가
   존재하면 시스템 자동 완성 경로 및 표준 man 경로에 함께 설치합니다.
 
 ⚙️  옵션 (Options):
   --script <PATH>           설치할 스크립트 파일 경로 (필수, 절대/상대 경로 지원)
   --target <local|global>   설치 대상 범위 (기본값: local)
-                            - local  : 개인 사용자 전용 (\$HOME/bin, ~/.local/share/man)
+                            - local  : 개인 사용자 전용 (\$HOME/.local/bin, ~/.local/share/man)
                             - global : 전체 사용자 공용 (/usr/local/bin, /usr/local/share/man)
   --force                   동일 이름의 파일이 이미 설치되어 있을 때 확인 없이 덮어쓰기
   --dry-run                 실제 설치를 수행하지 않고 예정된 작업 과정과 필요 권한만 출력
@@ -182,7 +182,7 @@ EOF
 ⚙️  명령어별 주요 옵션:
   [install]
     --script <PATH>               설치할 스크립트 경로 (필수, 절대/상대 경로)
-    --target <local|global>       설치 범위 (기본값: local -> \$HOME/bin, global -> /usr/local/bin)
+    --target <local|global>       설치 범위 (기본값: local -> \$HOME/.local/bin, global -> /usr/local/bin)
     --force                       기존 파일 확인 없이 덮어쓰기
     --dry-run                     작업 과정만 시뮬레이션 출력
 
@@ -1104,7 +1104,7 @@ cmd_install() {
   local need_create_dir=false
 
   if [[ "$target_scope" == "local" ]]; then
-    install_dir="${HOME}/bin"
+    install_dir="${HOME}/.local/bin"
     if [[ -e "$install_dir" || -L "$install_dir" ]]; then
       if [[ ! -d "$install_dir" ]]; then
         echo >&2
@@ -1502,9 +1502,9 @@ cmd_remove() {
   fi
 
   if [[ "$target_scope" == "local" || "$target_scope" == "all" ]]; then
-    if [[ -e "${HOME}/bin" && ! -d "${HOME}/bin" ]]; then
-      echo "⚠️  [경고] '${HOME}/bin' 경로가 디렉토리가 아닌 파일로 존재합니다:" >&2
-      ls -ld "${HOME}/bin" >&2 || true
+    if [[ -e "${HOME}/.local/bin" && ! -d "${HOME}/.local/bin" ]]; then
+      echo "⚠️  [경고] '${HOME}/.local/bin' 경로가 디렉토리가 아닌 파일로 존재합니다:" >&2
+      ls -ld "${HOME}/.local/bin" >&2 || true
     fi
   fi
 
