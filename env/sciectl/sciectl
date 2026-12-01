@@ -37,7 +37,7 @@ import unicodedata
 import urllib.parse
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.11.27.1"
+SCRIPT_FILE_VERSION="2026.12.01.1"
 # 구버전 sciectl(<=2026.11.23.1) 자가 업데이트 하위 호환성 유지용 (추후 제거 예정)
 SCIECTL_VERSION = "2026.11.25.6"
 REPO_BASE_URL = os.environ.get(
@@ -494,6 +494,7 @@ def print_help(cause: str = "", line: str = "unknown", subcmd: str = "") -> None
   refresh     Bash 자동완성(<TAB>)용 카탈로그 및 컴포넌트 캐시 즉시 최신화
 
 ⚙️  공통 옵션 (Common Options):
+  --rebuild                     설치된 도구의 구성/경로 보정 체인 실행 (asis -> tobe)
   --no-update                   자가 업데이트(Self-Update) 건너뛰기
   --force-update                원격 저장소 최신 버전으로 강제 자가 업데이트
   --version                     버전 정보 출력
@@ -1198,10 +1199,12 @@ def parse_manifest_file(meta_path: Path) -> Dict[str, str]:
 def _atomic_move_file(src: Path, dest: Path, use_sudo: bool, mode: str = "644") -> bool:
     try:
         if use_sudo:
+            owner_group = "root:wheel" if TARGET_OS == "darwin" else "root:root"
             r1 = run_cmd(["sudo", "mkdir", "-p", str(dest.parent)])
             r2 = run_cmd(["sudo", "mv", "-f", str(src), str(dest)])
-            r3 = run_cmd(["sudo", "chmod", mode, str(dest)])
-            return r1.returncode == 0 and r2.returncode == 0 and r3.returncode == 0
+            r3 = run_cmd(["sudo", "chown", owner_group, str(dest)])
+            r4 = run_cmd(["sudo", "chmod", mode, str(dest)])
+            return r1.returncode == 0 and r2.returncode == 0 and r3.returncode == 0 and r4.returncode == 0
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dest))
         os.chmod(dest, int(mode, 8))
@@ -1361,20 +1364,40 @@ def manifest_collect_known_keys(ctx: AppContext) -> List[str]:
     return ["ymtech-internal", "letsencrypt"]
 
 
+def _get_local_completion_dir() -> Path:
+    """사용자(local) 범위의 Bash Completion 설치 디렉토리를 반환합니다."""
+    if TARGET_OS == "darwin":
+        return Path.home() / ".bash_completion.d"
+    xdg_data = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return xdg_data / "bash-completion" / "completions"
+
+
+def _get_local_completion_file(cmd_name: str) -> Path:
+    """사용자(local) 범위의 Bash Completion 대상 파일 경로를 반환합니다."""
+    comp_dir = _get_local_completion_dir()
+    if TARGET_OS == "darwin":
+        return comp_dir / f"{cmd_name}.completion"
+    return comp_dir / cmd_name
+
+
 def manifest_discover_companions(cmd_name: str, target_scope: str = "local") -> Tuple[str, str]:
-    comp_candidates = [
+    global_candidates = [
         Path(f"/usr/share/bash-completion/completions/{cmd_name}"),
         Path(f"/etc/bash_completion.d/{cmd_name}.completion"),
-        Path.home() / ".bash_completion.d" / f"{cmd_name}.completion",
     ]
     if TARGET_OS == "darwin" and shutil.which("brew"):
         res = run_cmd(["brew", "--prefix"], timeout=5)
         bp = (res.stdout or "").strip()
         if bp:
-            comp_candidates = [
+            global_candidates = [
                 Path(bp) / "etc" / "bash_completion.d" / f"{cmd_name}.completion",
                 Path(bp) / "share" / "bash-completion" / "completions" / cmd_name,
-            ] + comp_candidates
+            ] + global_candidates
+
+    if target_scope == "local":
+        comp_candidates = [_get_local_completion_file(cmd_name), Path.home() / ".bash_completion.d" / f"{cmd_name}.completion"] + global_candidates
+    else:
+        comp_candidates = global_candidates + [_get_local_completion_file(cmd_name)]
 
     found_comp = ""
     for cand in comp_candidates:
@@ -1539,7 +1562,7 @@ def _self_sync_companions(ctx: AppContext, current_script: Path) -> None:
                 tmp_lc.unlink(missing_ok=True)
 
     can_sync_comp = True
-    if TARGET_OS != "darwin":
+    if scope == "global" and TARGET_OS != "darwin":
         std_comp_dir = ""
         if shutil.which("pkg-config"):
             r = run_cmd(["pkg-config", "--variable=completionsdir", "bash-completion"], timeout=3)
@@ -1557,7 +1580,7 @@ def _self_sync_companions(ctx: AppContext, current_script: Path) -> None:
 
     comp_path = ""
     if can_sync_comp:
-        comp_path = install_completion(ctx, "env/sciectl/sciectl.completion", "sciectl", force_overwrite=True, quiet=True)
+        comp_path = install_completion(ctx, "env/sciectl/sciectl.completion", "sciectl", scope=scope, force_overwrite=True, quiet=True)
 
     can_sync_man = True
     if scope == "global" and not os.access("/usr/local/share/man", os.W_OK):
@@ -2007,22 +2030,29 @@ def install_completion(
     ctx: AppContext,
     comp_ref: str,
     target_cmd: str,
+    scope: str = "local",
     force_overwrite: bool = False,
     quiet: bool = False,
 ) -> str:
-    """Bash Completion 파일을 시스템 표준 경로에 설치합니다."""
-    if TARGET_OS == "darwin":
-        comp_dir: Optional[Path] = None
+    """Bash Completion 파일을 설치 범위(local/global)에 맞는 표준 경로에 설치합니다."""
+    if scope == "local":
+        comp_dir = _get_local_completion_dir()
+        comp_dir.mkdir(parents=True, exist_ok=True)
+        use_sudo = False
+    elif TARGET_OS == "darwin":
+        comp_dir_opt: Optional[Path] = None
         if shutil.which("brew"):
             bp = (run_cmd(["brew", "--prefix"], timeout=5).stdout or "").strip()
             if bp:
                 if (Path(bp) / "etc" / "bash_completion.d").is_dir():
-                    comp_dir = Path(bp) / "etc" / "bash_completion.d"
+                    comp_dir_opt = Path(bp) / "etc" / "bash_completion.d"
                 elif (Path(bp) / "share" / "bash-completion" / "completions").is_dir():
-                    comp_dir = Path(bp) / "share" / "bash-completion" / "completions"
-        if comp_dir is None:
-            comp_dir = Path.home() / ".bash_completion.d"
-            comp_dir.mkdir(parents=True, exist_ok=True)
+                    comp_dir_opt = Path(bp) / "share" / "bash-completion" / "completions"
+        if comp_dir_opt is None:
+            comp_dir_opt = Path.home() / ".bash_completion.d"
+            comp_dir_opt.mkdir(parents=True, exist_ok=True)
+        comp_dir = comp_dir_opt
+        use_sudo = not os.access(comp_dir, os.W_OK)
     else:
         comp_dir_str = ""
         if shutil.which("pkg-config"):
@@ -2035,6 +2065,7 @@ def install_completion(
             comp_dir_str = "/etc/bash_completion.d"
             run_cmd(["sudo", "mkdir", "-p", comp_dir_str])
         comp_dir = Path(comp_dir_str)
+        use_sudo = not os.access(comp_dir, os.W_OK)
 
     data, _ = ctx.fetch_bytes(comp_ref)
     if data is None:
@@ -2044,8 +2075,6 @@ def install_completion(
         target_comp_file = comp_dir / f"{target_cmd}.completion"
     else:
         target_comp_file = comp_dir / target_cmd
-
-    use_sudo = not os.access(comp_dir, os.W_OK)
     with tempfile.NamedTemporaryFile("wb", prefix=f"{target_cmd}.comp.", delete=False) as tf:
         tf.write(data)
         temp_comp = Path(tf.name)
@@ -2300,7 +2329,7 @@ def install_tool(
     man_paths = ""
     if sync_companions:
         comp_force = force_overwrite or auto_yes
-        comp_path = install_completion(ctx, f"{resolved_ref}.completion", target_cmd, force_overwrite=comp_force)
+        comp_path = install_completion(ctx, f"{resolved_ref}.completion", target_cmd, scope=target_scope, force_overwrite=comp_force)
         man_paths = install_manpages(ctx, resolved_ref, target_cmd, scope=target_scope, force_overwrite=comp_force)
 
     if not target_cmd.endswith(".sh"):
@@ -3731,6 +3760,176 @@ def cmd_refresh(ctx: AppContext, args: Sequence[str]) -> None:
 # ==============================================================================
 # 메인 엔트리포인트 (Main Dispatcher)
 # ==============================================================================
+def _is_global_completion_path(comp_path: Path) -> bool:
+    """주어진 자동완성 파일 경로가 시스템 전역 경로인지 판별합니다."""
+    s = str(comp_path)
+    return s.startswith("/usr/share/bash-completion/") or s.startswith("/etc/bash_completion.d/")
+
+
+def rebuild_local_bash_completion(ctx: AppContext, dry_run: bool = False) -> int:
+    """--target local 도구의 전역 bash-completion 파일을 사용자별 경로로 이관 보정합니다."""
+    print()
+    print("############### rebuild_local_bash_completion ###############")
+    local_records = [r for r in manifest_list_installed(ctx, "local") if r.rec_type == "tool"]
+    global_cmds = {r.name for r in manifest_list_installed(ctx, "global") if r.rec_type == "tool"}
+
+    if not local_records:
+        echo_i(" - 보정할 '--target local' 설치 도구가 없습니다.")
+        return 0
+
+    changed_cnt = 0
+    for rec in local_records:
+        cmd_name = rec.name
+        fields = parse_manifest_file(Path(rec.meta_file))
+        recorded_comp = fields.get("COMPLETION_PATH", "")
+        target_local_comp = _get_local_completion_file(cmd_name)
+
+        global_cands: List[Path] = [
+            Path(f"/usr/share/bash-completion/completions/{cmd_name}"),
+            Path(f"/etc/bash_completion.d/{cmd_name}.completion"),
+        ]
+        if recorded_comp:
+            rec_p = Path(recorded_comp)
+            if _is_global_completion_path(rec_p) and rec_p not in global_cands:
+                global_cands.insert(0, rec_p)
+
+        found_globals = [p for p in global_cands if p.is_file() or p.is_symlink()]
+        if not found_globals:
+            if recorded_comp and recorded_comp != str(target_local_comp) and target_local_comp.is_file():
+                if dry_run:
+                    echo_i(f" - [DRY-RUN] '{cmd_name}' 매니페스트 COMPLETION_PATH 갱신 예정: {target_local_comp}")
+                else:
+                    manifest_save_tool(
+                        rec.rec_id,
+                        cmd_name,
+                        "local",
+                        fields.get("VERSION", ""),
+                        rec.primary_path,
+                        str(target_local_comp),
+                        fields.get("MAN_PATHS", ""),
+                    )
+                    echo_i(f" - '{cmd_name}' 매니페스트 COMPLETION_PATH를 보정했습니다: {target_local_comp}")
+                changed_cnt += 1
+            continue
+
+        src_global = found_globals[0]
+        keep_global = cmd_name in global_cmds
+
+        if dry_run:
+            echo_i(f" - [DRY-RUN] '{cmd_name}' completion 이관 예정: {src_global} -> {target_local_comp}")
+            for gp in found_globals:
+                if keep_global:
+                    echo_w(f" - [DRY-RUN] '{cmd_name}'는 '--target global'로도 설치되어 있어 전역 파일 유지: {gp}")
+                else:
+                    echo_i(f" - [DRY-RUN] 전역 completion 삭제 예정: {gp}")
+            changed_cnt += 1
+            continue
+
+        try:
+            data = src_global.read_bytes()
+        except OSError as exc:
+            echo_e(f" - [❌] '{cmd_name}' 전역 completion 읽기 실패 ({src_global}): {exc}")
+            continue
+
+        target_local_comp.parent.mkdir(parents=True, exist_ok=True)
+        need_write = True
+        if target_local_comp.is_file():
+            try:
+                need_write = target_local_comp.read_bytes() != data
+            except OSError:
+                need_write = True
+
+        if need_write:
+            with tempfile.NamedTemporaryFile("wb", prefix=f"{cmd_name}.comp.", delete=False) as tf:
+                tf.write(data)
+                tmp_comp = Path(tf.name)
+            if not _atomic_move_file(tmp_comp, target_local_comp, use_sudo=False, mode="644"):
+                tmp_comp.unlink(missing_ok=True)
+                echo_e(f" - [❌] '{cmd_name}' 사용자 completion 저장 실패: {target_local_comp}")
+                continue
+            echo_i(f" - '{cmd_name}' completion을 사용자 경로로 이관했습니다: {target_local_comp}")
+        else:
+            echo_i(f" - '{cmd_name}' 사용자 completion이 이미 최신 상태입니다: {target_local_comp}")
+
+        if keep_global:
+            echo_w(f" - '{cmd_name}'는 '--target global'로도 설치되어 있어 전역 completion 파일을 유지합니다.")
+        else:
+            for gp in found_globals:
+                if os.access(gp, os.W_OK) and os.access(gp.parent, os.W_OK):
+                    gp.unlink(missing_ok=True)
+                    echo_i(f" - 전역 completion 파일을 삭제했습니다: {gp}")
+                else:
+                    res = run_cmd(["sudo", "rm", "-f", "--", str(gp)])
+                    if res.returncode == 0:
+                        echo_i(f" - 전역 completion 파일을 삭제했습니다: {gp}")
+                    else:
+                        echo_w(f" - [⚠️] 전역 completion 파일 삭제 실패 (수동 확인 필요): {gp}")
+
+        manifest_save_tool(
+            rec.rec_id,
+            cmd_name,
+            "local",
+            fields.get("VERSION", ""),
+            rec.primary_path,
+            str(target_local_comp),
+            fields.get("MAN_PATHS", ""),
+        )
+        changed_cnt += 1
+
+    if changed_cnt == 0:
+        echo_i(" - 모든 '--target local' 도구의 bash-completion 위치가 이미 정상입니다.")
+    else:
+        echo_i(f" - bash-completion 위치 보정 완료 (대상: {changed_cnt}건).")
+    return changed_cnt
+
+
+def rebuild(ctx: AppContext, args: Sequence[str]) -> None:
+    """설치된 도구의 상태 보정(asis -> tobe) 체인 작업을 순차 수행합니다."""
+    p = argparse.ArgumentParser(prog=f"{FILENAME} --rebuild", add_help=False)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--local", action="store_true")
+    p.add_argument("--remote", action="store_true")
+    p.add_argument("--help", action="store_true")
+    try:
+        ns, unknown = p.parse_known_args(list(args))
+    except SystemExit:
+        error_exit("옵션 파싱에 실패했습니다.", subcmd="")
+
+    if ns.help:
+        print(f"""
+🔧 사용법 (Usage - --rebuild):
+  {FILENAME} --rebuild [--dry-run] [--local|--remote] [--no-update] [--force-update]
+
+📝 설명 (Description):
+  현재 시스템에 설치된 도구의 구성 및 경로를 최신 표준(asis -> tobe)으로 일괄 보정합니다.
+  1. --target local 도구의 전역 bash-completion 파일을 사용자별 경로로 이관 보정
+
+⚙️  옵션 (Options):
+  --dry-run       실제 파일 이동/삭제 없이 보정 대상만 미리보기
+  --local         로컬 저장소 기준으로 카탈로그/도구 식별
+  --remote        원격 저장소 기준으로 카탈로그/도구 식별
+  --help          --rebuild 도움말 출력""")
+        return
+
+    if unknown:
+        error_exit(f"알 수 없는 옵션입니다: {unknown[0]}")
+
+    if ns.local and ns.remote:
+        error_exit("'--local'과 '--remote'는 동시에 지정할 수 없습니다.")
+    if ns.local:
+        ctx.source_mode = "local"
+    elif ns.remote:
+        ctx.source_mode = "remote"
+
+    print("============================================================")
+    print(f" 🔧 {FILENAME} --rebuild (설치 환경 보정 체인 실행)")
+    print("============================================================")
+
+    # 1. --target local 인 경우 bash completion 위치 보정
+    rebuild_local_bash_completion(ctx, dry_run=ns.dry_run)
+    # 향후 추가적인 보정 체인 함수는 이 아래에 순차 추가
+
+
 def main(argv: Sequence[str]) -> int:
     _init_notice_file()
     ctx = AppContext()
@@ -3755,6 +3954,9 @@ def main(argv: Sequence[str]) -> int:
         cmd_info(ctx, rest)
     elif first == "refresh":
         cmd_refresh(ctx, rest)
+    elif "--rebuild" in normalized:
+        rebuild_args = [a for a in normalized if a != "--rebuild"]
+        rebuild(ctx, rebuild_args)
     elif first == "--help":
         print_help()
     elif first == "--version":

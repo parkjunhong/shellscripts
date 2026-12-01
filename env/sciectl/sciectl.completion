@@ -589,7 +589,7 @@ _sciectl_completion() {
       local -a top_opts=(
         "--catalog" "--tool" "--installer" "--command" "--ssh-key"
         "--only" "--skip" "--user" "--target" "--local" "--remote"
-        "--no-update" "--force-update" "--version"
+        "--no-update" "--force-update" "--rebuild" "--version"
         "--yes" "--force" "--dry-run" "--all" "--no-default-opts" "--help"
       )
       COMPREPLY=( $(compgen -W "${top_opts[*]}" -- "$cur") )
@@ -609,7 +609,9 @@ _sciectl_completion() {
   _sciectl_load_candidates
 
   local subcmd="${COMP_WORDS[1]:-}"
-  if [[ "$subcmd" == --* ]]; then
+  if [[ "$subcmd" == "--rebuild" ]]; then
+    subcmd="rebuild"
+  elif [[ "$subcmd" == --* ]]; then
     subcmd="install"
   fi
 
@@ -635,7 +637,7 @@ _sciectl_completion() {
 
       install_opts+=(
         "--only" "--skip" "--user" "--target" "--local" "--remote"
-        "--no-update" "--force-update" "--version"
+        "--no-update" "--force-update" "--rebuild" "--version"
         "--yes" "--force" "--dry-run" "--all" "--no-default-opts" "--help"
       )
 
@@ -778,6 +780,11 @@ _sciectl_completion() {
     refresh)
       local -a refresh_opts=("--local" "--remote" "--no-update" "--force-update" "--version" "--help")
       COMPREPLY=( $(compgen -W "${refresh_opts[*]}" -- "$cur") )
+      return 0
+      ;;
+    rebuild)
+      local -a rebuild_opts=("--dry-run" "--local" "--remote" "--no-update" "--force-update" "--version" "--help")
+      COMPREPLY=( $(compgen -W "${rebuild_opts[*]}" -- "$cur") )
       return 0
       ;;
 
