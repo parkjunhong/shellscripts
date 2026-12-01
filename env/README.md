@@ -64,9 +64,7 @@ env/
 ├── installers/
 │   ├── install-htop.sh                                     # EPEL/Universe 저장소 구성 및 htop 설치 모듈
 │   ├── install-maven-3.9.15.sh                             # Apache Maven 3.9.15 바이너리(/opt) 설치 모듈
-│   ├── install-temurin-25-jdk.sh                           # Adoptium Temurin 25 JDK 저장소 및 패키지 설치 모듈
-│   ├── install-update-java-config.sh                       # update-java-config 설치 및 ~/.bashrc 연동 모듈
-│   └── install-update-mvn-config.sh                        # update-mvn-config 설치 및 ~/.bashrc 연동 모듈
+│   └── install-temurin-25-jdk.sh                           # Adoptium Temurin 25 JDK 저장소 및 패키지 설치 모듈
 ├── commands/
 │   └── firewall-cmd-set-priority.sh                        # Firewalld 구동 검증 및 Zone 우선순위 설정 모듈
 └── keys/
