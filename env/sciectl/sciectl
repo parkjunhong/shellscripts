@@ -38,7 +38,7 @@ import unicodedata
 import urllib.parse
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.01.6"
+SCRIPT_FILE_VERSION="2026.12.01.7"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -1216,6 +1216,93 @@ def _atomic_move_file(src: Path, dest: Path, use_sudo: bool, mode: str = "644") 
         return False
 
 
+def _merge_tracked_items(sep: str, *groups: str) -> str:
+    """구분자로 연결된 추적 항목들을 순서를 유지하며 중복 제거하여 결합합니다."""
+    seen: Set[str] = set()
+    merged: List[str] = []
+    for grp in groups:
+        if not grp:
+            continue
+        for item in grp.split(sep):
+            item = item.strip()
+            if item and item not in seen:
+                seen.add(item)
+                merged.append(item)
+    return sep.join(merged)
+
+
+def _shell_block_markers(block_id: str) -> Tuple[str, str]:
+    """쉘 설정 파일 내 도구별 관리 블록의 시작/종료 마커 문자열을 반환합니다."""
+    return (
+        f"# >>> sciectl:tool:{block_id} >>>",
+        f"# <<< sciectl:tool:{block_id} <<<",
+    )
+
+
+def _write_text_preserving_perms(target_file: Path, new_text: str) -> bool:
+    """대상 파일에 내용을 원자적으로 기록합니다 (권한 부족 시 sudo 사용)."""
+    use_sudo = (
+        (target_file.exists() and not os.access(target_file, os.W_OK))
+        or (not target_file.exists() and not os.access(target_file.parent, os.W_OK))
+    )
+    mode = "644"
+    if target_file.exists():
+        try:
+            mode = format(target_file.stat().st_mode & 0o777, "o")
+        except OSError:
+            mode = "644"
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", prefix="sciectl_blk.", delete=False) as tf:
+            tf.write(new_text)
+            tmp_path = Path(tf.name)
+        return _atomic_move_file(tmp_path, target_file, use_sudo=use_sudo, mode=mode)
+    except OSError:
+        return False
+
+
+def _remove_shell_block(target_file: Path, block_id: str, dry_run: bool = False) -> bool:
+    """대상 파일에서 지정한 block_id에 해당하는 마커 구간을 제거합니다."""
+    if not target_file.is_file():
+        return False
+    start_marker, end_marker = _shell_block_markers(block_id)
+    try:
+        lines = target_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+
+    new_lines: List[str] = []
+    in_block = False
+    removed = False
+    for ln in lines:
+        stripped = ln.strip()
+        if not in_block and stripped == start_marker:
+            in_block = True
+            removed = True
+            continue
+        if in_block:
+            if stripped == end_marker:
+                in_block = False
+            continue
+        new_lines.append(ln)
+
+    if not removed:
+        return False
+    if dry_run:
+        return True
+
+    # 제거 후 연속된 빈 줄 정리 (최대 1개 빈 줄만 남김)
+    cleaned: List[str] = []
+    for ln in new_lines:
+        if ln == "" and cleaned and cleaned[-1] == "":
+            continue
+        cleaned.append(ln)
+    while cleaned and cleaned[-1] == "":
+        cleaned.pop()
+
+    new_text = ("\n".join(cleaned) + "\n") if cleaned else ""
+    return _write_text_preserving_perms(target_file, new_text)
+
+
 def manifest_save_tool(
     tool_id: str,
     cmd_name: str,
@@ -1224,6 +1311,9 @@ def manifest_save_tool(
     bin_path: str,
     comp_path: str = "",
     man_paths: str = "",
+    extra_files: str = "",
+    extra_dirs: str = "",
+    shell_blocks: str = "",
 ) -> None:
     meta_dir = manifest_tools_dir(target_scope)
     meta_file = meta_dir / f"{cmd_name}.meta"
@@ -1239,6 +1329,9 @@ def manifest_save_tool(
         f"BIN_PATH={bin_path}",
         f"COMPLETION_PATH={comp_path}",
         f"MAN_PATHS={man_paths}",
+        f"EXTRA_FILES={extra_files}",
+        f"EXTRA_DIRS={extra_dirs}",
+        f"SHELL_BLOCKS={shell_blocks}",
         f"INSTALLED_AT={installed_at}",
         f"UPDATED_AT={now}",
         "",
@@ -2387,10 +2480,26 @@ def install_tool(
 
     comp_path = ""
     man_paths = ""
+    extra_files = ""
+    extra_dirs = ""
+    shell_blocks = ""
+
+    existing_meta = parse_manifest_file(manifest_tools_dir(target_scope) / f"{target_cmd}.meta")
     if sync_companions:
         comp_force = force_overwrite or auto_yes
         comp_path = install_completion(ctx, f"{resolved_ref}.completion", target_cmd, scope=target_scope, force_overwrite=comp_force)
         man_paths = install_manpages(ctx, resolved_ref, target_cmd, scope=target_scope, force_overwrite=comp_force)
+        hook_files, hook_dirs, hook_blocks = run_tool_post_install(
+            ctx,
+            resolved_ref,
+            target_cmd,
+            target_scope=target_scope,
+            dest_bin=dest_bin,
+            auto_yes=auto_yes,
+        )
+        extra_files = _merge_tracked_items(":", existing_meta.get("EXTRA_FILES", ""), hook_files)
+        extra_dirs = _merge_tracked_items(":", existing_meta.get("EXTRA_DIRS", ""), hook_dirs)
+        shell_blocks = _merge_tracked_items(";", existing_meta.get("SHELL_BLOCKS", ""), hook_blocks)
 
     if not target_cmd.endswith(".sh"):
         _remove_legacy_sh_tool(f"{target_cmd}.sh", bin_dir)
@@ -2399,10 +2508,103 @@ def install_tool(
         installed_ver = extract_script_version(dest_bin)
         if not sync_companions:
             comp_path, man_paths = manifest_discover_companions(target_cmd, target_scope)
+            extra_files = existing_meta.get("EXTRA_FILES", "")
+            extra_dirs = existing_meta.get("EXTRA_DIRS", "")
+            shell_blocks = existing_meta.get("SHELL_BLOCKS", "")
         meta_tool_id = raw_id
         if not resolved_ref.startswith(("https://", "http://")):
             meta_tool_id = str(Path(resolved_ref).parent)
-        manifest_save_tool(meta_tool_id, target_cmd, target_scope, installed_ver, str(dest_bin), comp_path, man_paths)
+        manifest_save_tool(
+            meta_tool_id,
+            target_cmd,
+            target_scope,
+            installed_ver,
+            str(dest_bin),
+            comp_path,
+            man_paths,
+            extra_files=extra_files,
+            extra_dirs=extra_dirs,
+            shell_blocks=shell_blocks,
+        )
+
+
+def run_tool_post_install(
+    ctx: AppContext,
+    resolved_ref: str,
+    target_cmd: str,
+    target_scope: str,
+    dest_bin: Path,
+    auto_yes: bool = False,
+) -> Tuple[str, str, str]:
+    """도구 동반 후처리 훅(<tool>.post-install)이 존재하면 실행하고 추적된 산출물을 반환합니다."""
+    hook_ref = f"{resolved_ref}.post-install"
+    data, _ = ctx.fetch_bytes(hook_ref)
+    if data is None or not data.strip():
+        return "", "", ""
+
+    ref_hash = hashlib.md5(hook_ref.encode("utf-8")).hexdigest()
+    temp_hook = Path(f"/tmp/sciectl_post_{ref_hash}.sh")
+    temp_helper = Path(f"/tmp/sciectl_post_helper_{os.getpid()}.sh")
+    track_file = Path(f"/tmp/sciectl_track_{os.getpid()}_{ref_hash}.tmp")
+    try:
+        temp_hook.unlink(missing_ok=True)
+        temp_hook.write_bytes(data)
+        if temp_hook.is_symlink():
+            echo_e(f" - [❌] 심볼릭 링크 공격이 감지되어 후처리 훅 실행을 중단합니다: {temp_hook}")
+            return "", "", ""
+
+        os.chmod(temp_hook, 0o700)
+        temp_helper.write_text(_build_bash_env_helper(), encoding="utf-8")
+        os.chmod(temp_helper, 0o600)
+        track_file.write_text("", encoding="utf-8")
+
+        echo_i(f" - '{target_cmd}' 후처리 설정 훅(.post-install) 실행 중...")
+        sub_env = os.environ.copy()
+        sub_env["BASH_ENV"] = str(temp_helper)
+        sub_env["NOTICE_MESSAGES_TEMP_FILE"] = str(NOTICE_MESSAGES_TEMP_FILE)
+        sub_env["SCIECTL_TRACK_FILE"] = str(track_file)
+        sub_env["SCIECTL_TOOL_NAME"] = target_cmd
+        sub_env["SCIECTL_DEST_BIN"] = str(dest_bin)
+        sub_env["SCIECTL_TARGET_SCOPE"] = target_scope
+        sub_env["SCIECTL_BASH_ENV_FILE"] = str(BASH_ENV_FILE)
+        sub_env["SCIECTL_AUTO_YES"] = "true" if auto_yes else "false"
+        sub_env["SCIECTL_PYTHON"] = sys.executable or "python3"
+
+        res = subprocess.run(["/bin/bash", str(temp_hook)], shell=False, env=sub_env, check=False)
+        if res.returncode != 0:
+            echo_w(f" - [⚠️] '{target_cmd}' 후처리 훅 실행 중 경고/오류 발생 (exit code: {res.returncode})")
+            _add_notice(f" - [post-install] '{target_cmd}' 후처리 훅 종료 코드: {res.returncode}")
+
+        files: List[str] = []
+        dirs: List[str] = []
+        blocks: List[str] = []
+        if track_file.is_file():
+            for raw_ln in track_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                if ln.startswith("FILE|"):
+                    p = ln[5:].strip()
+                    if p:
+                        files.append(p)
+                elif ln.startswith("DIR|"):
+                    p = ln[4:].strip()
+                    if p:
+                        dirs.append(p)
+                elif ln.startswith("SHELL_BLOCK|"):
+                    entry = ln[12:].strip()
+                    if "|" in entry:
+                        blocks.append(entry)
+
+        return (
+            _merge_tracked_items(":", *files),
+            _merge_tracked_items(":", *dirs),
+            _merge_tracked_items(";", *blocks),
+        )
+    finally:
+        temp_hook.unlink(missing_ok=True)
+        temp_helper.unlink(missing_ok=True)
+        track_file.unlink(missing_ok=True)
 
 
 def setup_tools(ctx: AppContext, plan: TransactionPlan, target_scope: str, force_overwrite: bool, auto_yes: bool) -> None:
@@ -2445,6 +2647,73 @@ _add_notice() {
 error_exit() {
   echo_e "[ERROR] ${1:-알 수 없는 오류} (line: ${2:-unknown})" >&2
   exit 1
+}
+sciectl_track_file() {
+  local p="${1:-}"
+  [[ -n "$p" && -n "${SCIECTL_TRACK_FILE:-}" ]] || return 0
+  echo "FILE|$p" >> "$SCIECTL_TRACK_FILE"
+}
+sciectl_track_dir() {
+  local d="${1:-}"
+  [[ -n "$d" && -n "${SCIECTL_TRACK_FILE:-}" ]] || return 0
+  echo "DIR|$d" >> "$SCIECTL_TRACK_FILE"
+}
+sciectl_track_shell_block() {
+  local target_file="${1:-}"
+  local block_id="${2:-}"
+  [[ -n "$target_file" && -n "$block_id" && -n "${SCIECTL_TRACK_FILE:-}" ]] || return 0
+  echo "SHELL_BLOCK|${target_file}|${block_id}" >> "$SCIECTL_TRACK_FILE"
+}
+sciectl_apply_shell_block() {
+  local block_id="${1:-}"
+  local target_file="${2:-${SCIECTL_BASH_ENV_FILE:-$HOME/.bashrc}}"
+  [[ -n "$block_id" && -n "$target_file" ]] || return 1
+  local block_body=""
+  block_body="$(cat)"
+  SCIECTL_BLK_ID="$block_id" SCIECTL_BLK_FILE="$target_file" SCIECTL_BLK_BODY="$block_body" "${SCIECTL_PYTHON:-python3}" - <<'__SCIECTL_PY__'
+import os
+from pathlib import Path
+
+block_id = os.environ["SCIECTL_BLK_ID"]
+target_path = Path(os.environ["SCIECTL_BLK_FILE"])
+body = os.environ["SCIECTL_BLK_BODY"].strip("\\n")
+start_m = f"# >>> sciectl:tool:{block_id} >>>"
+end_m = f"# <<< sciectl:tool:{block_id} <<<"
+block_lines = [start_m, *body.splitlines(), end_m]
+
+target_path.parent.mkdir(parents=True, exist_ok=True)
+existing = target_path.read_text(encoding="utf-8", errors="replace").splitlines() if target_path.is_file() else []
+
+out = []
+in_blk = False
+replaced = False
+for ln in existing:
+    s = ln.strip()
+    if not in_blk and s == start_m:
+        in_blk = True
+        replaced = True
+        out.extend(block_lines)
+        continue
+    if in_blk:
+        if s == end_m:
+            in_blk = False
+        continue
+    out.append(ln)
+
+if not replaced:
+    if out and out[-1] != "":
+        out.append("")
+    out.extend(block_lines)
+
+tmp_path = target_path.with_name(f".{target_path.name}.sciectl.tmp.{os.getpid()}")
+tmp_path.write_text("\\n".join(out) + "\\n", encoding="utf-8")
+os.replace(tmp_path, target_path)
+__SCIECTL_PY__
+  local rc=$?
+  if [[ $rc -eq 0 ]]; then
+    sciectl_track_shell_block "$target_file" "$block_id"
+  fi
+  return $rc
 }
 """
 
@@ -3286,6 +3555,9 @@ def _remove_tool_by_meta(meta_file: str, is_dry_run: bool) -> None:
     bin_path = fields.get("BIN_PATH", "")
     comp_path = fields.get("COMPLETION_PATH", "")
     man_paths = fields.get("MAN_PATHS", "")
+    extra_files = fields.get("EXTRA_FILES", "")
+    extra_dirs = fields.get("EXTRA_DIRS", "")
+    shell_blocks = fields.get("SHELL_BLOCKS", "")
 
     print()
     print(f"############### _remove_tool - {cmd_name} ({target_scope}) ###############")
@@ -3300,9 +3572,35 @@ def _remove_tool_by_meta(meta_file: str, is_dry_run: bool) -> None:
             remove_targets.append(Path(mp))
             any_man = True
 
+    for ef in extra_files.split(":"):
+        ef = ef.strip()
+        if ef and Path(ef).is_file():
+            remove_targets.append(Path(ef))
+
+    dir_targets: List[Path] = []
+    for ed in extra_dirs.split(":"):
+        ed = ed.strip()
+        if ed and Path(ed).is_dir():
+            dir_targets.append(Path(ed))
+
+    block_targets: List[Tuple[Path, str]] = []
+    for sb in shell_blocks.split(";"):
+        sb = sb.strip()
+        if "|" in sb:
+            f_str, blk_id = sb.split("|", 1)
+            f_str = f_str.strip()
+            blk_id = blk_id.strip()
+            if f_str and blk_id and Path(f_str).is_file():
+                block_targets.append((Path(f_str), blk_id))
+
     if is_dry_run:
         for rt in remove_targets:
             echo_i(f" - [DRY-RUN] 삭제 예정: {rt}")
+        for dt in dir_targets:
+            echo_i(f" - [DRY-RUN] 빈 디렉토리 정리 예정: {dt}")
+        for f_path, blk_id in block_targets:
+            if _remove_shell_block(f_path, blk_id, dry_run=True):
+                echo_i(f" - [DRY-RUN] 쉘 설정 블록 제거 예정: {f_path} (block: {blk_id})")
         echo_i(f" - [DRY-RUN] 매니페스트 삭제 예정: {meta_file}")
         return
 
@@ -3312,6 +3610,21 @@ def _remove_tool_by_meta(meta_file: str, is_dry_run: bool) -> None:
         else:
             run_cmd(["sudo", "rm", "-f", "--", str(rt)])
         echo_i(f" - 파일을 삭제했습니다: {rt}")
+
+    for dt in reversed(dir_targets):
+        try:
+            if dt.is_dir() and not any(dt.iterdir()):
+                if os.access(dt, os.W_OK) and os.access(dt.parent, os.W_OK):
+                    dt.rmdir()
+                else:
+                    run_cmd(["sudo", "rmdir", "--", str(dt)])
+                echo_i(f" - 빈 디렉토리를 삭제했습니다: {dt}")
+        except OSError:
+            pass
+
+    for f_path, blk_id in block_targets:
+        if _remove_shell_block(f_path, blk_id, dry_run=False):
+            echo_i(f" - 쉘 설정 블록을 제거했습니다: {f_path} (block: {blk_id})")
 
     if any_man and shutil.which("mandb"):
         if target_scope == "global":
