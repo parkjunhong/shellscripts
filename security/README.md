@@ -40,10 +40,10 @@ rm -rf "${download_dir}"
 `sciectl` 도구를 사용하여 원격 저장소 `clone` 없이 카탈로그 일괄 설치 또는 개별 도구 설치를 수행할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 1. 카탈로그 일괄 설치 (개인 환경 ~/bin)
+# 1. 카탈로그 일괄 설치 (개인 환경 ~/.local/bin)
 sciectl install --catalog security --target local
 
-# 2. 개별 도구 설치 (개인 환경 ~/bin, 사용자 자동완성 등록)
+# 2. 개별 도구 설치 (개인 환경 ~/.local/bin, 사용자 자동완성 등록)
 sciectl install --tool security/authelia-crypto-hash --target local
 sciectl install --tool security/ssl-del --target local
 sciectl install --tool security/ssl-inst --target local

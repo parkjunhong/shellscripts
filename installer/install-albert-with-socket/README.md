@@ -42,7 +42,7 @@ openSUSE Build Service(OBS) 공식 저장소에서 **Albert 런처**를 설치�
 ./install-albert-with-socket --release 24.04
 
 # 3) 토글 스크립트 저장 경로를 사용자 지정하여 설치
-./install-albert-with-socket --toggle-path ~/bin/albert-toggle
+./install-albert-with-socket --toggle-path ~/.local/bin/albert-toggle
 
 # 4) 실제 변경 없이 설치 단계 시뮬레이션
 ./install-albert-with-socket --dry-run
@@ -97,10 +97,10 @@ rm -rf "${download_dir}"
 
 ### 2. 도구 설치
 
-`sciectl` 도구를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
+`sciectl` 도구를 사용하여 개인 실행 경로(`~/.local/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 개인 환경 설치 (~/bin, 사용자 자동완성 등록)
+# 개인 환경 설치 (~/.local/bin, 사용자 자동완성 등록)
 sciectl install --tool installer/install-albert-with-socket --target local
 
 # 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)

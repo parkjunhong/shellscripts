@@ -14,8 +14,8 @@ Docker Compose 기반 애플리케이션을 **Systemd OS 서비스(`.service`)**
 2. **원클릭 시스템 등록(`enable`) 및 해제(`disable`)**
    * 생성된 `<service>-ctl.sh enable` 실행 시:
      1. `/etc/systemd/system/`에 유닛 파일 복사, `daemon-reload` 및 `systemctl enable` 수행
-     2. `$HOME/bin` 디렉토리 생성 및 `~/.bashrc`(또는 `~/.bash_profile`)에 `$PATH` 영구 등록
-     3. `$HOME/bin/<service>-ctl.sh` 심볼릭 링크 생성
+     2. `$HOME/.local/bin` 디렉토리 생성 및 `~/.bashrc`(또는 `~/.bash_profile`)에 `$PATH` 영구 등록
+     3. `$HOME/.local/bin/<service>-ctl.sh` 심볼릭 링크 생성
      4. `/usr/share/bash-completion/completions/`(또는 `/etc/bash_completion.d/`)에 자동완성 등록
    * `<service>-ctl.sh disable` 실행 시 위 4가지 등록 내역을 깔끔하게 역순으로 제거합니다.
 3. **SELinux 보안 컨텍스트 및 권한 자동화**
@@ -46,7 +46,7 @@ Docker Compose 기반 애플리케이션을 **Systemd OS 서비스(`.service`)**
   --service keycloak \
   --version 26.0.0
 
-# 2) 생성된 제어 스크립트를 통해 Systemd 서비스, $HOME/bin 심볼릭 링크, 자동완성 일괄 활성화
+# 2) 생성된 제어 스크립트를 통해 Systemd 서비스, $HOME/.local/bin 심볼릭 링크, 자동완성 일괄 활성화
 sudo /opt/apps/keycloak/bin/keycloak-26.0.0-ctl.sh enable
 
 # 3) 이후 어디서나 제어 명령 및 탭(TAB) 자동완성 사용
@@ -77,10 +77,10 @@ rm -rf "${download_dir}"
 
 ### 2. 도구 설치
 
-`sciectl` 도구를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트와 `man` 매뉴얼 페이지도 시스템 표준 경로에 자동으로 등록됩니다.
+`sciectl` 도구를 사용하여 개인 실행 경로(`~/.local/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트와 `man` 매뉴얼 페이지도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 개인 환경 설치 (~/bin, 사용자 자동완성 등록)
+# 개인 환경 설치 (~/.local/bin, 사용자 자동완성 등록)
 sciectl install --tool docker/setup-compose-service --target local
 
 # 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
