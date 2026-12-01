@@ -11,13 +11,13 @@
 # 2. copy the above file to /etc/bash_completion.d/ or insert 'source <path>/clone-gitlab-projects.completion' into /etc/bashrc for all users.
 # =======================================
 
-readonly SCRIPT_FILE_VERSION="2026.11.04.1"
+readonly SCRIPT_FILE_VERSION="2026.12.01.1"
 
 set -Eeuo pipefail
 
 FILENAME=$(basename "$0")
 REMOTE_SCRIPT_URL="https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/gitlab/gitlab-clone/gitlab-clone"
-TARGET_BIN_DIR="$HOME/bin"
+TARGET_BIN_DIR="$HOME/.local/bin"
 TARGET_SCRIPT_PATH="$TARGET_BIN_DIR/gitlab-clone"
 
 help(){
