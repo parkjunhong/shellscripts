@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 import difflib
 import hashlib
 import http.client
+import json
 import os
 from pathlib import Path
 import platform
@@ -36,9 +37,10 @@ import time
 from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import unicodedata
 import urllib.parse
+import urllib.request
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.01.10"
+SCRIPT_FILE_VERSION="2026.12.01.11"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -1418,7 +1420,10 @@ def manifest_collect_known_tools(ctx: AppContext) -> List[str]:
 
     # 1순위: 원격 GitHub Git Trees API로 전체 Canonical 도구 동적 수집
     try:
-        tree_url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/git/trees/{REPO_BRANCH}?recursive=1"
+        tree_url = os.environ.get(
+            "SCIECTL_REPO_TREE_API_URL",
+            "https://api.github.com/repos/parkjunhong/shellscripts/git/trees/main?recursive=1",
+        )
         req = urllib.request.Request(
             tree_url,
             headers={
@@ -1452,7 +1457,7 @@ def manifest_collect_known_tools(ctx: AppContext) -> List[str]:
         pass
 
     # 2순위(폴백): 등록된 모든 *.catalog의 TOOLS 필드 합집합 수집
-    catalogs = load_catalogs_ini(ctx)
+    catalogs = load_catalogs_index(ctx)
     for meta in catalogs.values():
         data, _ = ctx.fetch_bytes(f"env/catalogs/{meta.catalog_file}")
         if data is None:
