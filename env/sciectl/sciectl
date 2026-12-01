@@ -37,7 +37,7 @@ import unicodedata
 import urllib.parse
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.01.2"
+SCRIPT_FILE_VERSION="2026.12.01.3"
 # 구버전 sciectl(<=2026.11.23.1) 자가 업데이트 하위 호환성 유지용 (추후 제거 예정)
 SCIECTL_VERSION = "2026.11.25.6"
 REPO_BASE_URL = os.environ.get(
@@ -3928,6 +3928,92 @@ def rebuild_local_bash_completion(ctx: AppContext, dry_run: bool = False) -> int
     return changed_cnt
 
 
+def rebuild_bash_completion_version(ctx: AppContext, dry_run: bool = False) -> int:
+    """설치된 도구의 bash-completion 버전 누락 또는 본체와의 불일치를 보정합니다."""
+    print()
+    print("############### rebuild_bash_completion_version ###############")
+    records = [r for r in manifest_list_installed(ctx, "all") if r.rec_type == "tool"]
+    if not records:
+        echo_i(" - 점검할 설치 도구가 없습니다.")
+        return 0
+
+    candidates: List[Tuple[InstalledRecord, Dict[str, str], str, str, str]] = []
+    for rec in records:
+        fields = parse_manifest_file(Path(rec.meta_file))
+        cmd_name = rec.name
+        comp_path = fields.get("COMPLETION_PATH", "")
+        if not comp_path or not Path(comp_path).is_file():
+            comp_path, _ = manifest_discover_companions(cmd_name, rec.scope)
+
+        bin_ver = extract_script_version(Path(rec.primary_path))
+        comp_ver = extract_script_version(Path(comp_path)) if comp_path and Path(comp_path).is_file() else ""
+
+        need_check = (not comp_path) or (not Path(comp_path).is_file()) or (not comp_ver) or (bool(bin_ver) and comp_ver != bin_ver)
+        if not need_check:
+            continue
+
+        resolved_ref = resolve_tool_path(rec.rec_id)
+        if not resolved_ref or resolved_ref.startswith(("http://", "https://")):
+            continue
+        candidates.append((rec, fields, comp_path, comp_ver, f"{resolved_ref}.completion"))
+
+    if not candidates:
+        echo_i(" - 모든 설치 도구의 bash-completion 버전이 본체와 일치합니다.")
+        return 0
+
+    ACTIVE_SPINNER.start(f"bash-completion 버전 정합성 확인 중 ({len(candidates)}개 대상)")
+
+    def _fetch_one(item: Tuple[InstalledRecord, Dict[str, str], str, str, str]) -> Tuple[Tuple[InstalledRecord, Dict[str, str], str, str, str], Optional[bytes]]:
+        data, _ = ctx.fetch_bytes(item[4], timeout=5.0, max_retries=1)
+        return item, data
+
+    fetched_list: List[Tuple[Tuple[InstalledRecord, Dict[str, str], str, str, str], Optional[bytes]]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(candidates))) as executor:
+        for res in executor.map(_fetch_one, candidates):
+            fetched_list.append(res)
+    ACTIVE_SPINNER.stop_line(clear_only=True)
+
+    changed_cnt = 0
+    for (rec, fields, comp_path, comp_ver, comp_ref), data in fetched_list:
+        if data is None:
+            continue
+        cmd_name = rec.name
+        remote_ver = extract_script_version_from_text(data.decode("utf-8", errors="replace"))
+        if comp_path and Path(comp_path).is_file():
+            try:
+                if Path(comp_path).read_bytes() == data:
+                    continue
+            except OSError:
+                pass
+
+        if dry_run:
+            echo_i(
+                f" - [DRY-RUN] '{cmd_name}' ({rec.scope}) completion 동기화 예정 "
+                f"(v{comp_ver or 'none'} -> v{remote_ver or 'unknown'})"
+            )
+            changed_cnt += 1
+            continue
+
+        new_comp_path = install_completion(ctx, comp_ref, cmd_name, scope=rec.scope, force_overwrite=True)
+        if new_comp_path:
+            manifest_save_tool(
+                rec.rec_id,
+                cmd_name,
+                rec.scope,
+                fields.get("VERSION", "") or rec.version,
+                rec.primary_path,
+                new_comp_path,
+                fields.get("MAN_PATHS", ""),
+            )
+            changed_cnt += 1
+
+    if changed_cnt == 0:
+        echo_i(" - 동기화가 필요한 bash-completion 파일이 없습니다.")
+    else:
+        echo_i(f" - bash-completion 버전 동기화 완료 (대상: {changed_cnt}건).")
+    return changed_cnt
+
+
 def rebuild(ctx: AppContext, args: Sequence[str]) -> None:
     """설치된 도구의 상태 보정(asis -> tobe) 체인 작업을 순차 수행합니다."""
     p = argparse.ArgumentParser(prog=f"{FILENAME} --rebuild", add_help=False)
@@ -3948,6 +4034,7 @@ def rebuild(ctx: AppContext, args: Sequence[str]) -> None:
 📝 설명 (Description):
   현재 시스템에 설치된 도구의 구성 및 경로를 최신 표준(asis -> tobe)으로 일괄 보정합니다.
   1. --target local 도구의 전역 bash-completion 파일을 사용자별 경로로 이관 보정
+  2. 설치된 도구의 bash-completion 버전 누락 또는 불일치 항목을 저장소 최신 버전으로 동기화
 
 ⚙️  옵션 (Options):
   --dry-run       실제 파일 이동/삭제 없이 보정 대상만 미리보기
@@ -3972,6 +4059,8 @@ def rebuild(ctx: AppContext, args: Sequence[str]) -> None:
 
     # 1. --target local 인 경우 bash completion 위치 보정
     rebuild_local_bash_completion(ctx, dry_run=ns.dry_run)
+    # 2. 설치된 도구의 bash completion 버전 정합성 보정
+    rebuild_bash_completion_version(ctx, dry_run=ns.dry_run)
     # 향후 추가적인 보정 체인 함수는 이 아래에 순차 추가
 
 
