@@ -37,7 +37,7 @@ import unicodedata
 import urllib.parse
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.01.3"
+SCRIPT_FILE_VERSION="2026.12.01.4"
 # 구버전 sciectl(<=2026.11.23.1) 자가 업데이트 하위 호환성 유지용 (추후 제거 예정)
 SCIECTL_VERSION = "2026.11.25.6"
 REPO_BASE_URL = os.environ.get(
@@ -305,7 +305,7 @@ def print_help(cause: str = "", line: str = "unknown", subcmd: str = "") -> None
                                  installers,tools,commands,ssh-key)
   --skip <STEPS>                지정한 단계를 제외하고 실행 (콤마 구분)
   --user <USERNAME>             sudoers 등록 대상 사용자 계정 지정 (미지정 시 프롬프트 또는 $USER)
-  --target <local|global>       CLI 도구 설치 경로 (local: ~/bin, global: /usr/local/bin, 기본값: local)
+  --target <local|global>       CLI 도구 설치 경로 (local: ~/.local/bin, global: /usr/local/bin, 기본값: local)
   --local                       로컬 저장소 파일 우선 사용 (기본값: 원격 GitHub 최신 정보 사용)
   --remote                      원격 GitHub 저장소(Raw URL) 사용 (기본 동작)
   --no-update                   자가 업데이트(Self-Update) 건너뛰기
@@ -314,7 +314,7 @@ def print_help(cause: str = "", line: str = "unknown", subcmd: str = "") -> None
   --force                       기존 설치된 CLI 도구/자동완성 파일 확인 없이 강제 업데이트
   --dry-run                     실제 설치 없이 병합된 트랜잭션 실행 계획(Transaction Summary)만 출력
   --all                         선택한 카탈로그의 모든 단계 및 기본 환경 3종 설정 적용
-  --no-default-opts             기본 환경 3종(~/bin PATH, git 프롬프트, vimrc) 설정 생략
+  --no-default-opts             기본 환경 3종(~/.local/bin PATH, git 프롬프트, vimrc) 설정 생략
   --version                     sciectl 버전 정보 출력
   --help                        install 서브커맨드 도움말 출력
 
@@ -406,7 +406,7 @@ def print_help(cause: str = "", line: str = "unknown", subcmd: str = "") -> None
   --catalog <ID[,ID2...]>       지정한 카탈로그 내 설치된 도구/SSH키만 업데이트
   --tool <CAT/NAME[,...]>       특정 CLI 도구 업데이트 (예: git/git-commit 또는 git-commit)
   --ssh-key <NAME[,...]>        특정 SSH 공개키 최신 내용으로 교체 업데이트 (예: ymtech-internal)
-  --target <local|global>       조회/업데이트 범위 필터 (local: ~/bin, global: /usr/local/bin)
+  --target <local|global>       조회/업데이트 범위 필터 (local: ~/.local/bin, global: /usr/local/bin)
   --local                       로컬 저장소 파일 우선 사용
   --remote                      원격 GitHub 저장소(Raw URL) 사용 (기본 동작)
   --no-update                   자가 업데이트(Self-Update) 건너뛰기
@@ -440,7 +440,7 @@ def print_help(cause: str = "", line: str = "unknown", subcmd: str = "") -> None
   --catalog <ID[,ID2...]>       지정한 카탈로그 내 설치된 도구/SSH키만 제거
   --tool <CAT/NAME[,...]>       특정 CLI 도구 및 연관 파일 제거 (예: git/git-commit 또는 git-commit)
   --ssh-key <NAME[,...]>        authorized_keys에서 특정 SSH 공개키 제거 (예: ymtech-internal)
-  --target <local|global>       조회/제거 범위 필터 (local: ~/bin, global: /usr/local/bin)
+  --target <local|global>       조회/제거 범위 필터 (local: ~/.local/bin, global: /usr/local/bin)
   --local                       로컬 저장소 기준으로 카탈로그/식별자 해석
   --remote                      원격 GitHub 저장소 기준으로 카탈로그/식별자 해석
   --no-update                   자가 업데이트(Self-Update) 건너뛰기
@@ -1436,24 +1436,25 @@ def manifest_sync_legacy(ctx: AppContext) -> None:
 
     cmd_to_tid = {Path(tid).name: tid for tid in manifest_collect_known_tools(ctx)}
     for scope in ("local", "global"):
-        bin_dir = Path("/usr/local/bin") if scope == "global" else (Path.home() / "bin")
-        if not bin_dir.is_dir():
-            continue
+        bin_dirs = [Path("/usr/local/bin")] if scope == "global" else [Path.home() / ".local" / "bin", Path.home() / "bin"]
         meta_dir = manifest_tools_dir(scope)
-        for f in bin_dir.iterdir():
-            if not f.is_file():
+        for bin_dir in bin_dirs:
+            if not bin_dir.is_dir():
                 continue
-            cmd_name = f.name
-            if (meta_dir / f"{cmd_name}.meta").is_file() or cmd_name not in cmd_to_tid:
-                continue
-            try:
-                head_text = "\n".join(f.read_text(encoding="utf-8", errors="replace").splitlines()[:40])
-            except OSError:
-                continue
-            if META_HEADER_RE.search(head_text):
-                ver = extract_script_version(f)
-                comp_path, man_paths = manifest_discover_companions(cmd_name, scope)
-                manifest_save_tool(cmd_to_tid[cmd_name], cmd_name, scope, ver, str(f), comp_path, man_paths)
+            for f in bin_dir.iterdir():
+                if not f.is_file():
+                    continue
+                cmd_name = f.name
+                if (meta_dir / f"{cmd_name}.meta").is_file() or cmd_name not in cmd_to_tid:
+                    continue
+                try:
+                    head_text = "\n".join(f.read_text(encoding="utf-8", errors="replace").splitlines()[:40])
+                except OSError:
+                    continue
+                if META_HEADER_RE.search(head_text):
+                    ver = extract_script_version(f)
+                    comp_path, man_paths = manifest_discover_companions(cmd_name, scope)
+                    manifest_save_tool(cmd_to_tid[cmd_name], cmd_name, scope, ver, str(f), comp_path, man_paths)
 
     auth_file = Path.home() / ".ssh" / "authorized_keys"
     if auth_file.is_file():
@@ -1711,6 +1712,32 @@ def _prompt_yes_no(prompt_msg: str) -> bool:
         return False
 
 
+def _ensure_local_bin_in_shell_env(bin_dir: Path, dry_run: bool = False) -> bool:
+    """사용자 쉘 설정 파일에 ~/.local/bin PATH 설정이 없으면 추가합니다."""
+    shell_env_file = Path.home() / (".bash_profile" if TARGET_OS == "darwin" else ".bashrc")
+    if shell_env_file.is_file():
+        content = shell_env_file.read_text(encoding="utf-8", errors="replace")
+    else:
+        content = ""
+    if re.search(rf"PATH=.*{re.escape(str(bin_dir))}", content) or re.search(r"PATH=.*\$HOME/\.local/bin", content):
+        return False
+    if dry_run:
+        echo_i(f" - [DRY-RUN] {shell_env_file} 파일에 PATH 설정('{bin_dir}') 추가 예정")
+        return True
+    try:
+        shell_env_file.touch(exist_ok=True)
+        with shell_env_file.open("a", encoding="utf-8") as fp:
+            fp.write(f'export PATH="$PATH:{bin_dir}"\n')
+        os.environ["PATH"] = f"{os.environ.get('PATH', '')}:{bin_dir}"
+        echo_i(f" - {shell_env_file} 파일에 PATH 설정('{bin_dir}')을 추가했습니다.")
+        _add_notice(f"### {bin_dir} -> $PATH 추가 작업 ###", forced=False)
+        _add_notice(f" - 현재 터미널에 즉시 반영하려면 다음 명령을 실행하세요: source {shell_env_file}", forced=False)
+        return True
+    except OSError as exc:
+        error_exit(f"{shell_env_file} 파일 수정 실패: {exc}")
+        return False
+
+
 def _setup_home_bin(ctx: AppContext) -> None:
     func_name = "_setup_home_bin"
     if func_name in ctx.executed_job_flags:
@@ -1718,29 +1745,18 @@ def _setup_home_bin(ctx: AppContext) -> None:
 
     print()
     print(f"############### {func_name} ###############")
-    bin_dir = Path.home() / "bin"
+    bin_dir = Path.home() / ".local" / "bin"
     print(f"[✨] {bin_dir} 디렉토리 설정 중...")
     if not bin_dir.is_dir():
         try:
             bin_dir.mkdir(parents=True, exist_ok=True)
-            echo_i(" - ~/bin 디렉토리를 생성했습니다.")
+            echo_i(" - ~/.local/bin 디렉토리를 생성했습니다.")
         except OSError as exc:
-            error_exit(f"~/bin 디렉토리 생성 실패: {exc}")
+            error_exit(f"~/.local/bin 디렉토리 생성 실패: {exc}")
 
-    BASH_ENV_FILE.touch(exist_ok=True)
-    content = BASH_ENV_FILE.read_text(encoding="utf-8", errors="replace")
-    if not re.search(rf"PATH=.*{re.escape(str(bin_dir))}", content):
-        try:
-            with BASH_ENV_FILE.open("a", encoding="utf-8") as fp:
-                fp.write(f'export PATH="$PATH:{bin_dir}"\n')
-            os.environ["PATH"] = f"{os.environ.get('PATH', '')}:{bin_dir}"
-            echo_i(f" - {BASH_ENV_FILE} 파일에 PATH 설정('{bin_dir}')을 추가했습니다.")
-            _add_notice(f"### {bin_dir} -> $PATH 추가 작업 ###", forced=False)
-            _add_notice(f" - 현재 터미널에 즉시 반영하려면 다음 명령을 실행하세요: source {BASH_ENV_FILE}", forced=False)
-        except OSError as exc:
-            error_exit(f"{BASH_ENV_FILE} 파일 수정 실패: {exc}")
-    else:
-        echo_w(f" - {BASH_ENV_FILE} 파일에 이미 PATH 설정이 존재합니다.")
+    if not _ensure_local_bin_in_shell_env(bin_dir):
+        shell_env_file = Path.home() / (".bash_profile" if TARGET_OS == "darwin" else ".bashrc")
+        echo_w(f" - {shell_env_file} 파일에 이미 PATH 설정이 존재합니다.")
 
     local_man_dir = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "man"
     user_share_man = Path.home() / "share" / "man"
@@ -2286,7 +2302,7 @@ def install_tool(
     print(f"[✨] '{target_cmd}' 설치 중... ({resolved_ref})")
 
     use_sudo = target_scope == "global"
-    bin_dir = Path("/usr/local/bin") if use_sudo else (Path.home() / "bin")
+    bin_dir = Path("/usr/local/bin") if use_sudo else (Path.home() / ".local" / "bin")
 
     data, _ = ctx.fetch_bytes(resolved_ref, show_progress=True)
     if data is None:
@@ -3470,7 +3486,7 @@ def _print_transaction_summary(
     print(f" 📦 적용 카탈로그       : {' '.join(plan.catalogs) if plan.catalogs else '(개별 컴포넌트 직접 지정)'}")
     src_desc = f"로컬 저장소 ({ctx.local_repo_root})" if ctx.source_mode == "local" else f"원격 GitHub ({REPO_BASE_URL})"
     print(f" 🌐 리소스 출처        : {src_desc}")
-    scope_dir = "/usr/local/bin" if target_scope == "global" else str(Path.home() / "bin")
+    scope_dir = "/usr/local/bin" if target_scope == "global" else str(Path.home() / ".local" / "bin")
     print(f" 🎯 도구 설치 범위      : {target_scope} ({scope_dir})")
     print("-" * 80)
 
@@ -3492,7 +3508,7 @@ def _print_transaction_summary(
         print(" [Step 3] 📥 OS 패키지 설치      : 해당 없음 (건너뜀)")
 
     if run_default and "default-opts" in active_steps:
-        print(f" [Step 4] ⚙️  기본 환경 3종 설정  : ~/bin PATH, git branch 프롬프트 ({BASH_ENV_FILE.name}), vimrc 옵션")
+        print(f" [Step 4] ⚙️  기본 환경 3종 설정  : ~/.local/bin PATH, git branch 프롬프트 ({BASH_ENV_FILE.name}), vimrc 옵션")
     else:
         print(" [Step 4] ⚙️  기본 환경 3종 설정  : 생략 (--no-default-opts)")
 
@@ -3632,7 +3648,7 @@ def cmd_install(ctx: AppContext, args: Sequence[str]) -> None:
         print("=" * 80)
         echo_i("선택한 카탈로그에서 실행 가능한 단계는 다음과 같습니다.")
         print()
-        print(f"  [ 0] {'--all':<20s} : 모든 단계 및 기본 환경 설정(~/bin, git 프롬프트, vimrc)을 일괄 적용합니다.")
+        print(f"  [ 0] {'--all':<20s} : 모든 단계 및 기본 환경 설정(~/.local/bin, git 프롬프트, vimrc)을 일괄 적용합니다.")
         for idx, (sname, sdesc) in enumerate(avail_opts, start=1):
             print(f"  [{idx:2d}] {('--' + sname):<20s} : {sdesc}")
         print("=" * 80)
@@ -4014,6 +4030,91 @@ def rebuild_bash_completion_version(ctx: AppContext, dry_run: bool = False) -> i
     return changed_cnt
 
 
+def rebuild_local_bin_dir(ctx: AppContext, dry_run: bool = False) -> int:
+    """--target local 도구의 설치 경로를 ~/bin 에서 ~/.local/bin 으로 이관 보정합니다."""
+    print()
+    print("############### rebuild_local_bin_dir ###############")
+    old_bin_dir = Path.home() / "bin"
+    new_bin_dir = Path.home() / ".local" / "bin"
+    local_records = [r for r in manifest_list_installed(ctx, "local") if r.rec_type == "tool"]
+
+    if not local_records:
+        echo_i(" - 보정할 '--target local' 설치 도구가 없습니다.")
+        return 0
+
+    changed_cnt = 0
+    for rec in local_records:
+        cmd_name = rec.name
+        fields = parse_manifest_file(Path(rec.meta_file))
+        src_bin = Path(rec.primary_path) if rec.primary_path else (old_bin_dir / cmd_name)
+        legacy_bin = old_bin_dir / cmd_name
+        if src_bin.parent != old_bin_dir:
+            if legacy_bin.is_file() or legacy_bin.is_symlink():
+                src_bin = legacy_bin
+            else:
+                continue
+        if not (src_bin.is_file() or src_bin.is_symlink()):
+            continue
+
+        dest_bin = new_bin_dir / cmd_name
+        if dry_run:
+            echo_i(f" - [DRY-RUN] '{cmd_name}' 이관 예정: {src_bin} -> {dest_bin}")
+            changed_cnt += 1
+            continue
+
+        try:
+            data = src_bin.read_bytes()
+        except OSError as exc:
+            echo_e(f" - [❌] '{cmd_name}' 파일 읽기 실패 ({src_bin}): {exc}")
+            continue
+
+        new_bin_dir.mkdir(parents=True, exist_ok=True)
+        need_write = True
+        if dest_bin.is_file():
+            try:
+                need_write = dest_bin.read_bytes() != data
+            except OSError:
+                need_write = True
+
+        if need_write:
+            with tempfile.NamedTemporaryFile("wb", prefix=f"{cmd_name}.bin.", delete=False) as tf:
+                tf.write(data)
+                tmp_bin = Path(tf.name)
+            if not _atomic_move_file(tmp_bin, dest_bin, use_sudo=False, mode="755"):
+                tmp_bin.unlink(missing_ok=True)
+                echo_e(f" - [❌] '{cmd_name}' 이관 실패: {dest_bin}")
+                continue
+            echo_i(f" - '{cmd_name}' 실행 파일을 이관했습니다: {dest_bin}")
+        else:
+            echo_i(f" - '{cmd_name}' 대상 경로에 동일 파일이 이미 존재합니다: {dest_bin}")
+
+        try:
+            src_bin.unlink(missing_ok=True)
+            echo_i(f" - 구 경로 파일을 삭제했습니다: {src_bin}")
+        except OSError as exc:
+            echo_w(f" - [⚠️] 구 경로 파일 삭제 실패 (수동 확인 필요): {src_bin} ({exc})")
+
+        manifest_save_tool(
+            rec.rec_id,
+            cmd_name,
+            "local",
+            fields.get("VERSION", "") or rec.version,
+            str(dest_bin),
+            fields.get("COMPLETION_PATH", ""),
+            fields.get("MAN_PATHS", ""),
+        )
+        changed_cnt += 1
+
+    if changed_cnt > 0 or new_bin_dir.is_dir():
+        _ensure_local_bin_in_shell_env(new_bin_dir, dry_run=dry_run)
+
+    if changed_cnt == 0:
+        echo_i(" - 모든 '--target local' 도구가 이미 '~/.local/bin' 경로에 위치해 있습니다.")
+    else:
+        echo_i(f" - 실행 파일 경로 이관 완료 (대상: {changed_cnt}건).")
+    return changed_cnt
+
+
 def rebuild(ctx: AppContext, args: Sequence[str]) -> None:
     """설치된 도구의 상태 보정(asis -> tobe) 체인 작업을 순차 수행합니다."""
     p = argparse.ArgumentParser(prog=f"{FILENAME} --rebuild", add_help=False)
@@ -4035,6 +4136,7 @@ def rebuild(ctx: AppContext, args: Sequence[str]) -> None:
   현재 시스템에 설치된 도구의 구성 및 경로를 최신 표준(asis -> tobe)으로 일괄 보정합니다.
   1. --target local 도구의 전역 bash-completion 파일을 사용자별 경로로 이관 보정
   2. 설치된 도구의 bash-completion 버전 누락 또는 불일치 항목을 저장소 최신 버전으로 동기화
+  3. --target local 도구의 설치 경로를 ~/bin 에서 ~/.local/bin 으로 이관 보정
 
 ⚙️  옵션 (Options):
   --dry-run       실제 파일 이동/삭제 없이 보정 대상만 미리보기
@@ -4061,6 +4163,8 @@ def rebuild(ctx: AppContext, args: Sequence[str]) -> None:
     rebuild_local_bash_completion(ctx, dry_run=ns.dry_run)
     # 2. 설치된 도구의 bash completion 버전 정합성 보정
     rebuild_bash_completion_version(ctx, dry_run=ns.dry_run)
+    # 3. --target local 도구의 설치 경로 이관 (~/bin -> ~/.local/bin)
+    rebuild_local_bin_dir(ctx, dry_run=ns.dry_run)
     # 향후 추가적인 보정 체인 함수는 이 아래에 순차 추가
 
 

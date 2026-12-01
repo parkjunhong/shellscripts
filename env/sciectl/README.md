@@ -17,7 +17,7 @@
   1. `sudoers` (`/etc/sudoers.d/user-<계정>` 병합·정렬 및 `visudo -c` 사전 검증, macOS는 안전하게 건너뜀)
   2. `remove-packages` (패키지별 실제 설치 여부 검사 후 존재 시 삭제, 미존재 시 건너뜀)
   3. `install-packages` (미설치 OS 패키지 일괄 설치 — 필요 시에만 패키지 인덱스 업데이트 1회 수행, OS 미지원 패키지는 자동 제외)
-  4. `default-opts` (`~/bin` PATH 등록, Git 브랜치 프롬프트, `vimrc` 설정 — Linux: `$HOME/.bashrc`, macOS: `$HOME/.bash_profile` 단독)
+  4. `default-opts` (`~/.local/bin` PATH 등록, Git 브랜치 프롬프트, `vimrc` 설정 — Linux: `$HOME/.bashrc`, macOS: `$HOME/.bash_profile` 단독)
   5. `installers` (`env/installers/` 소프트웨어 설치 스크립트 보안 검증 및 실행 — Linux: deb/rpm, macOS: brew cask/formula)
   6. `tools` (CLI 도구 + `.completion` 자동완성 + `man` 매뉴얼 페이지 자동 설치 및 구버전 `.sh` 정리)
   7. `commands` (`env/commands/` 시스템 사후 구성 명령어 실행 — Linux 전용 방화벽 등은 macOS에서 자동 건너뜀)
@@ -56,13 +56,13 @@
 | | `--only <STEPS>` | 선택 | 지정한 단계만 선택 실행 (`sudoers`, `remove-packages`, `install-packages`, `default-opts`, `installers`, `tools`, `commands`, `ssh-key`) |
 | | `--skip <STEPS>` | 선택 | 지정한 단계를 제외하고 실행 (콤마 구분) |
 | | `--user <USERNAME>` | 선택 | `sudoers` 등록 대상 사용자 계정 지정 (미지정 시 프롬프트 또는 `$USER`) |
-| | `--target <local\|global>` | 선택 | CLI 도구 설치 범위 (`local`: `~/bin`, `global`: `/usr/local/bin`, 기본값: `local`) |
+| | `--target <local\|global>` | 선택 | CLI 도구 설치 범위 (`local`: `~/.local/bin`, `global`: `/usr/local/bin`, 기본값: `local`) |
 | | `--local` / `--remote` | 선택 | 로컬 저장소 파일 우선 사용 또는 원격 GitHub 저장소 사용 (기본값: 원격 GitHub 최신 정보 사용) |
 | | `--yes` | 선택 | 모든 확인 프롬프트(`y/n`) 및 덮어쓰기 자동 승인 |
 | | `--force` | 선택 | 기존 설치된 CLI 도구/자동완성 파일 확인 없이 강제 업데이트 |
 | | `--dry-run` | 선택 | 실제 설치 없이 병합된 트랜잭션 실행 계획(Transaction Summary)만 출력 |
 | | `--all` | 선택 | 선택한 카탈로그의 모든 단계 및 기본 환경 3종 설정 적용 |
-| | `--no-default-opts` | 선택 | 기본 환경 3종(`~/bin` PATH, Git 프롬프트, `vimrc`) 설정 생략 |
+| | `--no-default-opts` | 선택 | 기본 환경 3종(`~/.local/bin` PATH, Git 프롬프트, `vimrc`) 설정 생략 |
 | **`list`** | `--type <TYPE>` | 선택 | 조회 대상 유형 (`all`, `catalogs`, `tools`, `installers`, `commands`, `keys`, 기본값: `catalogs`, `--installed` 시 `all`) |
 | | `--installed` | 선택 | 원격 비교 없이 현재 시스템에 설치된 CLI 도구 및 등록된 SSH 공개키 목록만 즉시 조회 |
 | | `--tool <NAME[,...]>` | 선택 | `--installed` 조회 시 특정 CLI 도구만 필터링 (예: `git-commit` 또는 `git/git-commit`) |
@@ -169,7 +169,7 @@ sciectl update --tool env/sciectl
 저장소가 로컬에 `clone`되어 있는 경우, `utils/scriptctl` 도구를 사용하여 직접 설치할 수 있습니다.
 
 ```bash
-# 개인 환경 설치 (~/bin, 사용자 자동완성 및 ~/.local/share/man 등록)
+# 개인 환경 설치 (~/.local/bin, 사용자 자동완성 및 ~/.local/share/man 등록)
 ../../utils/scriptctl/scriptctl install --script ./sciectl --target local
 
 # 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 및 /usr/local/share/man 등록)

@@ -12,7 +12,7 @@
    * `scriptctl list ...` : 개인/전역 실행 공간에 설치된 커스텀 스크립트 및 `.completion` / `man` 매핑 현황 조회
 2. **개인(`local`) 및 전역(`global`) 실행 공간 및 매뉴얼 경로 완벽 지원**
    * **설치 (`install`)**:
-     * `--target local` (기본값): 스크립트는 `$HOME/bin`, 매뉴얼은 `${XDG_DATA_HOME:-$HOME/.local/share}/man/man<N>/`에 설치 (미존재 시 자동 생성, macOS manpath 호환을 위한 `$HOME/share/man` 링크 자동 구성)
+     * `--target local` (기본값): 스크립트는 `$HOME/.local/bin`, 매뉴얼은 `${XDG_DATA_HOME:-$HOME/.local/share}/man/man<N>/`에 설치 (미존재 시 자동 생성, macOS manpath 호환을 위한 `$HOME/share/man` 링크 자동 구성)
      * `--target global`: 스크립트는 `/usr/local/bin`, 매뉴얼은 `/usr/local/share/man/man<N>/` (macOS Homebrew 환경은 `$(brew --prefix)/share/man/man<N>/`)에 설치
    * **삭제 (`remove`) 및 조회 (`list`)**:
      * `--target local`: 개인 실행 공간(`$HOME/bin`, `$HOME/.local/bin`) 탐색
@@ -36,7 +36,7 @@
 | 옵션 | 필수 여부 | 기본값 | 설명 |
 | :--- | :---: | :---: | :--- |
 | `--script <PATH>` | **필수** | - | 설치할 스크립트 파일 경로 (절대/상대 경로 지원) |
-| `--target <local\|global>` | 선택 | `local` | 설치 범위 (`local`: `$HOME/bin`, `global`: `/usr/local/bin`) |
+| `--target <local\|global>` | 선택 | `local` | 설치 범위 (`local`: `$HOME/.local/bin`, `global`: `/usr/local/bin`) |
 | `--force` | 선택 | `false` | 기존 파일 확인 없이 덮어쓰기 |
 | `--dry-run` | 선택 | `false` | 실제 설치 없이 예정된 작업 계획과 필요 권한만 출력 |
 | `--help` | 선택 | - | `install` 서브커맨드 도움말 출력 |
@@ -61,7 +61,7 @@
 ## 🚀 사용 예시
 
 ```bash
-# 1) 개인 실행 공간($HOME/bin)에 스크립트 설치 (기본값)
+# 1) 개인 실행 공간($HOME/.local/bin)에 스크립트 설치 (기본값)
 ./scriptctl install --script ../../net/ps-port/ps-port
 
 # 2) 전역 실행 공간(/usr/local/bin) 설치 시뮬레이션
