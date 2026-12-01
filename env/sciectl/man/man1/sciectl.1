@@ -1,4 +1,4 @@
-.TH SCIECTL 1 "2026-12-01" "sciectl 2026.12.01.3" "User Commands"
+.TH SCIECTL 1 "2026-12-01" "sciectl 2026.12.01.4" "User Commands"
 .SH NAME
 sciectl \- Script, Command, Installer & Environment Controller
 
@@ -37,7 +37,7 @@ sciectl \- Script, Command, Installer & Environment Controller
 .IP "3. \fBinstall\-packages\fR" 4
 미설치된 OS 필수 패키지를 일괄 설치한다 (필요 시에만 패키지 인덱스 업데이트 1회 수행).
 .IP "4. \fBdefault\-opts\fR" 4
-\fI~/bin\fR PATH 등록, Git 브랜치 프롬프트, \fIvimrc\fR 옵션을 구성한다 (Linux: \fI~/.bashrc\fR, macOS: \fI~/.bash_profile\fR).
+\fI~/.local/bin\fR PATH 등록, Git 브랜치 프롬프트, \fIvimrc\fR 옵션을 구성한다 (Linux: \fI~/.bashrc\fR, macOS: \fI~/.bash_profile\fR).
 .IP "5. \fBinstallers\fR" 4
 \fIenv/installers/\fR 하위의 서드파티 소프트웨어 설치 스크립트를 보안 검증 후 실행한다.
 .IP "6. \fBtools\fR" 4
@@ -95,7 +95,7 @@ Bash 자동완성(<TAB>)에서 사용하는 카탈로그 및 컴포넌트 캐시
 \fBsudoers\fR 단계에서 NOPASSWD 권한을 부여할 대상 사용자 계정을 지정한다.
 .TP
 .BR \-\-target " " \fIlocal\fR|\fIglobal\fR
-CLI 도구 및 매뉴얼 설치 범위를 지정한다 (\fBlocal\fR: \fI~/bin\fR 및 \fI~/.local/share/man\fR, \fBglobal\fR: \fI/usr/local/bin\fR 및 \fI/usr/local/share/man\fR, 기본값: \fBlocal\fR).
+CLI 도구 및 매뉴얼 설치 범위를 지정한다 (\fBlocal\fR: \fI~/.local/bin\fR 및 \fI~/.local/share/man\fR, \fBglobal\fR: \fI/usr/local/bin\fR 및 \fI/usr/local/share/man\fR, 기본값: \fBlocal\fR).
 .TP
 .B \-\-local
 원격 GitHub 대신 로컬 저장소 파일을 우선 사용한다.
@@ -116,7 +116,7 @@ CLI 도구 및 매뉴얼 설치 범위를 지정한다 (\fBlocal\fR: \fI~/bin\fR
 선택한 카탈로그의 모든 단계 및 기본 환경 3종 설정을 활성화한다.
 .TP
 .B \-\-no\-default\-opts
-기본 환경 3종(\fI~/bin\fR PATH, Git 프롬프트, \fIvimrc\fR) 설정을 생략한다.
+기본 환경 3종(\fI~/.local/bin\fR PATH, Git 프롬프트, \fIvimrc\fR) 설정을 생략한다.
 
 .SH OPTIONS (list)
 .TP
@@ -186,7 +186,7 @@ CLI 도구 및 매뉴얼 설치 범위를 지정한다 (\fBlocal\fR: \fI~/bin\fR
 .SH COMMON OPTIONS
 .TP
 .B \-\-rebuild
-설치된 도구의 구성 및 경로(1. \fB\-\-target local\fR 도구의 전역 bash-completion 사용자 경로 이관, 2. bash-completion 버전 누락/불일치 동기화)를 최신 표준으로 보정하는 체인을 실행한다.
+설치된 도구의 구성 및 경로(1. \fB\-\-target local\fR 도구의 전역 bash-completion 사용자 경로 이관, 2. bash-completion 버전 누락/불일치 동기화, 3. \fB\-\-target local\fR 도구 설치 경로 \fI~/bin\fR \-> \fI~/.local/bin\fR 이관)를 최신 표준으로 보정하는 체인을 실행한다.
 .TP
 .B \-\-no\-update
 스크립트 실행 시 원격 GitHub 저장소와의 비교 및 자가 업데이트(Self-Update)를 건너뛴다.
