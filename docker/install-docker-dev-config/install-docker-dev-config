@@ -13,7 +13,7 @@
 set -Eeuo pipefail
 
 readonly FILENAME="$(basename "$0")"
-readonly SCRIPT_FILE_VERSION="2026.10.30.1"
+readonly SCRIPT_FILE_VERSION="2026.12.01.1"
 
 ##
 # 스크립트 사용 방법 및 오류 원인을 출력합니다.
@@ -135,7 +135,7 @@ ensure_git_getpr() {
     fi
     echo "ℹ️  'git-getpr'가 시스템에 존재하지 않습니다. 자동 다운로드를 진행합니다..."
 
-    local target_dir="${HOME}/bin"
+    local target_dir="${HOME}/.local/bin"
     mkdir -p "$target_dir"
     local_path="${target_dir}/git-getpr"
 
@@ -302,9 +302,9 @@ echo "==========================================================================
 
 if [[ "${NEED_PATH_GUIDE}" -eq 1 ]]; then
   echo ""
-  echo "🔔 [시스템 PATH 반영 안내] 'git-getpr'가 $HOME/bin 경로에 새로 설치되었습니다."
+  echo "🔔 [시스템 PATH 반영 안내] 'git-getpr'가 $HOME/.local/bin 경로에 새로 설치되었습니다."
   echo "다음 로그인 시부터 전역에서 명령어를 인식하도록 하려면 환경변수(\$PATH)에 추가가 필요합니다."
-  echo "예시) echo 'export PATH=\"\$HOME/bin:\$PATH\"' >> ~/.bashrc"
+  echo "예시) echo 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> ~/.bashrc"
   echo "================================================================================"
 fi
 

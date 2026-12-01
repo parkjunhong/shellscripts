@@ -10,7 +10,7 @@
 # 2. copy the above file to /etc/bash_completion.d/ or insert 'source <path>/setup-compose-service' into '/etc/bashrc' or '/usr/share/bash-completion/completions/' for all users.
 # =======================================
 
-readonly SCRIPT_FILE_VERSION="2026.10.26.1"
+readonly SCRIPT_FILE_VERSION="2026.12.01.1"
 
 set -Eeuo pipefail
 
@@ -49,7 +49,7 @@ help(){
   echo ""
   echo "[설명]"
   echo "  임의의 Docker Compose 기반 서비스를 Systemd O/S 서비스로 등록하고"
-  echo "  사용자 실행 경로(\$HOME/bin) 심볼릭 링크 및 시스템 Bash Completion 등록/해제를 지원하는"
+  echo "  사용자 실행 경로(\$HOME/.local/bin) 심볼릭 링크 및 시스템 Bash Completion 등록/해제를 지원하는"
   echo "  제어 스크립트(ctl.sh)를 생성합니다."
   echo "  결과물은 지정 디렉터리 하위의 bin/(제어스크립트) 및 system/(서비스파일)으로 자동 분할 저장됩니다."
   echo "  SELinux 활성화 환경(Rocky Linux, RHEL 등)에 대응하여 파일 소유권을 root:root 로 잠그고 보안 컨텍스트를 부여합니다."
@@ -331,9 +331,9 @@ help(){
   echo "  stop [서비스]     : Compose 전체(down) 또는 지정한 개별 서비스(stop)를 중지합니다."
   echo "  restart [서비스]  : Compose 전체 또는 지정한 서비스를 재시작합니다 (stop 후 start)."
   echo "  status [서비스]   : Compose 컨테이너 상태 및 Systemd 서비스 상태를 조회합니다."
-  echo "  enable            : Systemd 서비스 등록, \$HOME/bin 디렉터리 검증/생성 및 \$PATH 영구 등록,"
-  echo "                      \$HOME/bin 심볼릭 링크 생성, Bash Completion 시스템 등록을 일괄 수행합니다."
-  echo "  disable           : Systemd 서비스 비활성화, \$HOME/bin 심볼릭 링크 삭제, Bash Completion 시스템 등록 해제를 수행합니다."
+  echo "  enable            : Systemd 서비스 등록, \$HOME/.local/bin 디렉터리 검증/생성 및 \$PATH 영구 등록,"
+  echo "                      \$HOME/.local/bin 심볼릭 링크 생성, Bash Completion 시스템 등록을 일괄 수행합니다."
+  echo "  disable           : Systemd 서비스 비활성화, \$HOME/.local/bin 심볼릭 링크 삭제, Bash Completion 시스템 등록 해제를 수행합니다."
   echo ""
   echo "[옵션]"
   echo "  --help            이 도움말을 출력하고 종료합니다."
@@ -649,18 +649,18 @@ service_enable() {
   local target_user target_home target_group
   IFS=: read -r target_user target_home target_group <<< "$user_env"
 
-  local user_bin_dir="${target_home}/bin"
+  local user_bin_dir="${target_home}/.local/bin"
   local target_symlink="${user_bin_dir}/${CTL_SCRIPT_NAME}"
 
   if [ ! -d "$user_bin_dir" ]; then
     mkdir -p "$user_bin_dir"
     if (( EUID == 0 )) && [ "$target_user" != "root" ]; then
-      chown "${target_user}:${target_group}" "$user_bin_dir"
+      chown "${target_user}:${target_group}" "${target_home}/.local" "$user_bin_dir" 2>/dev/null || chown "${target_user}:${target_group}" "$user_bin_dir"
     fi
     echo "📁 [INFO] 사용자 실행 경로가 없어 새로 생성했습니다 -> $user_bin_dir"
   fi
 
-  # 3. $HOME/bin 경로를 ~/.bashrc 또는 그에 준하는 파일에 영구 등록 (중복 방지 적용)
+  # 3. $HOME/.local/bin 경로를 ~/.bashrc 또는 그에 준하는 파일에 영구 등록 (중복 방지 적용)
   local rc_target=""
   if [ -f "${target_home}/.bashrc" ]; then
     rc_target="${target_home}/.bashrc"
@@ -674,19 +674,19 @@ service_enable() {
     fi
   fi
 
-  if ! grep -qE '(\$HOME|~|'"${target_home}"')/bin' "$rc_target" 2>/dev/null; then
+  if ! grep -qE '(\$HOME|~|'"${target_home}"')/\.local/bin' "$rc_target" 2>/dev/null; then
     echo '' >> "$rc_target"
     echo '# User bin path added by '"$SERVICE_FULL_NAME" >> "$rc_target"
-    echo 'export PATH="$HOME/bin:$PATH"' >> "$rc_target"
+    echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$rc_target"
     if (( EUID == 0 )) && [ "$target_user" != "root" ]; then
       chown "${target_user}:${target_group}" "$rc_target"
     fi
-    echo "✅ [2/4] \$HOME/bin 경로가 $rc_target 파일에 영구적으로 등록되었습니다."
+    echo "✅ [2/4] \$HOME/.local/bin 경로가 $rc_target 파일에 영구적으로 등록되었습니다."
   else
-    echo "ℹ️  [2/4] \$HOME/bin 경로가 $rc_target 에 이미 등록되어 있습니다."
+    echo "ℹ️  [2/4] \$HOME/.local/bin 경로가 $rc_target 에 이미 등록되어 있습니다."
   fi
 
-  # 4. 사용자 실행 경로 ($HOME/bin) 심볼릭 링크 원자적 생성
+  # 4. 사용자 실행 경로 ($HOME/.local/bin) 심볼릭 링크 원자적 생성
   ln -sfn "$CTL_SCRIPT_PATH" "$target_symlink"
   if (( EUID == 0 )) && [ "$target_user" != "root" ]; then
     chown -h "${target_user}:${target_group}" "$target_symlink" 2>/dev/null || true
@@ -749,13 +749,13 @@ service_disable() {
     echo "ℹ️  [1/3] Systemd 서비스($SYSTEMD_SERVICE_NAME)가 이미 등록되어 있지 않습니다."
   fi
 
-  # 2. 사용자 실행 경로 ($HOME/bin) 심볼릭 링크 삭제
+  # 2. 사용자 실행 경로 ($HOME/.local/bin) 심볼릭 링크 삭제
   local user_env=""
   user_env="$(resolve_target_user_env)"
   local target_user target_home target_group
   IFS=: read -r target_user target_home target_group <<< "$user_env"
 
-  local user_bin_dir="${target_home}/bin"
+  local user_bin_dir="${target_home}/.local/bin"
   local target_symlink="${user_bin_dir}/${CTL_SCRIPT_NAME}"
 
   if [ -L "$target_symlink" ] || [ -f "$target_symlink" ]; then
@@ -1088,7 +1088,7 @@ main() {
   echo "  3) 서비스 유닛       : $target_service_path (소유자: root:root, 모드: 644, SELinux: systemd_unit_file_t)"
   echo ""
   echo "💡 [원클릭 서비스 등록 및 환경 설정 안내]"
-  echo "  - O/S 서비스 등록, \$HOME/bin 디렉토리 생성 및 \$PATH 영구 등록, 심볼릭 링크 생성, Bash Completion 등록 일괄 실행:"
+  echo "  - O/S 서비스 등록, \$HOME/.local/bin 디렉토리 생성 및 \$PATH 영구 등록, 심볼릭 링크 생성, Bash Completion 등록 일괄 실행:"
   echo "    $ sudo $target_ctl_path enable"
   echo ""
   echo "  - O/S 서비스 등록 해제, 심볼릭 링크 삭제, 시스템 Bash Completion 등록 해제:"

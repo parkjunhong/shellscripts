@@ -8,7 +8,7 @@
 # =======================================
 
 echo "[진행] update-java-config 설정 중..."
-bin_dir="$HOME/bin"
+bin_dir="$HOME/.local/bin"
 dest_path="$bin_dir/update-java-config"
 
 mkdir -p "$bin_dir"
@@ -51,7 +51,7 @@ fi
 
 # 2. 터미널에서 스크립트 실행 직후 현재 쉘에 즉시 동기화하는 래퍼 함수
 function update-java-config() {
-  ~/bin/update-java-config "$@"
+  ~/.local/bin/update-java-config "$@"
   if [ -f ~/.java_env ]; then
       source ~/.java_env
       echo "[System] 현재 터미널의 JAVA_HOME이 즉시 적용되었습니다."
@@ -65,7 +65,7 @@ fi
 
 # 최초 설치 시 실행하여 JAVA_HOME 설정 (비대화형 환경이 아닐 때 실행)
 if [[ -t 0 ]]; then
-  "$HOME/bin/update-java-config" || true
+  "$HOME/.local/bin/update-java-config" || true
 else
   _add_notice " - [update-java-config] 비대화형 모드이므로 초기 실행을 생략했습니다. 터미널에서 'update-java-config'를 실행하여 기본 JDK를 선택하세요."
 fi
