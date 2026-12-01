@@ -48,7 +48,7 @@ rm -rf "${download_dir}"
 ### 2. 도구 설치
 
 ```bash
-# 1. 개별 도구 설치 (개인 환경 ~/bin, 기본값)
+# 1. 개별 도구 설치 (개인 환경 ~/.local/bin, 기본값)
 sciectl install --tool <카테고리>/<도구명> --target local
 
 # 2. 개별 도구 설치 (시스템 전역 /usr/local/bin)

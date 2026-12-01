@@ -1,6 +1,6 @@
 # 🦊 clone-gitlab-projects
 
-원격 저장소에서 최신 [`gitlab-clone`](../gitlab-clone/gitlab-clone) 스크립트를 다운로드하여 로컬(`$HOME/bin/gitlab-clone`) 무결성을 자동으로 검증·업데이트한 뒤, 사전에 구성된 GitLab URL 및 Personal Access Token(PAT)을 주입하여 **특정 GitLab 그룹 하위의 전체 프로젝트를 일괄 복제(`git clone`)**하는 래퍼(Wrapper) CLI 도구입니다.
+원격 저장소에서 최신 [`gitlab-clone`](../gitlab-clone/gitlab-clone) 스크립트를 다운로드하여 로컬(`$HOME/.local/bin/gitlab-clone`) 무결성을 자동으로 검증·업데이트한 뒤, 사전에 구성된 GitLab URL 및 Personal Access Token(PAT)을 주입하여 **특정 GitLab 그룹 하위의 전체 프로젝트를 일괄 복제(`git clone`)**하는 래퍼(Wrapper) CLI 도구입니다.
 
 ---
 
@@ -8,7 +8,7 @@
 
 1. **`gitlab-clone` 자동 설치 및 무결성(최신 버전) 검증**
    * 실행 시 GitHub 원격 저장소의 최신 `gitlab-clone` 스크립트와 로컬에 설치된 `gitlab-clone`을 `cmp -s`로 비교합니다.
-   * 로컬에 설치되어 있지 않거나 버전이 다르면 자동으로 `$HOME/bin/gitlab-clone`에 최신 버전을 설치·갱신한 뒤 실행합니다.
+   * 로컬에 설치되어 있지 않거나 버전이 다르면 자동으로 `$HOME/.local/bin/gitlab-clone`에 최신 버전을 설치·갱신한 뒤 실행합니다.
 2. **사전 설정된 환경 변수(`GITLAB_URL` / `GITLAB_PAT`) 기반 간편 실행**
    * 매번 `--url <GitLab URL>`과 `--token <AccessToken>`을 수동으로 입력하지 않고, 환경 변수(`GITLAB_URL`, `GITLAB_PAT`)에 저장된 접속 정보를 활용하여 그룹 경로(`--group`)만으로 신속하게 일괄 복제할 수 있습니다.
    * 필수 환경 변수가 비어있을 경우 명확한 오류 진단 및 설정 가이드를 제공합니다.
@@ -92,10 +92,10 @@ rm -rf "${download_dir}"
 
 ### 2. 도구 설치
 
-`sciectl` 도구를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트와 `man` 매뉴얼 페이지도 시스템 표준 경로에 자동으로 등록됩니다.
+`sciectl` 도구를 사용하여 개인 실행 경로(`~/.local/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트와 `man` 매뉴얼 페이지도 시스템 표준 경로에 자동으로 등록됩니다.
 
 ```bash
-# 개인 환경 설치 (~/bin, 사용자 자동완성 등록)
+# 개인 환경 설치 (~/.local/bin, 사용자 자동완성 등록)
 sciectl install --tool gitlab/clone-gitlab-projects --target local
 
 # 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
