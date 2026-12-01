@@ -1,0 +1,72 @@
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : install-maven bash completion.
+# @description  : install-maven CLI 도구의 Bash 자동완성 지원 스크립트
+# @license      : Apache License 2.0
+# @since        : 2026-12-01
+# @desc         : support Python 3.8+, Ubuntu 18.04+, RockyOS 8+, RHEL 8+, CentOS Stream 8+, macOS
+# @installation : sciectl install --tool installer/install-maven --target local
+# ==============================================================================
+# Global Reserved Variables
+# 1. COMP_WORDS: an array, contains all arguments
+# 2. COMP_CWORD: a index of a cursor
+# 3. COMP_LINE: all command string
+# 4. COMPREPLY: an array, contains suggested words. words are sorted and unique.
+#
+# Arguments of a function
+# 1. $1: command
+# 2. $2: current
+# 3. $3: previous
+#
+# e.g.: mycmd arg1 arg2 arg3 arg4[tab]
+# - $1: mycmd
+# - $2: arg4
+# - $3: arg3
+# ==============================================================================
+# readonly SCRIPT_FILE_VERSION="2026.12.01.1"
+
+##
+# install-maven 명령어에 대한 자동완성(Auto-completion) 지원 함수입니다.
+##
+_install_maven_completion() {
+  local cur prev opts available_opts opt is_used word i
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+  # 지원하는 Long 옵션 목록 (단축 옵션 배제)
+  opts="--version --version-matched --pre-release --unlimited --install-dir --dry-run --help"
+
+  case "${prev}" in
+    --version)
+      local common_versions="3 3.9 3.9.15 3.10 4"
+      COMPREPLY=( $(compgen -W "${common_versions}" -- "${cur}") )
+      return 0
+      ;;
+    --install-dir)
+      COMPREPLY=( $(compgen -d -- "${cur}") )
+      return 0
+      ;;
+    *)
+      ;;
+  esac
+
+  available_opts=""
+  for opt in $opts; do
+    is_used=0
+    for (( i=1; i<COMP_CWORD; i++ )); do
+      word="${COMP_WORDS[i]}"
+      if [[ "$word" == "$opt" ]]; then
+        is_used=1
+        break
+      fi
+    done
+    if [[ $is_used -eq 0 ]]; then
+      available_opts="$available_opts $opt"
+    fi
+  done
+
+  COMPREPLY=( $(compgen -W "${available_opts}" -- "${cur}") )
+}
+
+complete -F _install_maven_completion install-maven
