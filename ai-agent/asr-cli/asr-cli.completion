@@ -8,7 +8,7 @@
 # 1. insert 'source <path>/asr-cli.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 # 2. copy the completion file to /usr/share/bash-completion/completions/asr-cli (1st) or /etc/bash_completion.d/asr-cli.completion (2nd) for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.11.04.1"
+# readonly SCRIPT_FILE_VERSION="2026.12.01.1"
 
 # =======================================
 # [Bash Completion Parameter Description]
@@ -28,24 +28,90 @@
 # =======================================
 
 ##
+# COMP_WORDBREAKS의 '=' 분리에 대응하여 COMP_WORDS를 논리 토큰 배열(norm_words)로 정규화합니다.
+# 예: ("asr-cli" "--agent" "=" "antigravity") -> ("asr-cli" "--agent=antigravity")
+#
+# @return _ASR_NORM_WORDS, _ASR_NORM_CWORD, _ASR_SPLIT_EQ_PREFIX 설정
+##
+_asr_cli_normalize_words() {
+  _ASR_NORM_WORDS=()
+  _ASR_NORM_CWORD=0
+  _ASR_SPLIT_EQ_PREFIX=""
+
+  local total="${#COMP_WORDS[@]}"
+  local i=0
+  local tok next_tok val_tok
+
+  while (( i < total )); do
+    tok="${COMP_WORDS[i]}"
+    if [[ "$tok" == --* && "$tok" != *=* ]] && (( i + 1 < total )) && [[ "${COMP_WORDS[i+1]}" == "=" ]]; then
+      if (( i + 2 < total )) && [[ "${COMP_WORDS[i+2]}" != "=" ]]; then
+        val_tok="${COMP_WORDS[i+2]}"
+        if (( COMP_CWORD == i + 1 || COMP_CWORD == i + 2 )); then
+          _ASR_NORM_CWORD="${#_ASR_NORM_WORDS[@]}"
+          _ASR_SPLIT_EQ_PREFIX="${tok}="
+        elif (( COMP_CWORD == i )); then
+          _ASR_NORM_CWORD="${#_ASR_NORM_WORDS[@]}"
+        fi
+        _ASR_NORM_WORDS+=("${tok}=${val_tok}")
+        ((i += 3)) || true
+      else
+        if (( COMP_CWORD == i + 1 )); then
+          _ASR_NORM_CWORD="${#_ASR_NORM_WORDS[@]}"
+          _ASR_SPLIT_EQ_PREFIX="${tok}="
+        elif (( COMP_CWORD == i )); then
+          _ASR_NORM_CWORD="${#_ASR_NORM_WORDS[@]}"
+        fi
+        _ASR_NORM_WORDS+=("${tok}=")
+        ((i += 2)) || true
+      fi
+    else
+      if (( COMP_CWORD == i )); then
+        _ASR_NORM_CWORD="${#_ASR_NORM_WORDS[@]}"
+      fi
+      _ASR_NORM_WORDS+=("$tok")
+      ((i += 1)) || true
+    fi
+  done
+}
+
+##
 # 현재 커맨드 라인에 지정된 '--home' 값 또는 환경변수 AI_AGENT_CUSTOMIZATION_HOME 최상위 경로를 반환합니다.
 #
 # @return 유효한 최상위 루트 디렉토리 경로 출력 (미설정 시 빈 문자열)
 ##
 _asr_cli_get_base_home() {
+  local -a words=()
+  local cword=0
+  if (( ${#_ASR_NORM_WORDS[@]} > 0 )); then
+    words=("${_ASR_NORM_WORDS[@]}")
+    cword="${_ASR_NORM_CWORD}"
+  else
+    words=("${COMP_WORDS[@]}")
+    cword="${COMP_CWORD}"
+  fi
+
   local cli_home=""
   local i tok
-  for (( i=1; i < ${#COMP_WORDS[@]}; i++ )); do
-    (( i != COMP_CWORD )) || continue
-    tok="${COMP_WORDS[i]}"
-    if [[ "$tok" == "--home" && $((i + 1)) -lt ${#COMP_WORDS[@]} ]]; then
-      cli_home="${COMP_WORDS[i+1]}"
+  for (( i=1; i < ${#words[@]}; i++ )); do
+    (( i != cword )) || continue
+    tok="${words[i]}"
+    if [[ "$tok" == "--home" && $((i + 1)) -lt ${#words[@]} ]]; then
+      if (( i + 1 != cword )); then
+        cli_home="${words[i+1]}"
+      fi
+      ((i++)) || true
     elif [[ "$tok" == --home=* ]]; then
       cli_home="${tok#--home=}"
     fi
   done
 
   if [[ -n "$cli_home" ]]; then
+    if [[ "$cli_home" == "~" ]]; then
+      cli_home="$HOME"
+    elif [[ "$cli_home" == "~/"* ]]; then
+      cli_home="${HOME}/${cli_home:2}"
+    fi
     printf "%s\n" "${cli_home%/}"
   elif [[ -n "${AI_AGENT_CUSTOMIZATION_HOME:-}" ]]; then
     printf "%s\n" "${AI_AGENT_CUSTOMIZATION_HOME%/}"
@@ -59,13 +125,26 @@ _asr_cli_get_base_home() {
 # @return 정규화된 에이전트 디렉토리명 (antigravity | claude | codex), 미지정 시 빈 문자열, 잘못된 값이면 "INVALID"
 ##
 _asr_cli_get_explicit_agent() {
+  local -a words=()
+  local cword=0
+  if (( ${#_ASR_NORM_WORDS[@]} > 0 )); then
+    words=("${_ASR_NORM_WORDS[@]}")
+    cword="${_ASR_NORM_CWORD}"
+  else
+    words=("${COMP_WORDS[@]}")
+    cword="${COMP_CWORD}"
+  fi
+
   local raw_agent=""
   local i tok
-  for (( i=1; i < ${#COMP_WORDS[@]}; i++ )); do
-    (( i != COMP_CWORD )) || continue
-    tok="${COMP_WORDS[i]}"
-    if [[ "$tok" == "--agent" && $((i + 1)) -lt ${#COMP_WORDS[@]} ]]; then
-      raw_agent="${COMP_WORDS[i+1]}"
+  for (( i=1; i < ${#words[@]}; i++ )); do
+    (( i != cword )) || continue
+    tok="${words[i]}"
+    if [[ "$tok" == "--agent" && $((i + 1)) -lt ${#words[@]} ]]; then
+      if (( i + 1 != cword )); then
+        raw_agent="${words[i+1]}"
+      fi
+      ((i++)) || true
     elif [[ "$tok" == --agent=* ]]; then
       raw_agent="${tok#--agent=}"
     fi
@@ -640,14 +719,24 @@ _asr_cli_complete_file() {
 ##
 _asr_cli_completion() {
   local cur prev
+  local -a _ASR_NORM_WORDS=()
+  local _ASR_NORM_CWORD=0
+  local _ASR_SPLIT_EQ_PREFIX=""
+
   COMPREPLY=()
-  cur="${COMP_WORDS[COMP_CWORD]:-}"
-  prev="${COMP_WORDS[COMP_CWORD-1]:-}"
+  _asr_cli_normalize_words
+
+  cur="${_ASR_NORM_WORDS[_ASR_NORM_CWORD]:-}"
+  if (( _ASR_NORM_CWORD > 0 )); then
+    prev="${_ASR_NORM_WORDS[_ASR_NORM_CWORD-1]:-}"
+  else
+    prev=""
+  fi
 
   local -a agents=("agy" "antigravity" "claude" "codex")
   local -a subcommands=("add" "create" "edit" "list" "remove")
 
-  # COMP_CWORD 이전 토큰 전체를 스캔하여 현재까지 입력된 상태 파악
+  # _ASR_NORM_CWORD 이전 토큰 전체를 스캔하여 현재까지 입력된 상태 파악
   local subcmd=""
   local active_target=""
   local has_agent="false"
@@ -669,8 +758,8 @@ _asr_cli_completion() {
   local has_help="false"
 
   local i tok
-  for (( i=1; i < COMP_CWORD; i++ )); do
-    tok="${COMP_WORDS[i]}"
+  for (( i=1; i < _ASR_NORM_CWORD; i++ )); do
+    tok="${_ASR_NORM_WORDS[i]}"
     case "$tok" in
       add|create|edit|list|remove)
         [[ -z "$subcmd" ]] && subcmd="$tok"
@@ -686,8 +775,8 @@ _asr_cli_completion() {
         ;;
       --agent)
         has_agent="true"
-        if (( i + 1 < COMP_CWORD )); then
-          agent_val="${COMP_WORDS[i+1]}"
+        if (( i + 1 < _ASR_NORM_CWORD )); then
+          agent_val="${_ASR_NORM_WORDS[i+1]}"
           ((i++)) || true
         fi
         ;;
@@ -704,8 +793,8 @@ _asr_cli_completion() {
         ;;
       --file)
         has_file="true"
-        if (( i + 1 < COMP_CWORD )); then
-          file_val="${COMP_WORDS[i+1]}"
+        if (( i + 1 < _ASR_NORM_CWORD )); then
+          file_val="${_ASR_NORM_WORDS[i+1]}"
           ((i++)) || true
         fi
         ;;
@@ -715,8 +804,8 @@ _asr_cli_completion() {
         ;;
       --category)
         has_category="true"
-        if (( i + 1 < COMP_CWORD )); then
-          category_val="${COMP_WORDS[i+1]}"
+        if (( i + 1 < _ASR_NORM_CWORD )); then
+          category_val="${_ASR_NORM_WORDS[i+1]}"
           ((i++)) || true
         fi
         ;;
@@ -726,8 +815,8 @@ _asr_cli_completion() {
         ;;
       --name)
         has_name="true"
-        if (( i + 1 < COMP_CWORD )); then
-          name_val="${COMP_WORDS[i+1]}"
+        if (( i + 1 < _ASR_NORM_CWORD )); then
+          name_val="${_ASR_NORM_WORDS[i+1]}"
           ((i++)) || true
         fi
         ;;
@@ -737,8 +826,8 @@ _asr_cli_completion() {
         ;;
       --skill-dir)
         has_skill_dir="true"
-        if (( i + 1 < COMP_CWORD )); then
-          skill_dir_val="${COMP_WORDS[i+1]}"
+        if (( i + 1 < _ASR_NORM_CWORD )); then
+          skill_dir_val="${_ASR_NORM_WORDS[i+1]}"
           ((i++)) || true
         fi
         ;;
@@ -748,8 +837,8 @@ _asr_cli_completion() {
         ;;
       --rule-file)
         has_rule_file="true"
-        if (( i + 1 < COMP_CWORD )); then
-          rule_file_val="${COMP_WORDS[i+1]}"
+        if (( i + 1 < _ASR_NORM_CWORD )); then
+          rule_file_val="${_ASR_NORM_WORDS[i+1]}"
           ((i++)) || true
         fi
         ;;
@@ -759,8 +848,8 @@ _asr_cli_completion() {
         ;;
       --rule-dir)
         has_rule_dir="true"
-        if (( i + 1 < COMP_CWORD )); then
-          rule_dir_val="${COMP_WORDS[i+1]}"
+        if (( i + 1 < _ASR_NORM_CWORD )); then
+          rule_dir_val="${_ASR_NORM_WORDS[i+1]}"
           ((i++)) || true
         fi
         ;;
@@ -874,20 +963,26 @@ _asr_cli_completion() {
   # 2. '--옵션=값' 형태의 인라인 입력 처리
   case "$cur" in
     --agent=*)
+      local eq_prefix="--agent="
+      [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
       local agent_part="${cur#--agent=}"
       local a_cand
       while IFS= read -r a_cand; do
-        [[ -n "$a_cand" ]] && COMPREPLY+=("--agent=${a_cand}")
+        [[ -n "$a_cand" ]] && COMPREPLY+=("${eq_prefix}${a_cand}")
       done < <(compgen -W "${agents[*]}" -- "$agent_part")
       return 0
       ;;
     --home=*)
-      _asr_cli_complete_dir "${cur#--home=}" "--home="
+      local eq_prefix="--home="
+      [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
+      _asr_cli_complete_dir "${cur#--home=}" "$eq_prefix"
       return 0
       ;;
     --file=*)
       [[ "$subcmd" == "edit" ]] || return 0
       [[ "$has_category" == "false" && "$has_name" == "false" ]] || return 0
+      local eq_prefix="--file="
+      [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
       local file_part="${cur#--file=}"
       local file_cands=""
       if [[ "$active_target" == "skill" ]]; then
@@ -899,7 +994,7 @@ _asr_cli_completion() {
       fi
       local candidate
       while IFS= read -r candidate; do
-        [[ -n "$candidate" ]] && COMPREPLY+=("--file=${candidate}")
+        [[ -n "$candidate" ]] && COMPREPLY+=("${eq_prefix}${candidate}")
       done < <(compgen -W "$file_cands" -- "$file_part")
       return 0
       ;;
@@ -908,15 +1003,17 @@ _asr_cli_completion() {
       if [[ "$subcmd" == "edit" && "$has_file" == "true" ]]; then
         return 0
       fi
+      local eq_prefix="--category="
+      [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
       local cat_part="${cur#--category=}"
       local cat_list
       cat_list="$(_asr_cli_get_categories "$active_target" "$subcmd")"
       if [[ "$subcmd" == "remove" || "$subcmd" == "list" ]]; then
-        _asr_cli_complete_csv "$cat_list" "$cat_part" "--category="
+        _asr_cli_complete_csv "$cat_list" "$cat_part" "$eq_prefix"
       else
         local candidate
         while IFS= read -r candidate; do
-          [[ -n "$candidate" ]] && COMPREPLY+=("--category=${candidate}")
+          [[ -n "$candidate" ]] && COMPREPLY+=("${eq_prefix}${candidate}")
         done < <(compgen -W "$cat_list" -- "$cat_part")
       fi
       return 0
@@ -929,27 +1026,31 @@ _asr_cli_completion() {
       if [[ "$subcmd" == "add" && ( "$has_skill_dir" == "true" || "$has_rule_file" == "true" || "$has_rule_dir" == "true" ) ]]; then
         return 0
       fi
+      local eq_prefix="--name="
+      [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
       local name_part="${cur#--name=}"
       if [[ "$subcmd" == "add" ]]; then
-        _asr_cli_complete_add_name "$active_target" "$category_val" "$name_part" "--name="
+        _asr_cli_complete_add_name "$active_target" "$category_val" "$name_part" "$eq_prefix"
       elif [[ "$subcmd" == "edit" ]]; then
         local name_list candidate
         name_list="$(_asr_cli_get_names_in_category "$active_target" "$category_val" "$subcmd")"
         while IFS= read -r candidate; do
-          [[ -n "$candidate" ]] && COMPREPLY+=("--name=${candidate}")
+          [[ -n "$candidate" ]] && COMPREPLY+=("${eq_prefix}${candidate}")
         done < <(compgen -W "$name_list" -- "$name_part")
       elif [[ "$subcmd" == "remove" || "$subcmd" == "list" ]]; then
         [[ "$category_val" != *,* ]] || return 0
         local name_list
         name_list="$(_asr_cli_get_names_in_category "$active_target" "$category_val" "$subcmd")"
-        _asr_cli_complete_csv "$name_list" "$name_part" "--name="
+        _asr_cli_complete_csv "$name_list" "$name_part" "$eq_prefix"
       fi
       return 0
       ;;
     --skill-dir=*)
       [[ "$subcmd" == "add" && "$active_target" == "skill" ]] || return 0
       [[ "$has_name" == "false" ]] || return 0
-      _asr_cli_complete_dir "${cur#--skill-dir=}" "--skill-dir="
+      local eq_prefix="--skill-dir="
+      [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
+      _asr_cli_complete_dir "${cur#--skill-dir=}" "$eq_prefix"
       return 0
       ;;
     --rule-file=*)
@@ -957,7 +1058,9 @@ _asr_cli_completion() {
       [[ "$has_name" == "false" ]] || return 0
       local exp_ag="$(_asr_cli_get_explicit_agent)"
       [[ "$exp_ag" != "codex" ]] || return 0
-      _asr_cli_complete_file "${cur#--rule-file=}" "--rule-file="
+      local eq_prefix="--rule-file="
+      [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
+      _asr_cli_complete_file "${cur#--rule-file=}" "$eq_prefix"
       return 0
       ;;
     --rule-dir=*)
@@ -965,7 +1068,9 @@ _asr_cli_completion() {
       [[ "$has_name" == "false" ]] || return 0
       local exp_ag="$(_asr_cli_get_explicit_agent)"
       [[ "$exp_ag" == "codex" ]] || return 0
-      _asr_cli_complete_dir "${cur#--rule-dir=}" "--rule-dir="
+      local eq_prefix="--rule-dir="
+      [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
+      _asr_cli_complete_dir "${cur#--rule-dir=}" "$eq_prefix"
       return 0
       ;;
   esac
