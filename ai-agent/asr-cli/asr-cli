@@ -13,7 +13,7 @@
 set -Eeuo pipefail
 
 readonly FILENAME="$(basename "$0")"
-readonly SCRIPT_FILE_VERSION="2026.12.01.1"
+readonly SCRIPT_FILE_VERSION="2026.12.01.2"
 readonly -a SUPPORTED_AGENTS=("antigravity" "claude" "codex")
 
 ##
@@ -70,13 +70,13 @@ help() {
       cat <<EOF
 
 📦 사용법 (Usage - create):
-  $FILENAME create skill --category <카테고리> --name <이름> [--agent <antigravity|agy|codex|claude>] [--home <경로>] [--force]
-  $FILENAME create rule  --category <카테고리> --name <이름> [--agent <antigravity|agy|codex|claude>] [--home <경로>] [--force]
+  $FILENAME create skill --category <카테고리> --name <이름> --agent <antigravity|agy|codex|claude> [--home <경로>] [--force]
+  $FILENAME create rule  --category <카테고리> --name <이름> --agent <antigravity|agy|codex|claude> [--home <경로>] [--force]
   $FILENAME create --help
 
 📝 설명 (Description):
-  지정된 AI Agent(--agent, 기본값: antigravity)의 카테고리에 새로운 스킬(Skill) 또는 규칙(Rule)을 생성합니다.
-  - '--agent' 옵션은 명령어 앞뒤 어느 위치에서나 지정할 수 있습니다.
+  지정된 AI Agent(--agent, 필수)의 카테고리에 새로운 스킬(Skill) 또는 규칙(Rule)을 생성합니다.
+  - '--agent' 옵션은 필수이며, 명령어 앞뒤 어느 위치에서나 지정할 수 있습니다.
   - 실제 생성되는 카테고리 디렉토리명은 식별이 용이하도록 'skill-<카테고리>' 또는 'rule-<카테고리>'가 됩니다.
   - Skill 생성 시: 해당 에이전트의 전체 카테고리를 검사하여 동일한 스킬 이름(--name)이 이미 사용 중이면 생성을 차단하고 종료합니다.
   - 에이전트별 생성 경로 및 규격:
@@ -91,7 +91,7 @@ help() {
       - rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/codex/rules/rule-\${CATEGORY}/\${NAME}/{AGENTS.md,references/,scripts/,assets/}
 
 ⚙️  옵션 (Options):
-  --agent <AGENT>           사용할 AI Agent 지정 (antigravity | agy | codex | claude, 기본값: antigravity)
+  --agent <AGENT>           사용할 AI Agent 지정 (antigravity | agy | codex | claude, 필수)
   --category <CATEGORY>     생성할 스킬/규칙의 논리 카테고리 이름 (필수, 'skill-'/'rule-' 접두사 제외 입력)
   --name <NAME>             생성할 스킬/규칙의 이름 (필수, 규칙의 경우 .md 확장자 생략 가능)
   --home <DIR>              AI-Agent 커스터마이징 루트 경로 지정 (미지정 시 \$AI_AGENT_CUSTOMIZATION_HOME 사용)
@@ -104,23 +104,23 @@ EOF
       cat <<EOF
 
 🗑️  사용법 (Usage - remove):
-  $FILENAME remove skill --category <카테고리[,카테고리2,...]> [--agent <antigravity|agy|codex|claude>] [--force] [--home <경로>]
-  $FILENAME remove skill --category <카테고리> --name <이름[,이름2,...]> [--agent <antigravity|agy|codex|claude>] [--force] [--home <경로>]
-  $FILENAME remove rule  --category <카테고리[,카테고리2,...]> [--agent <antigravity|agy|codex|claude>] [--force] [--home <경로>]
-  $FILENAME remove rule  --category <카테고리> --name <이름[,이름2,...]> [--agent <antigravity|agy|codex|claude>] [--force] [--home <경로>]
+  $FILENAME remove skill --category <카테고리[,카테고리2,...]> --agent <antigravity|agy|codex|claude> [--force] [--home <경로>]
+  $FILENAME remove skill --category <카테고리> --name <이름[,이름2,...]> --agent <antigravity|agy|codex|claude> [--force] [--home <경로>]
+  $FILENAME remove rule  --category <카테고리[,카테고리2,...]> --agent <antigravity|agy|codex|claude> [--force] [--home <경로>]
+  $FILENAME remove rule  --category <카테고리> --name <이름[,이름2,...]> --agent <antigravity|agy|codex|claude> [--force] [--home <경로>]
   $FILENAME remove --help
 
 📝 설명 (Description):
-  지정된 AI Agent(--agent, 기본값: antigravity)의 카테고리에서 특정 스킬/규칙(--name 지정 시, 콤마 다중 지정 가능)을 삭제하거나,
+  지정된 AI Agent(--agent, 필수)의 카테고리에서 특정 스킬/규칙(--name 지정 시, 콤마 다중 지정 가능)을 삭제하거나,
   카테고리 전체(--name 생략 시, 콤마 다중 지정 가능)를 삭제합니다.
-  - '--agent' 옵션은 명령어 앞뒤 어느 위치에서나 지정할 수 있습니다.
+  - '--agent' 옵션은 필수이며, 명령어 앞뒤 어느 위치에서나 지정할 수 있습니다.
   - '--category'에는 'skill-'/'rule-' 접두사가 제외된 카테고리 이름을 입력합니다.
   - '--category'에 여러 카테고리를 콤마(,)로 지정한 경우 '--name'은 사용할 수 없으며 카테고리들을 일괄 삭제합니다.
   - 특정 스킬/규칙 삭제 후 해당 카테고리에 더 이상 스킬/규칙이 남아 있지 않으면 카테고리 디렉토리도 자동으로 함께 삭제합니다.
   - 다중 입력된 삭제 대상 정보를 별도 라인으로 출력하고 [y/n] 확인을 1회 요청합니다 (--force 지정 시 즉시 삭제).
 
 ⚙️  옵션 (Options):
-  --agent <AGENT>           대상 AI Agent 지정 (antigravity | agy | codex | claude, 기본값: antigravity)
+  --agent <AGENT>           대상 AI Agent 지정 (antigravity | agy | codex | claude, 필수)
   --category <CAT[,CAT2]>   삭제할 대상 카테고리 이름 (필수, 콤마 구분 다중 입력 지원)
   --name <NAME[,NAME2]>     삭제할 스킬/규칙의 이름 (선택, 단일 카테고리 지정 시 콤마 구분 다중 입력 지원)
   --home <DIR>              AI-Agent 커스터마이징 루트 경로 지정 (미지정 시 \$AI_AGENT_CUSTOMIZATION_HOME 사용)
@@ -165,22 +165,22 @@ EOF
       cat <<EOF
 
 ✏️  사용법 (Usage - edit):
-  $FILENAME edit skill --file <스킬명> [--agent <antigravity|agy|codex|claude>] [--home <경로>]
-  $FILENAME edit rule  --file <규칙명> [--agent <antigravity|agy|codex|claude>] [--home <경로>]
-  $FILENAME edit skill --category <카테고리> --name <이름> [--agent <antigravity|agy|codex|claude>] [--home <경로>]
-  $FILENAME edit rule  --category <카테고리> --name <이름> [--agent <antigravity|agy|codex|claude>] [--home <경로>]
+  $FILENAME edit skill --file <스킬명> --agent <antigravity|agy|codex|claude> [--home <경로>]
+  $FILENAME edit rule  --file <규칙명> --agent <antigravity|agy|codex|claude> [--home <경로>]
+  $FILENAME edit skill --category <카테고리> --name <이름> --agent <antigravity|agy|codex|claude> [--home <경로>]
+  $FILENAME edit rule  --category <카테고리> --name <이름> --agent <antigravity|agy|codex|claude> [--home <경로>]
   $FILENAME edit --help
 
 📝 설명 (Description):
-  지정된 AI Agent(--agent, 기본값: antigravity)에 존재하는 스킬(SKILL.md) 또는 규칙(<NAME>.md / AGENTS.md) 파일을
+  지정된 AI Agent(--agent, 필수)에 존재하는 스킬(SKILL.md) 또는 규칙(<NAME>.md / AGENTS.md) 파일을
   'vim' 편집기로 열어 편집합니다.
   - 하나의 에이전트 내에서 스킬 이름은 고유하므로, '--category' 없이 '--file <스킬명>'만으로 대상을 즉시 찾아 편집할 수 있습니다.
   - '--category <카테고리> --name <이름>' 조합도 지원합니다.
-  - '--agent' 옵션은 명령어 앞뒤 어느 위치에서나 지정할 수 있습니다.
+  - '--agent' 옵션은 필수이며, 명령어 앞뒤 어느 위치에서나 지정할 수 있습니다.
   - 시스템에 'vim'이 설치되어 있지 않은 경우 패키지 매니저를 통해 자동으로 설치를 진행한 후 편집기를 실행합니다.
 
 ⚙️  옵션 (Options):
-  --agent <AGENT>           대상 AI Agent 지정 (antigravity | agy | codex | claude, 기본값: antigravity)
+  --agent <AGENT>           대상 AI Agent 지정 (antigravity | agy | codex | claude, 필수)
   --file <FILE|NAME>        편집할 스킬명 또는 규칙명 ('--category' 없이 직접 지정)
   --category <CATEGORY>     편집할 스킬/규칙이 속한 논리 카테고리 이름 ('skill-'/'rule-' 접두사 제외 입력)
   --name <NAME>             편집할 스킬/규칙의 이름 (규칙의 경우 .md 확장자 생략 가능)
@@ -220,15 +220,15 @@ EOF
       cat <<EOF
 
 🛠️  사용법 (Usage):
-  $FILENAME <command> [target] [options...]
-  $FILENAME --agent <antigravity|agy|codex|claude> [command] [target] [options...]
+  $FILENAME --agent <antigravity|agy|codex|claude> <command> [target] [options...]
+  $FILENAME list [target] [--agent <antigravity|agy|codex|claude>] [options...]
   $FILENAME --help
 
 📌 에이전트 옵션 (AI Agent Option - 모든 위치에서 지정 가능):
   --agent <AGENT>           사용할 AI Agent 지정 (antigravity | agy | codex | claude)
                             * 'agy'는 'antigravity'의 약어입니다.
-                            * create / remove / add / edit 기본값: antigravity
-                            * list 기본값: 존재하는 모든 에이전트 조회
+                            * create / remove / add / edit : 필수 (--agent 미지정 시 오류)
+                            * list : 선택 (생략 시 존재하는 모든 에이전트 조회)
 
 📌 서브커맨드 (Subcommands):
   create   skill|rule       새로운 스킬(SKILL.md) 또는 규칙(<NAME>.md / AGENTS.md) 생성
@@ -250,9 +250,9 @@ EOF
   $FILENAME create skill --category bash --name bash-scripts --agent agy
   $FILENAME create rule  --category java --name javadoc-guide --agent claude
   $FILENAME create rule  --category java --name spring-backend --agent codex
-  $FILENAME edit   skill --category bash --name bash-scripts
+  $FILENAME edit   skill --category bash --name bash-scripts --agent agy
   $FILENAME edit   rule  --category java --name javadoc-guide --agent claude
-  $FILENAME add    skill --category devops --name bash/bash-scripts
+  $FILENAME add    skill --category devops --name bash/bash-scripts --agent antigravity
   $FILENAME list
   $FILENAME list   --agent claude
   $FILENAME --agent claude
