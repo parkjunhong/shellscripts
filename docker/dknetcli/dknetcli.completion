@@ -8,6 +8,7 @@
 # 1. insert 'source <path>/dknetcli.completion' into ~/bin/.bashrc or ~/bin/.bash_profile for a personal usage.
 # 2. copy the above file to /etc/bash_completion.d/ or insert 'source <path>/dknetcli.completion' into '/etc/bashrc' or '/usr/share/bash-completion/completions/' for all users.
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.11.06.1"
 
 # =======================================
 # Global Reserved Variables

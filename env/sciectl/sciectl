@@ -37,7 +37,7 @@ import unicodedata
 import urllib.parse
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.01.1"
+SCRIPT_FILE_VERSION="2026.12.01.2"
 # 구버전 sciectl(<=2026.11.23.1) 자가 업데이트 하위 호환성 유지용 (추후 제거 예정)
 SCIECTL_VERSION = "2026.11.25.6"
 REPO_BASE_URL = os.environ.get(
@@ -72,6 +72,10 @@ COLOR_NC = "\033[0m" if IS_TTY_STDOUT else ""
 
 VERSION_LINE_RE = re.compile(
     r"^[ \t]*(?:readonly[ \t]+)?(?:SCRIPT_FILE_VERSION|SCIECTL_VERSION)(?:[ \t]*:[ \t]*[^=]+)?[ \t]*=(.*)$",
+    re.MULTILINE,
+)
+COMMENT_VERSION_LINE_RE = re.compile(
+    r"^[ \t]*#[ \t]*(?:readonly[ \t]+)?(?:SCRIPT_FILE_VERSION|SCIECTL_VERSION)(?:[ \t]*:[ \t]*[^=]+)?[ \t]*=(.*)$",
     re.MULTILINE,
 )
 META_HEADER_RE = re.compile(
@@ -902,8 +906,8 @@ class AppContext:
 # 버전 비교, 경로 리졸버, 문자열 폭 및 테이블 유틸리티
 # ==============================================================================
 def extract_script_version_from_text(text: str) -> str:
-    """스크립트 본문에서 SCRIPT_FILE_VERSION 또는 SCIECTL_VERSION을 추출합니다."""
-    m = VERSION_LINE_RE.search(text)
+    """스크립트 본문(또는 completion 주석 헤더)에서 SCRIPT_FILE_VERSION 또는 SCIECTL_VERSION을 추출합니다."""
+    m = VERSION_LINE_RE.search(text) or COMMENT_VERSION_LINE_RE.search(text)
     if not m:
         return ""
     val = m.group(1).split("#", 1)[0].strip()
@@ -2085,17 +2089,58 @@ def install_completion(
         except OSError:
             same = False
         if not same:
-            do_update = force_overwrite or not sys.stdin.isatty()
-            if not do_update:
-                do_update = _prompt_yes_no(f"> '{target_cmd} completion' 내용이 다릅니다. 업데이트하시겠습니까? (y/Enter: 취소): ")
-            if do_update:
-                _atomic_move_file(temp_comp, target_comp_file, use_sudo=use_sudo, mode="644")
+            local_ver = extract_script_version(target_comp_file)
+            remote_ver = extract_script_version_from_text(data.decode("utf-8", errors="replace"))
+            should_update = False
+            ask_confirm = False
+            prompt_msg = f"> '{target_cmd} completion' 내용이 다릅니다. 업데이트하시겠습니까? (y/Enter: 취소): "
+
+            if force_overwrite:
+                should_update = True
+            elif local_ver and remote_ver:
+                if is_newer_version(local_ver, remote_ver):
+                    should_update = True
+                    prompt_msg = f"> '{target_cmd} completion' 새 버전이 있습니다 (v{local_ver} -> v{remote_ver}). 업데이트하시겠습니까? (y/Enter: 취소): "
+                elif local_ver == remote_ver:
+                    if sys.stdin.isatty():
+                        should_update = True
+                        ask_confirm = True
+                        prompt_msg = f"> '{target_cmd} completion' 버전은 동일(v{local_ver})하지만 파일 내용이 다릅니다. 업데이트하시겠습니까? (y/Enter: 취소): "
+                    else:
+                        if not quiet:
+                            echo_w(f" - '{target_cmd} completion' 동일 버전(v{local_ver})이나 파일 내용이 다릅니다. '--force' 미지정으로 기존 파일을 유지합니다.")
+                        temp_comp.unlink(missing_ok=True)
+                else:
+                    if not quiet:
+                        echo_w(f" - '{target_cmd} completion' 로컬 버전(v{local_ver})이 설치 대상(v{remote_ver})보다 최신이므로 유지합니다.")
+                    temp_comp.unlink(missing_ok=True)
+            elif not local_ver and remote_ver:
+                should_update = True
+                prompt_msg = f"> '{target_cmd} completion' 버전 정보가 포함된 최신 버전(v{remote_ver})으로 업데이트하시겠습니까? (y/Enter: 취소): "
+            elif local_ver and not remote_ver:
                 if not quiet:
-                    echo_i(f" - '{target_cmd} completion' 파일이 업데이트되었습니다. ({target_comp_file})")
-            else:
-                if not quiet:
-                    echo_w(f" - '{target_cmd} completion' 기존 파일을 유지합니다 (업데이트 취소).")
+                    echo_w(f" - '{target_cmd} completion' 로컬 버전(v{local_ver})을 유지합니다 (설치 대상에 버전 정보 없음).")
                 temp_comp.unlink(missing_ok=True)
+            else:
+                should_update = True
+
+            if should_update:
+                do_update = True
+                if not force_overwrite and (ask_confirm or sys.stdin.isatty()):
+                    do_update = _prompt_yes_no(prompt_msg)
+                if do_update:
+                    _atomic_move_file(temp_comp, target_comp_file, use_sudo=use_sudo, mode="644")
+                    if not quiet:
+                        if local_ver and remote_ver:
+                            echo_i(f" - '{target_cmd} completion' 파일이 업데이트되었습니다 (v{local_ver} -> v{remote_ver}). ({target_comp_file})")
+                        elif remote_ver:
+                            echo_i(f" - '{target_cmd} completion' 파일이 업데이트되었습니다 (v{remote_ver}). ({target_comp_file})")
+                        else:
+                            echo_i(f" - '{target_cmd} completion' 파일이 업데이트되었습니다. ({target_comp_file})")
+                else:
+                    if not quiet:
+                        echo_w(f" - '{target_cmd} completion' 기존 파일을 유지합니다 (업데이트 취소).")
+                    temp_comp.unlink(missing_ok=True)
         else:
             if not quiet:
                 echo_w(f" - '{target_cmd} completion' 파일이 이미 최신입니다.")

@@ -9,6 +9,7 @@
 #   1. insert 'source <path>/build-deploy-all.completion' into ~/.bashrc or ~/.bash_profile for personal usage.
 #   2. copy the file to /etc/bash_completion.d/ or insert 'source <path>/build-deploy-all.completion' into /etc/bashrc for all users.
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.10.28.1"
 
 # =======================================
 # Bash Completion Parameter Description

@@ -8,6 +8,7 @@
 #   1. insert 'source <path>/pdns-versions.completion' into ~/.bashrc or ~/.bash_profile for personal usage.
 #   2. copy to /etc/bash_completion.d/ for all users.
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.11.16.1"
 
 _pdns_versions_completion() {
   local cur prev opts containers

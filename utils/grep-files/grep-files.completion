@@ -9,6 +9,7 @@
 # 1. insert 'source <path>/grep-files.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 # 2. or run 'scriptctl install --script <path>/grep-files [--target local|global]'
 # =======================================
+# readonly SCRIPT_FILE_VERSION="2026.10.30.1"
 
 # =======================================
 # [Bash Completion Parameter Description]
