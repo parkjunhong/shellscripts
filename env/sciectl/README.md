@@ -86,7 +86,8 @@
 | | `--ssh-key <NAME[,...]>` | 조건부 | 특정 SSH 공개키 상세 정보 및 설명 조회 (예: `ymtech-internal`) |
 | | `--local` / `--remote` | 선택 | 로컬 저장소 기준 또는 원격 GitHub 저장소 기준 조회 |
 | | | | *※ `--catalog`, `--tool`, `--installer`, `--command`, `--ssh-key` 중 1개 이상 지정 필요* |
-| **공통** | `--no-update` | 선택 | 스크립트 실행 시 원격 GitHub 최신 코드 자가 업데이트(Self-Update) 건너뛰기 |
+| **공통** | `--rebuild` | 선택 | 설치된 도구의 구성/경로 보정 체인 실행 (`--target local` 도구의 전역 completion 사용자 경로 이관 등) |
+| | `--no-update` | 선택 | 스크립트 실행 시 원격 GitHub 최신 코드 자가 업데이트(Self-Update) 건너뛰기 |
 | | `--force-update` | 선택 | 원격 GitHub 저장소 최신 버전으로 강제 자가 업데이트 수행 |
 | | `--version` | 선택 | `sciectl` 버전 정보 출력 |
 | | `--help` | 선택 | 전체 또는 서브커맨드별 상세 도움말 출력 |
