@@ -38,7 +38,7 @@ import unicodedata
 import urllib.parse
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.01.8"
+SCRIPT_FILE_VERSION="2026.12.01.9"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -1416,8 +1416,47 @@ def manifest_collect_known_tools(ctx: AppContext) -> List[str]:
                         result.append(tid)
         return result
 
-    data, _ = ctx.fetch_bytes("env/catalogs/all-scripts.catalog")
-    if data is not None:
+    # 1순위: 원격 GitHub Git Trees API로 전체 Canonical 도구 동적 수집
+    try:
+        tree_url = f"https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/git/trees/{REPO_BRANCH}?recursive=1"
+        req = urllib.request.Request(
+            tree_url,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"sciectl/{SCRIPT_FILE_VERSION}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            tree_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        for item in tree_data.get("tree", []):
+            if item.get("type") != "blob":
+                continue
+            parts = item.get("path", "").split("/")
+            if len(parts) != 3:
+                continue
+            cat_name, tool_name, fname = parts
+            if cat_name.startswith("."):
+                continue
+            if cat_name == "env" and tool_name in ("installers", "commands", "keys", "catalogs"):
+                continue
+            if fname == tool_name or fname == f"{tool_name}.sh":
+                tid = f"{cat_name}/{tool_name}"
+                if tid not in seen:
+                    seen.add(tid)
+                    result.append(tid)
+        if result:
+            if "env/sciectl" not in seen:
+                result.append("env/sciectl")
+            return sorted(result)
+    except Exception:
+        pass
+
+    # 2순위(폴백): 등록된 모든 *.catalog의 TOOLS 필드 합집합 수집
+    catalogs = load_catalogs_ini(ctx)
+    for meta in catalogs.values():
+        data, _ = ctx.fetch_bytes(f"env/catalogs/{meta.catalog_file}")
+        if data is None:
+            continue
         tools_csv = ""
         in_cont = False
         for raw_line in data.decode("utf-8", errors="replace").splitlines():
@@ -1446,7 +1485,7 @@ def manifest_collect_known_tools(ctx: AppContext) -> List[str]:
                 result.append(t)
     if "env/sciectl" not in seen:
         result.append("env/sciectl")
-    return result
+    return sorted(result)
 
 
 def manifest_collect_known_keys(ctx: AppContext) -> List[str]:
