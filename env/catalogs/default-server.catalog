@@ -20,12 +20,12 @@ INSTALL_PACKAGES=curl, net-tools, vim, jq, firewalld, file
 # ==============================================================================
 # 3. CLI Tools (<category>/<canonical-name>, 콤마 구분)
 # ==============================================================================
-TOOLS=utils/scriptctl, sys/vim-cli, sudo/sudoers-cli, sys/disk-size, sys/patch-info
+TOOLS=utils/scriptctl, sys/vim-cli, sudo/sudoers-cli, sys/disk-size, sys/patch-info, java/update-java-config
 
 # ==============================================================================
 # 4. Installers (env/installers/ 식별자 또는 <category>/<tool>, 콤마 구분)
 # ==============================================================================
-INSTALLERS=install-temurin-25-jdk, install-update-java-config, install-htop
+INSTALLERS=install-temurin-25-jdk, install-htop
 
 # ==============================================================================
 # 5. Post-Install Commands (env/commands/ 식별자, 콤마 구분)
