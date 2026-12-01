@@ -122,10 +122,10 @@ sciectl install --catalog default-server,docker
 
 ### 2. 로컬 저장소(`shellscripts`) Clone 환경에서의 설치
 
-저장소가 이미 로컬에 Clone되어 있는 경우, `utils/scriptctl` 유틸리티를 사용하여 개인 실행 경로(`~/bin`) 또는 시스템 전역 경로(`/usr/local/bin`)에 간편하게 설치할 수 있습니다. 설치 시 연관된 Bash 자동완성 규칙이 시스템 표준 경로(Linux: `/usr/share/bash-completion/completions/`, macOS: `$(brew --prefix)/etc/bash_completion.d` 또는 `~/.bash_completion.d`)에 자동으로 등록됩니다.
+저장소가 이미 로컬에 Clone되어 있는 경우, `utils/scriptctl` 유틸리티를 사용하여 개인 실행 경로(`~/.local/bin`) 또는 시스템 전역 경로(`/usr/local/bin`)에 간편하게 설치할 수 있습니다. 설치 시 연관된 Bash 자동완성 규칙이 시스템 표준 경로(Linux: `/usr/share/bash-completion/completions/`, macOS: `$(brew --prefix)/etc/bash_completion.d` 또는 `~/.bash_completion.d`)에 자동으로 등록됩니다.
 
 ```bash
-# 개인 환경 설치 (~/bin, 사용자 자동완성 등록)
+# 개인 환경 설치 (~/.local/bin, 사용자 자동완성 등록)
 ../utils/scriptctl/scriptctl install --script ./sciectl/sciectl --target local
 
 # 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
