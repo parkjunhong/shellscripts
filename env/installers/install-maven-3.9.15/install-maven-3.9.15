@@ -1,11 +1,163 @@
 #!/usr/bin/env bash
 # =======================================
 # @author   : parkjunhong77@gmail.com
-# @title    : install-maven-3.9.15.sh: Apache Maven 3.9.15 Binary Installer
+# @title    : install-maven-3.9.15: Apache Maven 3.9.15 Binary Installer
 # @license  : Apache License 2.0
 # @since    : 2026-06-23
 # @desc     : support Ubuntu 24.04+, RockyOS 9+, RHEL 9+, CentOS Stream 9+
 # =======================================
+
+# shellcheck disable=SC2034
+readonly SCRIPT_FILE_VERSION="2026.12.01.1"
+
+# sciectl(BASH_ENV) 외부에서 단독 실행될 경우를 위한 기본 헬퍼 폴백
+declare -F echo_i >/dev/null || echo_i() { printf "%s\n" "$*"; }
+declare -F echo_w >/dev/null || echo_w() { printf "%s\n" "$*"; }
+declare -F echo_e >/dev/null || echo_e() { printf "%s\n" "$*" >&2; }
+declare -F _add_notice >/dev/null || _add_notice() { :; }
+declare -F error_exit >/dev/null || error_exit() {
+  echo_e "[ERROR] ${1:-알 수 없는 오류} (line: ${2:-unknown})"
+  exit 1
+}
+
+SPINNER_PID=""
+SPINNER_LABEL=""
+SPINNER_FILE=""
+SPINNER_START_TS=0
+TEMP_ARCHIVE=""
+
+##
+# 시그널 수신 또는 종료 시 백그라운드 스피너 및 임시 파일을 정리합니다.
+#
+# @return 0: 정리 완료
+##
+# shellcheck disable=SC2317
+cleanup() {
+  if [[ -n "${SPINNER_PID:-}" ]]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=""
+  fi
+  if [[ -n "${TEMP_ARCHIVE:-}" && -f "$TEMP_ARCHIVE" ]]; then
+    rm -f -- "$TEMP_ARCHIVE"
+    TEMP_ARCHIVE=""
+  fi
+  return 0
+}
+
+trap cleanup INT TERM EXIT
+
+##
+# 바이트 크기를 사람이 읽기 쉬운 단위(B, KB, MB)로 변환합니다.
+#
+# @param $1 {Integer} 바이트 크기
+#
+# @return 0: 변환 문자열 stdout 출력
+##
+format_bytes() {
+  local bytes="${1:-0}"
+  if (( bytes >= 1048576 )); then
+    local mb_int=$(( bytes / 1048576 ))
+    local mb_dec=$(( (bytes % 1048576) * 10 / 1048576 ))
+    printf "%d.%d MB" "$mb_int" "$mb_dec"
+  elif (( bytes >= 1024 )); then
+    printf "%d KB" "$(( bytes / 1024 ))"
+  else
+    printf "%d B" "$bytes"
+  fi
+  return 0
+}
+
+##
+# 파일의 현재 크기를 ', X.X MB' 형식의 라벨로 반환합니다 (크기가 0이면 빈 문자열).
+#
+# @param $1 {String} 대상 파일 경로
+#
+# @return 0: 크기 라벨 stdout 출력
+##
+get_file_size_label() {
+  local target_file="${1:-}"
+  local bytes=0
+  if [[ -n "$target_file" && -f "$target_file" ]]; then
+    bytes="$(wc -c < "$target_file" 2>/dev/null || echo 0)"
+    bytes="${bytes//[[:space:]]/}"
+  fi
+  if [[ "$bytes" =~ ^[0-9]+$ ]] && (( bytes > 0 )); then
+    printf ", %s" "$(format_bytes "$bytes")"
+  fi
+  return 0
+}
+
+##
+# 다운로드 진행 스피너를 시작합니다 (stderr TTY 연결 시에만 동적 출력).
+#
+# @param $1 {String} 작업 라벨
+# @param $2 {String} 다운로드 중인 임시 파일 경로
+#
+# @return 0: 시작 완료
+##
+start_download_spinner() {
+  local label="$1"
+  local target_file="$2"
+  SPINNER_LABEL="$label"
+  SPINNER_FILE="$target_file"
+  SPINNER_START_TS="$(date +%s)"
+
+  if [[ -t 2 ]]; then
+    (
+      local -a frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+      local idx=0
+      local elapsed=0
+      local size_text=""
+      while true; do
+        elapsed=$(( $(date +%s) - SPINNER_START_TS ))
+        size_text="$(get_file_size_label "$SPINNER_FILE")"
+        printf "\r\033[K  \033[36m%s\033[0m %s: \033[2m진행 중... (%ds%s)\033[0m" \
+          "${frames[$idx]}" "$SPINNER_LABEL" "$elapsed" "$size_text" >&2
+        idx=$(( (idx + 1) % ${#frames[@]} ))
+        sleep 0.15
+      done
+    ) &
+    SPINNER_PID=$!
+  else
+    printf " - %s 진행 중...\n" "$SPINNER_LABEL" >&2
+  fi
+  return 0
+}
+
+##
+# 다운로드 진행 스피너를 종료하고 최종 결과를 출력합니다.
+#
+# @param $1 {String} 상태 ('ok' | 'fail')
+# @param $2 {String} 완료 상태 메시지 (기본값: 완료)
+#
+# @return 0: 종료 완료
+##
+stop_download_spinner() {
+  local status="${1:-ok}"
+  local result_text="${2:-완료}"
+  if [[ -n "${SPINNER_PID:-}" ]]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=""
+  fi
+
+  local elapsed=$(( $(date +%s) - SPINNER_START_TS ))
+  local size_text
+  size_text="$(get_file_size_label "$SPINNER_FILE")"
+
+  local symbol="✓"
+  if [[ "$status" != "ok" ]]; then
+    symbol="✗"
+  fi
+
+  if [[ -t 2 ]]; then
+    printf "\r\033[K  %s %s: %s (%ds%s)\n" "$symbol" "$SPINNER_LABEL" "$result_text" "$elapsed" "$size_text" >&2
+  else
+    printf " - %s %s (%ds%s)\n" "$SPINNER_LABEL" "$result_text" "$elapsed" "$size_text" >&2
+  fi
+  return 0
+}
 
 echo "[진행] Maven 설치 중..."
 
@@ -13,22 +165,27 @@ URL_MAVEN_FILE="https://archive.apache.org/dist/maven/maven-3/3.9.15/binaries/ap
 file_name="$(basename "$URL_MAVEN_FILE")"
 mvn_version="$(echo "$file_name" | sed -n 's/.*apache-maven-\([0-9\.]*\)-bin.*/\1/p')"
 
-if [ -z "$mvn_version" ]; then
+if [[ -z "$mvn_version" ]]; then
   error_exit "Maven 다운로드 URL에서 버전을 파싱할 수 없습니다." "$LINENO"
 fi
 
 target_dir="/opt/apache-maven-${mvn_version}"
-if [ -d "$target_dir" ]; then
+if [[ -d "$target_dir" ]]; then
   echo_w " - Maven 버전 ${mvn_version} 이(가) 이미 존재하므로 설치를 건너뜁니다."
   exit 0
 fi
 
-temp_archive="/tmp/$file_name"
+TEMP_ARCHIVE="/tmp/${file_name}"
 
-if ! curl -sfLo "$temp_archive" "$URL_MAVEN_FILE"; then
+echo " - 다운로드 URL: $URL_MAVEN_FILE"
+start_download_spinner "Maven ${mvn_version} 다운로드" "$TEMP_ARCHIVE"
+
+if ! curl -sfLo "$TEMP_ARCHIVE" "$URL_MAVEN_FILE"; then
+  stop_download_spinner "fail" "실패"
   echo_e " - [ERROR] Maven 다운로드 실패"
   echo_e " - [ERROR] '$URL_MAVEN_FILE' 파일이 존재하지 않아 설치를 생략합니다."
-  rm -f -- "$temp_archive"
+  rm -f -- "$TEMP_ARCHIVE"
+  TEMP_ARCHIVE=""
 
   _add_notice " - [install-maven-3.9.15.sh] [ERROR] Maven 다운로드 실패"
   _add_notice " - [install-maven-3.9.15.sh] [ERROR] '$URL_MAVEN_FILE' 파일이 존재하지 않아 설치를 생략합니다."
@@ -36,9 +193,13 @@ if ! curl -sfLo "$temp_archive" "$URL_MAVEN_FILE"; then
   exit 1
 fi
 
+stop_download_spinner "ok" "완료"
+
 sudo mkdir -p /opt || error_exit "/opt 디렉토리 생성 실패" "$LINENO"
-sudo tar -xzf "$temp_archive" -C /opt/ || error_exit "Maven 압축 해제 실패" "$LINENO"
-rm -f -- "$temp_archive"
+echo " - Maven 압축 해제 중... ($target_dir)"
+sudo tar -xzf "$TEMP_ARCHIVE" -C /opt/ || error_exit "Maven 압축 해제 실패" "$LINENO"
+rm -f -- "$TEMP_ARCHIVE"
+TEMP_ARCHIVE=""
 echo_i " - Maven 바이너리를 $target_dir 에 설치했습니다."
 
 exit 0
