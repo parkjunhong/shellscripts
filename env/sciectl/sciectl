@@ -17,6 +17,7 @@ import argparse
 import atexit
 import concurrent.futures
 from dataclasses import dataclass, field
+import difflib
 import hashlib
 import http.client
 import os
@@ -37,7 +38,7 @@ import unicodedata
 import urllib.parse
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.01.5"
+SCRIPT_FILE_VERSION="2026.12.01.6"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -3753,6 +3754,35 @@ def _get_completion_cache_dir() -> Path:
         return fallback
 
 
+def _build_unified_diff_lines(rel_path: str, old_bytes: Optional[bytes], new_bytes: bytes) -> List[str]:
+    """이전/신규 바이트 내용을 비교하여 git diff 형식의 Unified Diff 라인을 생성합니다."""
+    if old_bytes is not None and old_bytes == new_bytes:
+        return []
+    old_lines = [] if old_bytes is None else old_bytes.decode("utf-8", errors="replace").splitlines()
+    new_lines = new_bytes.decode("utf-8", errors="replace").splitlines()
+    from_file = "/dev/null" if old_bytes is None else f"a/{rel_path}"
+    to_file = f"b/{rel_path}"
+    return list(difflib.unified_diff(old_lines, new_lines, fromfile=from_file, tofile=to_file, lineterm=""))
+
+
+def _print_unified_diff(rel_path: str, diff_lines: Sequence[str]) -> None:
+    """Unified Diff 라인을 git diff 스타일(TTY 시 컬러 포함)로 출력합니다."""
+    if not diff_lines:
+        return
+    print(f"{COLOR_BOLD}diff --git a/{rel_path} b/{rel_path}{COLOR_NC}")
+    for line in diff_lines:
+        if line.startswith(("--- ", "+++ ")):
+            print(f"{COLOR_BOLD}{line}{COLOR_NC}")
+        elif line.startswith("@@ "):
+            print(f"{COLOR_CYAN}{line}{COLOR_NC}")
+        elif line.startswith("+"):
+            print(f"{COLOR_INFO}{line}{COLOR_NC}")
+        elif line.startswith("-"):
+            print(f"{COLOR_ERROR}{line}{COLOR_NC}")
+        else:
+            print(line)
+
+
 def cmd_refresh(ctx: AppContext, args: Sequence[str]) -> None:
     ns = _parse_with_long_options(args, "refresh", lambda _p: None)
     _apply_source_mode(ctx, ns)
@@ -3771,10 +3801,17 @@ def cmd_refresh(ctx: AppContext, args: Sequence[str]) -> None:
         error_exit(f"catalogs.ini를 가져오지 못했습니다 ({ini_err or 'Error'}).", subcmd="refresh")
         return
 
-    ini_tmp = cache_dir / f"catalogs.ini.tmp.{os.getpid()}"
     ini_file = cache_dir / "catalogs.ini"
-    ini_tmp.write_bytes(ini_data)
-    os.replace(ini_tmp, ini_file)
+    old_ini_data: Optional[bytes] = ini_file.read_bytes() if ini_file.is_file() else None
+    diff_entries: List[Tuple[str, List[str]]] = []
+    ini_diff = _build_unified_diff_lines("env/catalogs/catalogs.ini", old_ini_data, ini_data)
+    if ini_diff:
+        diff_entries.append(("env/catalogs/catalogs.ini", ini_diff))
+
+    if old_ini_data != ini_data:
+        ini_tmp = cache_dir / f"catalogs.ini.tmp.{os.getpid()}"
+        ini_tmp.write_bytes(ini_data)
+        os.replace(ini_tmp, ini_file)
 
     cat_files: List[str] = []
     cat_ids: List[str] = []
@@ -3794,19 +3831,30 @@ def cmd_refresh(ctx: AppContext, args: Sequence[str]) -> None:
     ACTIVE_SPINNER.start(f"자동완성 카탈로그 캐시 갱신 중 (총 {total}개)")
     fail_cnt = 0
 
-    def _fetch_cat(cf: str) -> bool:
+    def _fetch_cat(cf: str) -> Tuple[str, bool, List[str]]:
         data, _ = ctx.fetch_bytes(f"env/catalogs/{cf}")
         if data is None or not data:
-            return False
-        tmp_cf = cache_dir / f"{cf}.tmp.{os.getpid()}"
-        tmp_cf.write_bytes(data)
-        os.replace(tmp_cf, cache_dir / cf)
-        return True
+            return cf, False, []
+        dest_cf = cache_dir / cf
+        old_data: Optional[bytes] = None
+        if dest_cf.is_file():
+            try:
+                old_data = dest_cf.read_bytes()
+            except OSError:
+                old_data = None
+        diff_lines = _build_unified_diff_lines(f"env/catalogs/{cf}", old_data, data)
+        if old_data != data:
+            tmp_cf = cache_dir / f"{cf}.tmp.{os.getpid()}"
+            tmp_cf.write_bytes(data)
+            os.replace(tmp_cf, dest_cf)
+        return cf, True, diff_lines
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, total))) as executor:
-        for ok in executor.map(_fetch_cat, cat_files):
+        for cf, ok, diff_lines in executor.map(_fetch_cat, cat_files):
             if not ok:
                 fail_cnt += 1
+            elif diff_lines:
+                diff_entries.append((f"env/catalogs/{cf}", diff_lines))
 
     ACTIVE_SPINNER.stop_line(clear_only=True)
     ok_cnt = total - fail_cnt
@@ -3814,6 +3862,14 @@ def cmd_refresh(ctx: AppContext, args: Sequence[str]) -> None:
         echo_w(f"⚠️  [sciectl] 자동완성 캐시 갱신 완료 (성공: {ok_cnt}/{total}개, 실패: {fail_cnt}개) - 경로: {cache_dir}")
     else:
         echo_i(f"✅ [sciectl] 자동완성 캐시 최신화 완료 (총 {ok_cnt}개 카탈로그) - 경로: {cache_dir}")
+
+    if not diff_entries:
+        echo_i("ℹ️  [sciectl] 갱신된 내용이 없습니다. 모든 캐시가 이미 최신 상태입니다.")
+    else:
+        echo_i(f"📝 [sciectl] 변경된 항목 ({len(diff_entries)}개 파일):")
+        for rel_path, diff_lines in diff_entries:
+            print()
+            _print_unified_diff(rel_path, diff_lines)
 
 
 # ==============================================================================
