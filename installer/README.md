@@ -11,6 +11,7 @@ Google Antigravity Core CLI, Antigravity IDE, Albert 등 다양한 프로그램�
 | **install-antigravity-x64** | [`install-antigravity-x64/`](install-antigravity-x64/install-antigravity-x64) | Antigravity Core/CLI x64 버전 설치 도구 (공식 저장소 버전 목록 동적 조회, 대화형 선택 설치, 데스크톱 바로가기/심볼릭 링크 등록, Dry-run 지원) | ✅ 지원 | [상세보기](install-antigravity-x64/README.md) |
 | **install-antigravity-ide** | [`install-antigravity-ide/`](install-antigravity-ide/install-antigravity-ide) | Antigravity IDE 설치 도구 (공식 저장소 2.x+ 버전 동적 조회, Electron 샌드박스 보안 설정, 데스크톱 바로가기 등록, Dry-run 지원) | ✅ 지원 | [상세보기](install-antigravity-ide/README.md) |
 | **install-albert-with-socket** | [`install-albert-with-socket/`](install-albert-with-socket/install-albert-with-socket) | Albert 런처 및 Wayland IPC Socket 토글 설치 도구 (공식 OBS 저장소 연동, Ubuntu 버전 자동 감지, Wayland 고속 IPC 소켓 토글러 생성, GNOME 단축키 연동 가이드, Dry-run 지원) | ✅ 지원 | [상세보기](install-albert-with-socket/README.md) |
+| **install-maven** | [`install-maven/`](install-maven/install-maven) | Apache Maven 버전별 조회/설치 도구 (Maven Central / Apache CDN / Archive 동적 버전 조회, SHA-512 무결성 검증, 프리릴리스 필터, Dry-run 지원) | ✅ 지원 | [상세보기](install-maven/README.md) |
 
 ---
 
@@ -27,10 +28,14 @@ installer/
 │   ├── README.md
 │   ├── install-antigravity-ide
 │   └── install-antigravity-ide.completion
-└── install-antigravity-x64/
+├── install-antigravity-x64/
+│   ├── README.md
+│   ├── install-antigravity-x64
+│   └── install-antigravity-x64.completion
+└── install-maven/
     ├── README.md
-    ├── install-antigravity-x64
-    └── install-antigravity-x64.completion
+    ├── install-maven
+    └── install-maven.completion
 ```
 
 ---
@@ -66,9 +71,11 @@ sciectl install --catalog installer --target local
 sciectl install --tool installer/install-albert-with-socket --target local
 sciectl install --tool installer/install-antigravity-ide --target local
 sciectl install --tool installer/install-antigravity-x64 --target local
+sciectl install --tool installer/install-maven --target local
 
 # 3. 개별 도구 설치 (시스템 전역 /usr/local/bin, /usr/share/bash-completion/completions/ 등록)
 sciectl install --tool installer/install-albert-with-socket --target global
 sciectl install --tool installer/install-antigravity-ide --target global
 sciectl install --tool installer/install-antigravity-x64 --target global
+sciectl install --tool installer/install-maven --target global
 ```

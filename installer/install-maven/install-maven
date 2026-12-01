@@ -1,0 +1,881 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : install-maven: Apache Maven Version Selector & Binary Installer
+# @description  : Apache Maven 공식 저장소에서 사용 가능한 버전 목록을 동적으로 조회하고 선택한 버전을 검증·설치합니다.
+# @license      : Apache License 2.0
+# @since        : 2026-12-01
+# @desc         : support Python 3.8+, Ubuntu 18.04+, RockyOS 8+, RHEL 8+, CentOS Stream 8+, macOS
+# @installation : sciectl install --tool installer/install-maven --target local
+# ==============================================================================
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+
+SCRIPT_FILE_VERSION = "2026.12.01.1"
+
+MAVEN_CENTRAL_METADATA_URL = (
+    "https://repo1.maven.org/maven2/org/apache/maven/apache-maven/maven-metadata.xml"
+)
+MAVEN_CENTRAL_BASE_URL = (
+    "https://repo1.maven.org/maven2/org/apache/maven/apache-maven"
+)
+APACHE_DLCDN_BASES = (
+    ("3", "https://dlcdn.apache.org/maven/maven-3"),
+    ("4", "https://dlcdn.apache.org/maven/maven-4"),
+)
+APACHE_ARCHIVE_BASES = (
+    ("3", "https://archive.apache.org/dist/maven/maven-3"),
+    ("4", "https://archive.apache.org/dist/maven/maven-4"),
+)
+
+VERSION_INPUT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.-]+)?$")
+SEMVER_RE = re.compile(
+    r"^([0-9]+)(?:\.([0-9]+))?(?:\.([0-9]+))?(?:-([A-Za-z]+)-?([0-9]+)?)?$"
+)
+PRE_RANK = {
+    "alpha": 1,
+    "a": 1,
+    "beta": 2,
+    "b": 2,
+    "milestone": 3,
+    "m": 3,
+    "rc": 4,
+    "cr": 4,
+}
+
+
+@dataclass(frozen=True)
+class MavenRelease:
+    """원격 저장소에서 조회된 Apache Maven 릴리스 정보입니다."""
+
+    version: str
+    download_url: str
+    sha512_url: str
+    source: str
+    is_prerelease: bool
+
+
+@dataclass(frozen=True)
+class DisplayEntry:
+    """목록 출력용 항목(릴리스 항목 또는 생략 안내선)입니다."""
+
+    kind: str  # "ITEM" | "OMISSION"
+    release: Optional[MavenRelease] = None
+    is_latest: bool = False
+    is_installed: bool = False
+    message: str = ""
+
+
+def format_bytes(num_bytes: int) -> str:
+    """바이트 크기를 사람이 읽기 쉬운 단위(B, KB, MB)로 변환합니다."""
+    if num_bytes >= 1048576:
+        return f"{num_bytes / 1048576:.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes // 1024} KB"
+    return f"{num_bytes} B"
+
+
+class StepSpinner:
+    """stderr TTY 환경에서 장시간 작업 진행 상태를 실시간 시각화하는 스피너입니다."""
+
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled and sys.stderr.isatty()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._label = ""
+        self._start_ts = 0.0
+        self._progress_file: Optional[Path] = None
+
+    def start(self, label: str, progress_file: Optional[Path] = None) -> None:
+        """스피너를 시작합니다."""
+        self.stop_line(clear_only=True)
+        self._label = label
+        self._progress_file = progress_file
+        self._start_ts = time.monotonic()
+        if not self.enabled:
+            print(f" - {label} 진행 중...", file=sys.stderr)
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+
+    def _get_size_label(self) -> str:
+        if self._progress_file is None or not self._progress_file.is_file():
+            return ""
+        try:
+            size = self._progress_file.stat().st_size
+            if size > 0:
+                return f", {format_bytes(size)}"
+        except OSError:
+            pass
+        return ""
+
+    def _spin(self) -> None:
+        idx = 0
+        while not self._stop_event.is_set():
+            elapsed = int(time.monotonic() - self._start_ts)
+            frame = self.FRAMES[idx % len(self.FRAMES)]
+            size_text = self._get_size_label()
+            sys.stderr.write(
+                f"\r\033[K  \033[36m{frame}\033[0m {self._label}: "
+                f"\033[2m진행 중... ({elapsed}s{size_text})\033[0m"
+            )
+            sys.stderr.flush()
+            idx += 1
+            self._stop_event.wait(0.15)
+
+    def stop(self, result_text: str = "완료", ok: bool = True) -> None:
+        """스피너를 종료하고 최종 상태 줄을 출력합니다."""
+        self.stop_line(clear_only=False, result_text=result_text, ok=ok)
+
+    def stop_line(
+        self, clear_only: bool = False, result_text: str = "완료", ok: bool = True
+    ) -> None:
+        """스피너 스레드를 정지하고 화면 줄을 정리하거나 완료 메시지를 출력합니다."""
+        if self._thread is not None:
+            self._stop_event.set()
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if not self.enabled:
+            if not clear_only:
+                elapsed = int(time.monotonic() - self._start_ts)
+                size_text = self._get_size_label()
+                print(
+                    f" - {self._label}: {result_text} ({elapsed}s{size_text})",
+                    file=sys.stderr,
+                )
+            return
+        if clear_only:
+            sys.stderr.write("\r\033[K")
+            sys.stderr.flush()
+            return
+        elapsed = int(time.monotonic() - self._start_ts)
+        size_text = self._get_size_label()
+        mark, color = ("✓", "\033[1;32m") if ok else ("✗", "\033[1;33m")
+        sys.stderr.write(
+            f"\r\033[K  {color}{mark}\033[0m {self._label}: "
+            f"{color}{result_text}\033[0m ({elapsed}s{size_text})\n"
+        )
+        sys.stderr.flush()
+
+
+def print_help() -> None:
+    """도움말 메시지를 출력합니다."""
+    prog = Path(sys.argv[0]).name or "install-maven"
+    print(
+        f"""
+사용법 (Usage): {prog} [옵션]
+
+[설명]
+  Apache Maven 공식 저장소(Maven Central / Apache CDN / Archive)에서 사용 가능한
+  버전 목록을 조회하고, 사용자가 선택한 버전의 바이너리 배포판(.tar.gz)을
+  SHA-512 무결성 검증 후 지정된 디렉토리(기본값: /opt)에 설치합니다.
+
+[옵션 (Options)]
+  --version <버전>       원격 저장소에서 검색/기준으로 사용할 버전 식별자 (예: 3, 3.9, 3.9.15, 4.0.0-rc-7)
+                         지정하지 않으면 설치 상태에 따라 합리적인 최신 버전 목록을 출력합니다.
+  --version-matched      --version 값과 접두사 일치(startsWith)하는 버전군만 필터링합니다.
+  --pre-release          alpha, beta, rc 등 프리릴리스 버전도 목록에 포함합니다.
+  --unlimited            구간별 최대 5개 목록 제한을 해제하고 조건에 맞는 전체 목록을 출력합니다.
+  --install-dir <경로>   Maven 아카이브를 압축 해제할 상위 디렉토리 (기본값: /opt)
+  --dry-run              실제 다운로드 및 설치를 수행하지 않고 실행될 명령어만 출력합니다.
+  --help                 이 도움말을 출력하고 종료합니다.
+
+[주의사항]
+  단축 옵션(-v, -d, -h 등)은 지원하지 않으므로 반드시 Long 옵션을 사용하십시오.
+""".lstrip()
+    )
+
+
+def parse_args(argv: List[str]) -> argparse.Namespace:
+    """Long Option 전용 CLI 인자를 파싱하고 검증합니다."""
+    # 단축 옵션(-h, -v 등) 사전 차단
+    for arg in argv:
+        if arg.startswith("-") and not arg.startswith("--"):
+            print(
+                f"❌ [오류] 지원하지 않는 옵션입니다 (단축 옵션은 지원하지 않습니다): {arg}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--version", dest="version_input", default="")
+    parser.add_argument("--version-matched", action="store_true")
+    parser.add_argument("--pre-release", action="store_true")
+    parser.add_argument("--unlimited", action="store_true")
+    parser.add_argument("--install-dir", dest="install_dir", default="/opt")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--help", action="store_true")
+
+    args, unknown = parser.parse_known_args(argv)
+    if args.help:
+        print_help()
+        sys.exit(0)
+
+    if unknown:
+        print(
+            f"❌ [오류] 알 수 없는 옵션 또는 잘못된 인자입니다: {' '.join(unknown)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if args.version_matched and not args.version_input:
+        print(
+            "❌ [오류] '--version-matched' 옵션은 '--version <버전>' 옵션과 함께 사용해야 합니다.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if args.version_input and not VERSION_INPUT_RE.match(args.version_input):
+        print(
+            f"❌ [오류] 올바르지 않은 버전 형식입니다: '{args.version_input}' (예: 3, 3.9, 3.9.15)",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    return args
+
+
+def parse_semver_key(version_str: str) -> Tuple[int, int, int, int, int, int]:
+    """Maven 버전 문자열을 비교 가능한 정렬 키 튜플로 변환합니다."""
+    m = SEMVER_RE.match(version_str.strip())
+    if not m:
+        nums = [int(x) for x in re.findall(r"[0-9]+", version_str)]
+        padded = nums[:3] + [0] * max(0, 3 - len(nums))
+        return (padded[0], padded[1], padded[2], 0, 0, 0)
+
+    major = int(m.group(1) or 0)
+    minor = int(m.group(2) or 0)
+    patch = int(m.group(3) or 0)
+    pre_label = (m.group(4) or "").lower()
+    pre_num = int(m.group(5) or 0)
+
+    if not pre_label:
+        # 정식 릴리스는 동일 major.minor.patch의 프리릴리스보다 항상 상위
+        return (major, minor, patch, 1, 99, 0)
+
+    rank = PRE_RANK.get(pre_label, 0)
+    return (major, minor, patch, 0, rank, pre_num)
+
+
+def is_prerelease_version(version_str: str) -> bool:
+    """alpha, beta, rc, milestone 등 프리릴리스 버전 여부를 반환합니다."""
+    return "-" in version_str
+
+
+def parse_bound_low(v_str: str) -> Tuple[int, int, int, int, int, int]:
+    """구간 하한 비교용 버전 키를 생성합니다."""
+    if "-" in v_str:
+        return parse_semver_key(v_str)
+    nums = [int(x) for x in re.findall(r"[0-9]+", v_str)]
+    padded = nums[:3] + [0] * max(0, 3 - len(nums))
+    return (padded[0], padded[1], padded[2], 0, 0, 0)
+
+
+def parse_bound_high(v_str: str) -> Tuple[int, int, int, int, int, int]:
+    """구간 상한 비교용 버전 키를 생성합니다."""
+    if "-" in v_str:
+        return parse_semver_key(v_str)
+    nums = [int(x) for x in re.findall(r"[0-9]+", v_str)]
+    padded = nums[:3] + [999999] * max(0, 3 - len(nums))
+    return (padded[0], padded[1], padded[2], 1, 99, 999999)
+
+
+def detect_installed_maven(install_dir: Path) -> List[str]:
+    """시스템에 설치된 Apache Maven 버전 목록(내림차순)을 탐지합니다."""
+    found: set[str] = set()
+
+    if install_dir.is_dir():
+        try:
+            for entry in install_dir.iterdir():
+                if entry.is_dir() and entry.name.startswith("apache-maven-"):
+                    ver = entry.name[len("apache-maven-") :].strip()
+                    if ver and VERSION_INPUT_RE.match(ver):
+                        found.add(ver)
+        except OSError:
+            pass
+
+    mvn_bin = shutil.which("mvn")
+    if mvn_bin:
+        try:
+            res = subprocess.run(
+                [mvn_bin, "--version"],
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                m = re.search(r"Apache Maven\s+([0-9]+(?:\.[0-9]+)+(?:-[A-Za-z0-9.-]+)?)", res.stdout)
+                if m:
+                    found.add(m.group(1))
+        except Exception:
+            pass
+
+    return sorted(found, key=parse_semver_key, reverse=True)
+
+
+def fetch_url_text(url: str, timeout: int = 12) -> str:
+    """지정된 URL의 텍스트 응답을 가져옵니다."""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "install-maven/1.0 (Python urllib)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def fetch_from_maven_central(include_prerelease: bool) -> Dict[str, MavenRelease]:
+    """Maven Central maven-metadata.xml에서 Maven 3.x 이상 버전 목록을 조회합니다."""
+    releases: Dict[str, MavenRelease] = {}
+    xml_text = fetch_url_text(MAVEN_CENTRAL_METADATA_URL, timeout=12)
+    root = ET.fromstring(xml_text)
+
+    for elem in root.findall("./versioning/versions/version"):
+        if not elem.text:
+            continue
+        ver = elem.text.strip()
+        if not VERSION_INPUT_RE.match(ver):
+            continue
+        major_str = ver.split(".", 1)[0]
+        if not major_str.isdigit() or int(major_str) < 3:
+            continue
+        pre = is_prerelease_version(ver)
+        if pre and not include_prerelease:
+            continue
+        tar_url = f"{MAVEN_CENTRAL_BASE_URL}/{ver}/apache-maven-{ver}-bin.tar.gz"
+        releases[ver] = MavenRelease(
+            version=ver,
+            download_url=tar_url,
+            sha512_url=f"{tar_url}.sha512",
+            source="Maven Central",
+            is_prerelease=pre,
+        )
+    return releases
+
+
+def fetch_from_apache_html(
+    bases: Tuple[Tuple[str, str], ...],
+    source_name: str,
+    include_prerelease: bool,
+) -> Dict[str, MavenRelease]:
+    """Apache 공식 디렉토리 HTML 목록에서 버전 정보를 파싱합니다 (폴백용)."""
+    releases: Dict[str, MavenRelease] = {}
+    href_re = re.compile(r'href="([0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[A-Za-z0-9.-]+)?)/"')
+
+    for _major, base_url in bases:
+        try:
+            html = fetch_url_text(f"{base_url}/", timeout=10)
+        except Exception:
+            continue
+        for m in href_re.finditer(html):
+            ver = m.group(1).strip()
+            pre = is_prerelease_version(ver)
+            if pre and not include_prerelease:
+                continue
+            tar_url = f"{base_url}/{ver}/binaries/apache-maven-{ver}-bin.tar.gz"
+            releases[ver] = MavenRelease(
+                version=ver,
+                download_url=tar_url,
+                sha512_url=f"{tar_url}.sha512",
+                source=source_name,
+                is_prerelease=pre,
+            )
+    return releases
+
+
+def fetch_available_versions(
+    include_prerelease: bool,
+) -> Tuple[List[MavenRelease], str]:
+    """원격 저장소(Maven Central -> dlcdn -> archive)에서 버전 목록을 조회합니다."""
+    spinner = StepSpinner(enabled=True)
+    spinner.start("Apache Maven 원격 버전 목록 조회")
+
+    discovered: Dict[str, MavenRelease] = {}
+    used_source = ""
+
+    try:
+        discovered = fetch_from_maven_central(include_prerelease)
+        if discovered:
+            used_source = "Maven Central (repo1.maven.org)"
+    except Exception:
+        discovered = {}
+
+    if not discovered:
+        discovered = fetch_from_apache_html(
+            APACHE_DLCDN_BASES, "Apache CDN", include_prerelease
+        )
+        if discovered:
+            used_source = "Apache CDN (dlcdn.apache.org)"
+
+    if not discovered:
+        discovered = fetch_from_apache_html(
+            APACHE_ARCHIVE_BASES, "Apache Archive", include_prerelease
+        )
+        if discovered:
+            used_source = "Apache Archive (archive.apache.org)"
+
+    if discovered:
+        spinner.stop(f"{len(discovered)}개 버전 조회 완료 ({used_source})", ok=True)
+    else:
+        spinner.stop("조회 실패", ok=False)
+
+    sorted_list = sorted(
+        discovered.values(),
+        key=lambda r: parse_semver_key(r.version),
+        reverse=True,
+    )
+    return sorted_list, used_source
+
+
+def get_interval(
+    items: List[MavenRelease],
+    v_low_str: str,
+    v_high_str: str,
+    limit: Optional[int],
+) -> List[MavenRelease]:
+    """지정된 두 버전 범위 내의 항목을 필터링합니다."""
+    low_k = parse_bound_low(v_low_str)
+    high_k = parse_bound_high(v_high_str)
+    matched = [it for it in items if low_k <= parse_semver_key(it.version) <= high_k]
+    if limit is not None and len(matched) > limit:
+        return matched[:limit]
+    return matched
+
+
+def build_display_entries(
+    all_items: List[MavenRelease],
+    filter_ver: str,
+    installed_versions: List[str],
+    version_matched: bool,
+    unlimited: bool,
+) -> List[DisplayEntry]:
+    """필터 조건과 설치 상태에 맞춰 화면에 출력할 버전 목록 및 생략 안내를 구성합니다."""
+    if not all_items:
+        return []
+
+    latest_ver = all_items[0].version
+    installed_set = set(installed_versions)
+    primary_installed = installed_versions[0] if installed_versions else ""
+    limit: Optional[int] = None if unlimited else 5
+    selected_items: List[MavenRelease] = []
+
+    if version_matched:
+        if not filter_ver:
+            selected_items = all_items if unlimited else all_items[:limit]
+        else:
+            matched = [
+                it
+                for it in all_items
+                if it.version == filter_ver
+                or it.version.startswith(f"{filter_ver}.")
+                or it.version.startswith(f"{filter_ver}-")
+            ]
+            selected_items = matched if unlimited else matched[:limit]
+    elif primary_installed:
+        if not filter_ver:
+            if parse_semver_key(primary_installed) <= parse_semver_key(latest_ver):
+                selected_items = get_interval(
+                    all_items, primary_installed, latest_ver, limit
+                )
+            else:
+                selected_items = get_interval(
+                    all_items, latest_ver, primary_installed, limit
+                )
+        else:
+            inst_k = parse_bound_low(primary_installed)
+            filt_k = parse_bound_low(filter_ver)
+            late_k = parse_bound_low(latest_ver)
+            res_dict: Dict[str, MavenRelease] = {}
+
+            if inst_k <= filt_k:
+                for it in get_interval(all_items, primary_installed, filter_ver, limit):
+                    res_dict[it.version] = it
+                v_min = filter_ver if filt_k <= late_k else latest_ver
+                v_max = latest_ver if filt_k <= late_k else filter_ver
+                for it in get_interval(all_items, v_min, v_max, limit):
+                    res_dict[it.version] = it
+            else:
+                for it in get_interval(all_items, filter_ver, primary_installed, limit):
+                    res_dict[it.version] = it
+                v_min = primary_installed if inst_k <= late_k else latest_ver
+                v_max = latest_ver if inst_k <= late_k else primary_installed
+                for it in get_interval(all_items, v_min, v_max, limit):
+                    res_dict[it.version] = it
+
+            selected_items = sorted(
+                res_dict.values(),
+                key=lambda it: parse_semver_key(it.version),
+                reverse=True,
+            )
+    else:
+        if not filter_ver:
+            selected_items = all_items if unlimited else all_items[:limit]
+        else:
+            filt_k = parse_bound_low(filter_ver)
+            late_k = parse_bound_low(latest_ver)
+            v_min = filter_ver if filt_k <= late_k else latest_ver
+            v_max = latest_ver if filt_k <= late_k else filter_ver
+            selected_items = get_interval(all_items, v_min, v_max, limit)
+
+    if not selected_items:
+        return []
+
+    all_ver_map = {it.version: idx for idx, it in enumerate(all_items)}
+    entries: List[DisplayEntry] = []
+
+    first_idx = all_ver_map[selected_items[0].version]
+    if first_idx > 0 and not unlimited:
+        entries.append(
+            DisplayEntry(
+                kind="OMISSION",
+                message=f"... ({first_idx}개 상위 버전 생략)",
+            )
+        )
+
+    for i, item in enumerate(selected_items):
+        entries.append(
+            DisplayEntry(
+                kind="ITEM",
+                release=item,
+                is_latest=(item.version == latest_ver),
+                is_installed=(item.version in installed_set),
+            )
+        )
+        curr_idx = all_ver_map[item.version]
+        if i < len(selected_items) - 1:
+            next_idx = all_ver_map[selected_items[i + 1].version]
+            gap = next_idx - curr_idx - 1
+            if gap > 0:
+                entries.append(
+                    DisplayEntry(
+                        kind="OMISSION",
+                        message=f"... ({gap}개 버전 생략)",
+                    )
+                )
+        elif not unlimited:
+            rem_total = len(all_items) - curr_idx - 1
+            if rem_total > 0:
+                hint = (
+                    "--unlimited 옵션으로 전체 확인 가능"
+                    if filter_ver
+                    else "--version 또는 --unlimited 로 확인 가능"
+                )
+                entries.append(
+                    DisplayEntry(
+                        kind="OMISSION",
+                        message=f"... ({rem_total}개 이전 버전 생략: {hint})",
+                    )
+                )
+
+    return entries
+
+
+def prompt_user_selection(
+    entries: List[DisplayEntry],
+    filter_ver: str,
+    version_matched: bool,
+) -> MavenRelease:
+    """버전 목록 테이블을 출력하고 사용자의 번호 선택을 입력받습니다."""
+    print()
+    print("=" * 80)
+    if filter_ver:
+        mode = "접두사 일치" if version_matched else "필터 기준"
+        print(f" 📋 Apache Maven 다운로드 가능 버전 목록 ({mode}: v{filter_ver})")
+    else:
+        print(" 📋 Apache Maven 다운로드 가능 버전 목록")
+    print("-" * 80)
+    print(f"  {'[번호]':<6}  {'버전 (Version)':<34}  {'저장소 (Source)':<20}")
+    print("-" * 80)
+
+    selectable: List[MavenRelease] = []
+    idx = 1
+    for entry in entries:
+        if entry.kind == "ITEM" and entry.release is not None:
+            rel = entry.release
+            selectable.append(rel)
+            tags: List[str] = []
+            if entry.is_latest:
+                tags.append("latest")
+            if entry.is_installed:
+                tags.append("installed")
+            label_ver = f"{rel.version} ({', '.join(tags)})" if tags else rel.version
+            print(f"  [{idx:4d}]  {label_ver:<34}  {rel.source:<20}")
+            idx += 1
+        elif entry.kind == "OMISSION":
+            print(f"          {entry.message}")
+    print("=" * 80)
+
+    total = len(selectable)
+    while True:
+        try:
+            choice_raw = input(
+                f"설치할 버전의 번호를 선택하세요 [1-{total}] (종료: Enter): "
+            )
+        except (EOFError, KeyboardInterrupt):
+            print("\n>> 입력이 종료되어 설치를 취소합니다.")
+            sys.exit(0)
+
+        choice = choice_raw.strip()
+        if not choice:
+            print(">> 사용자 요청에 의해 설치를 종료합니다.")
+            sys.exit(0)
+
+        if choice.isdigit():
+            num = int(choice)
+            if 1 <= num <= total:
+                return selectable[num - 1]
+
+        print(
+            f"❗ 잘못된 선택입니다. 1부터 {total} 사이의 번호를 입력하거나 Enter를 눌러 종료하십시오."
+        )
+
+
+def download_file_with_spinner(url: str, dest_path: Path, label: str) -> None:
+    """원격 파일을 다운로드하며 스피너로 진행 상태를 표시합니다."""
+    spinner = StepSpinner(enabled=True)
+    spinner.start(label, progress_file=dest_path)
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "install-maven/1.0 (Python urllib)"}
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp, open(dest_path, "wb") as fh:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                fh.write(chunk)
+        spinner.stop("완료", ok=True)
+    except Exception as exc:
+        spinner.stop("실패", ok=False)
+        raise RuntimeError(f"다운로드 실패 ({url}): {exc}") from exc
+
+
+def verify_sha512(archive_path: Path, sha512_url: str) -> None:
+    """원격 SHA-512 체크섬 파일을 조회하여 아카이브 무결성을 검증합니다."""
+    spinner = StepSpinner(enabled=True)
+    spinner.start("SHA-512 무결성 검증")
+    try:
+        checksum_text = fetch_url_text(sha512_url, timeout=15).strip()
+        expected = checksum_text.split()[0].lower() if checksum_text else ""
+        if not re.match(r"^[0-9a-f]{128}$", expected):
+            spinner.stop("체크섬 형식 미일치(검증 생략)", ok=True)
+            return
+
+        digest = hashlib.sha512()
+        with open(archive_path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                digest.update(chunk)
+        actual = digest.hexdigest().lower()
+
+        if actual != expected:
+            spinner.stop("불일치", ok=False)
+            raise RuntimeError(
+                f"SHA-512 체크섬이 일치하지 않습니다.\n"
+                f"  - 기대값: {expected}\n"
+                f"  - 실제값: {actual}"
+            )
+        spinner.stop("일치 확인", ok=True)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            spinner.stop("체크섬 미제공(tar 검증으로 대체)", ok=True)
+            return
+        spinner.stop("조회 실패", ok=False)
+        raise RuntimeError(f"SHA-512 조회 실패: {exc}") from exc
+
+
+def verify_tar_archive(archive_path: Path) -> None:
+    """tar -tzf 명령으로 압축 아카이브의 유효성을 검증합니다."""
+    res = subprocess.run(
+        ["tar", "-tzf", str(archive_path)],
+        shell=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"다운로드된 아카이브가 손상되었거나 올바른 tar.gz 형식이 아닙니다: {res.stderr.strip()}"
+        )
+
+
+def run_privileged(cmd: List[str], need_sudo: bool, dry_run: bool) -> None:
+    """필요 시 sudo 권한을 붙여 외부 명령을 안전하게 실행합니다."""
+    full_cmd = (["sudo"] + cmd) if need_sudo else cmd
+    if dry_run:
+        print(f"[DRY-RUN] {' '.join(full_cmd)}")
+        return
+    res = subprocess.run(full_cmd, shell=False, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"명령 실행 실패 (exit={res.returncode}): {' '.join(full_cmd)}")
+
+
+def install_maven(
+    release: MavenRelease,
+    install_dir: Path,
+    dry_run: bool,
+) -> None:
+    """선택된 Apache Maven 아카이브를 다운로드·검증하고 지정 경로에 설치합니다."""
+    target_dir = install_dir / f"apache-maven-{release.version}"
+    print()
+    print(f">> [선택 완료] Apache Maven {release.version} 설치를 진행합니다.")
+    print(f"   - 다운로드 URL : {release.download_url}")
+    print(f"   - 설치 대상    : {target_dir}")
+
+    if target_dir.exists():
+        print(
+            f"⚠️  [안내] 대상 경로가 이미 존재합니다: {target_dir}",
+            file=sys.stderr,
+        )
+        if not dry_run:
+            try:
+                ans = input("기존 디렉토리를 덮어쓰시겠습니까? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                print("\n>> 설치를 취소합니다.")
+                sys.exit(0)
+            if ans not in ("y", "yes"):
+                print(">> 기존 설치를 유지하고 종료합니다.")
+                sys.exit(0)
+
+    need_sudo = False
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        check_path = install_dir if install_dir.exists() else install_dir.parent
+        if not os.access(check_path, os.W_OK):
+            need_sudo = True
+
+    if dry_run:
+        print("=" * 80)
+        print(" [DRY-RUN MODE] 실제 시스템은 변경되지 않으며, 실행될 명령어만 출력됩니다.")
+        print("=" * 80)
+        archive_name = f"apache-maven-{release.version}-bin.tar.gz"
+        print(f"[DRY-RUN] 다운로드: {release.download_url} -> /tmp/{archive_name}")
+        print(f"[DRY-RUN] SHA-512 검증: {release.sha512_url}")
+        run_privileged(["mkdir", "-p", str(install_dir)], need_sudo, dry_run=True)
+        if target_dir.exists():
+            run_privileged(["rm", "-rf", str(target_dir)], need_sudo, dry_run=True)
+        run_privileged(
+            ["tar", "-xzf", f"/tmp/{archive_name}", "-C", str(install_dir)],
+            need_sudo,
+            dry_run=True,
+        )
+        print("=" * 80)
+        return
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="maven_dl_"))
+    try:
+        archive_path = tmp_dir / f"apache-maven-{release.version}-bin.tar.gz"
+        download_file_with_spinner(
+            release.download_url, archive_path, f"Maven {release.version} 다운로드"
+        )
+        if not archive_path.is_file() or archive_path.stat().st_size == 0:
+            raise RuntimeError(f"다운로드된 파일이 비어 있습니다: {archive_path}")
+
+        verify_sha512(archive_path, release.sha512_url)
+        verify_tar_archive(archive_path)
+
+        run_privileged(["mkdir", "-p", str(install_dir)], need_sudo, dry_run=False)
+        if target_dir.exists():
+            run_privileged(["rm", "-rf", str(target_dir)], need_sudo, dry_run=False)
+
+        print(f">> Maven 압축 해제 중... ({target_dir})")
+        run_privileged(
+            ["tar", "-xzf", str(archive_path), "-C", str(install_dir)],
+            need_sudo,
+            dry_run=False,
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    print()
+    print("=" * 80)
+    print(f"🎉 [SUCCESS] Apache Maven {release.version} 설치가 완료되었습니다.")
+    print(f"   - 설치 경로: {target_dir}")
+    print(f"   - 환경 설정 안내: PATH 또는 update-mvn-config 도구로 활성 버전을 전환할 수 있습니다.")
+    print("=" * 80)
+
+
+def main() -> int:
+    """메인 진입점입니다."""
+    def _handle_signal(signum: int, _frame: object) -> None:
+        print(f"\n>> 시그널({signum})을 수신하여 작업을 중단합니다.", file=sys.stderr)
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    args = parse_args(sys.argv[1:])
+    install_dir = Path(args.install_dir).expanduser().resolve()
+
+    installed_versions = detect_installed_maven(install_dir)
+    if installed_versions:
+        print(f">> 현재 시스템 설치 Maven 버전: {', '.join(installed_versions)}")
+    else:
+        print(">> 현재 시스템 설치 Maven 버전: 미설치")
+
+    all_releases, _source = fetch_available_versions(args.pre_release)
+    if not all_releases:
+        print(
+            "❌ [오류] 원격 저장소에서 Maven 버전 목록을 가져오지 못했습니다. "
+            "네트워크 연결 상태를 확인하십시오.",
+            file=sys.stderr,
+        )
+        return 1
+
+    entries = build_display_entries(
+        all_items=all_releases,
+        filter_ver=args.version_input,
+        installed_versions=installed_versions,
+        version_matched=args.version_matched,
+        unlimited=args.unlimited,
+    )
+
+    if not entries:
+        print(
+            f"❌ [오류] 조건('{args.version_input}')에 해당하는 Maven 버전을 찾을 수 없습니다.",
+            file=sys.stderr,
+        )
+        return 1
+
+    selected = prompt_user_selection(
+        entries=entries,
+        filter_ver=args.version_input,
+        version_matched=args.version_matched,
+    )
+
+    try:
+        install_maven(selected, install_dir=install_dir, dry_run=args.dry_run)
+    except RuntimeError as exc:
+        print(f"❌ [오류] {exc}", file=sys.stderr)
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
