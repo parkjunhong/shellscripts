@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/sciectl.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 #   2. copy the completion file to /usr/share/bash-completion/completions/sciectl (1st) or /etc/bash_completion.d/sciectl.completion (2nd) for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.01.9"
+# readonly SCRIPT_FILE_VERSION="2026.12.01.10"
 
 # =======================================
 # [Bash Completion Parameter Description]
@@ -117,39 +117,57 @@ _sciectl_refresh_cache_async() {
       ) &
     done
 
-    # Canonical 전체 도구 목록(GitHub Git Trees API) 동시 갱신
+    # Canonical 전체 도구/인스톨러/키/명령어 목록(GitHub Git Trees API) 동시 갱신
     if command -v python3 >/dev/null 2>&1; then
       (
-        local tools_tmp="${cache_dir}/canonical_tools.txt.tmp.$$"
         local tree_url="${SCIECTL_REPO_TREE_API_URL:-https://api.github.com/repos/parkjunhong/shellscripts/git/trees/main?recursive=1}"
-        if curl -sfL --connect-timeout 3 --max-time 6 -H "Accept: application/vnd.github+json" "$tree_url" 2>/dev/null | \
+        curl -sfL --connect-timeout 3 --max-time 6 -H "Accept: application/vnd.github+json" "$tree_url" 2>/dev/null | \
           python3 -c '
-import json, sys
+import json, os, sys
+
+cache_dir = sys.argv[1]
+pid = sys.argv[2]
 try:
     data = json.load(sys.stdin)
 except Exception:
     sys.exit(1)
-tools = set()
+
+tools, installers, keys, commands = set(), set(), set(), set()
 for item in data.get("tree", []):
     if item.get("type") != "blob":
         continue
     parts = item.get("path", "").split("/")
-    if len(parts) != 3:
+    if len(parts) == 3:
+        cat, tool, fname = parts
+        if cat.startswith("."):
+            continue
+        if cat == "env" and tool in ("installers", "commands", "keys", "catalogs"):
+            continue
+        if fname == tool or fname == f"{tool}.sh":
+            tools.add(f"{cat}/{tool}")
+    elif len(parts) == 4 and parts[0] == "env":
+        sub, name, fname = parts[1], parts[2], parts[3]
+        if sub == "installers" and (fname == name or fname == f"{name}.sh"):
+            installers.add(name)
+        elif sub == "commands" and (fname == name or fname == f"{name}.sh"):
+            commands.add(name)
+        elif sub == "keys" and fname.endswith(".pub"):
+            keys.add(name)
+
+for fname, items in (
+    ("canonical_tools.txt", tools),
+    ("canonical_installers.txt", installers),
+    ("canonical_keys.txt", keys),
+    ("canonical_commands.txt", commands),
+):
+    if not items:
         continue
-    cat, tool, fname = parts
-    if cat.startswith("."):
-        continue
-    if cat == "env" and tool in ("installers", "commands", "keys", "catalogs"):
-        continue
-    if fname == tool or fname == f"{tool}.sh":
-        tools.add(f"{cat}/{tool}")
-if tools:
-    print(" ".join(sorted(tools)))
-' > "$tools_tmp" 2>/dev/null && [[ -s "$tools_tmp" ]]; then
-          mv -f "$tools_tmp" "${cache_dir}/canonical_tools.txt" 2>/dev/null || true
-        else
-          rm -f "$tools_tmp" 2>/dev/null || true
-        fi
+    tmp_path = os.path.join(cache_dir, f"{fname}.tmp.{pid}")
+    dst_path = os.path.join(cache_dir, fname)
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        fh.write(" ".join(sorted(items)) + "\n")
+    os.replace(tmp_path, dst_path)
+' "$cache_dir" "$$" 2>/dev/null || true
       ) &
     fi
 
@@ -158,14 +176,16 @@ if tools:
 }
 
 ##
-# 원격 GitHub에서 Canonical 전체 도구 목록을 TTL(기본 3600초) 캐시로 조회합니다.
+# 원격 GitHub에서 Canonical 컴포넌트 캐시 파일을 TTL(기본 3600초) 캐시로 조회합니다.
 #
-# @return canonical_tools.txt 캐시 파일 경로
+# @param $1 {string} 캐시 파일명 (예: canonical_tools.txt)
+# @return 캐시 파일 경로
 ##
-_sciectl_fetch_remote_canonical_tools_cached() {
+_sciectl_fetch_remote_canonical_cache() {
+  local cache_name="$1"
   local cache_dir
   cache_dir="$(_sciectl_get_cache_dir)"
-  local cache_file="${cache_dir}/canonical_tools.txt"
+  local cache_file="${cache_dir}/${cache_name}"
   local ttl="${SCIECTL_CACHE_TTL:-3600}"
 
   local need_refresh=1
@@ -334,30 +354,41 @@ _sciectl_load_candidates() {
 
   (( ${#cached_cat_paths[@]} > 0 )) || return 0
 
-  # *.catalog 파일들의 각 필드(TOOLS, INSTALLERS, COMMANDS, SSH_KEYS) 파싱
-  # --tool 후보는 Canonical 전체 도구 캐시(canonical_tools.txt)를 1순위로 사용
-  local canonical_tools_file canonical_tools_val
-  canonical_tools_file="$(_sciectl_fetch_remote_canonical_tools_cached)" || canonical_tools_file=""
-  if [[ -n "$canonical_tools_file" && -f "$canonical_tools_file" ]]; then
-    canonical_tools_val="$(<"$canonical_tools_file")"
-    [[ -n "${canonical_tools_val//[[:space:]]/}" ]] && tool_candidates="$canonical_tools_val"
+  # *.catalog 파일 파싱 결과와 Canonical 저장소 트리 캐시를 결합하여 후보군 구성
+  local canonical_file canonical_val parsed_tools parsed_insts parsed_cmds parsed_keys
+
+  canonical_file="$(_sciectl_fetch_remote_canonical_cache "canonical_tools.txt")" || canonical_file=""
+  if [[ -n "$canonical_file" && -f "$canonical_file" ]]; then
+    canonical_val="$(<"$canonical_file")"
+    [[ -n "${canonical_val//[[:space:]]/}" ]] && tool_candidates="$canonical_val"
   else
-    local parsed_tools
     parsed_tools="$(_sciectl_parse_catalog_field "TOOLS" "${cached_cat_paths[@]}")"
     [[ -n "$parsed_tools" ]] && tool_candidates="$parsed_tools"
   fi
 
-  local parsed_insts
   parsed_insts="$(_sciectl_parse_catalog_field "INSTALLERS" "${cached_cat_paths[@]}")"
-  [[ -n "$parsed_insts" ]] && installer_candidates="$parsed_insts"
+  canonical_file="$(_sciectl_fetch_remote_canonical_cache "canonical_installers.txt")" || canonical_file=""
+  canonical_val=""
+  [[ -n "$canonical_file" && -f "$canonical_file" ]] && canonical_val="$(<"$canonical_file")"
+  if [[ -n "${canonical_val//[[:space:]]/}" || -n "${parsed_insts//[[:space:]]/}" ]]; then
+    installer_candidates="$(printf '%s %s\n' "$canonical_val" "$parsed_insts" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')"
+  fi
 
-  local parsed_cmds
   parsed_cmds="$(_sciectl_parse_catalog_field "COMMANDS" "${cached_cat_paths[@]}")"
-  [[ -n "$parsed_cmds" ]] && command_candidates="$parsed_cmds"
+  canonical_file="$(_sciectl_fetch_remote_canonical_cache "canonical_commands.txt")" || canonical_file=""
+  canonical_val=""
+  [[ -n "$canonical_file" && -f "$canonical_file" ]] && canonical_val="$(<"$canonical_file")"
+  if [[ -n "${canonical_val//[[:space:]]/}" || -n "${parsed_cmds//[[:space:]]/}" ]]; then
+    command_candidates="$(printf '%s %s\n' "$canonical_val" "$parsed_cmds" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')"
+  fi
 
-  local parsed_keys
   parsed_keys="$(_sciectl_parse_catalog_field "SSH_KEYS" "${cached_cat_paths[@]}")"
-  [[ -n "$parsed_keys" ]] && key_candidates="$parsed_keys"
+  canonical_file="$(_sciectl_fetch_remote_canonical_cache "canonical_keys.txt")" || canonical_file=""
+  canonical_val=""
+  [[ -n "$canonical_file" && -f "$canonical_file" ]] && canonical_val="$(<"$canonical_file")"
+  if [[ -n "${canonical_val//[[:space:]]/}" || -n "${parsed_keys//[[:space:]]/}" ]]; then
+    key_candidates="$(printf '%s %s\n' "$canonical_val" "$parsed_keys" | tr ' ' '\n' | grep -v '^$' | sort -u | tr '\n' ' ')"
+  fi
 }
 
 ##
