@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.01.11"
+SCRIPT_FILE_VERSION="2026.12.01.12"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -4210,6 +4210,96 @@ def cmd_refresh(ctx: AppContext, args: Sequence[str]) -> None:
                 fail_cnt += 1
             elif diff_lines:
                 diff_entries.append((f"env/catalogs/{cf}", diff_lines))
+
+    # catalogs.ini에서 제거된 구 *.catalog 캐시 파일 정리
+    valid_cat_set = set(cat_files)
+    for stale_cf in cache_dir.glob("*.catalog"):
+        if stale_cf.name not in valid_cat_set:
+            stale_cf.unlink(missing_ok=True)
+
+    # Canonical 4종 캐시(tools, installers, keys, commands) 동시 갱신
+    c_tools: Set[str] = set()
+    c_installers: Set[str] = set()
+    c_keys: Set[str] = set()
+    c_commands: Set[str] = set()
+
+    local_repo = ctx.detect_local_repo(abort_on_missing=False) if ctx.source_mode != "remote" else None
+    if local_repo is not None:
+        for p in local_repo.rglob("*"):
+            if not p.is_file():
+                continue
+            try:
+                parts = p.relative_to(local_repo).parts
+            except ValueError:
+                continue
+            if len(parts) == 3:
+                cat_n, tool_n, fn = parts
+                if cat_n.startswith(".") or (cat_n == "env" and tool_n in ("installers", "commands", "keys", "catalogs")):
+                    continue
+                if fn == tool_n or fn == f"{tool_n}.sh":
+                    c_tools.add(f"{cat_n}/{tool_n}")
+            elif len(parts) == 4 and parts[0] == "env":
+                sub, nm, fn = parts[1], parts[2], parts[3]
+                if sub == "installers" and (fn == nm or fn == f"{nm}.sh"):
+                    c_installers.add(nm)
+                elif sub == "commands" and (fn == nm or fn == f"{nm}.sh"):
+                    c_commands.add(nm)
+                elif sub == "keys" and fn.endswith(".pub"):
+                    c_keys.add(nm)
+    else:
+        try:
+            tree_url = os.environ.get(
+                "SCIECTL_REPO_TREE_API_URL",
+                "https://api.github.com/repos/parkjunhong/shellscripts/git/trees/main?recursive=1",
+            )
+            req = urllib.request.Request(
+                tree_url,
+                headers={
+                    "Accept": "application/vnd.github+json",
+                    "User-Agent": f"sciectl/{SCRIPT_FILE_VERSION}",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                tree_data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            for item in tree_data.get("tree", []):
+                if item.get("type") != "blob":
+                    continue
+                parts = item.get("path", "").split("/")
+                if len(parts) == 3:
+                    cat_n, tool_n, fn = parts
+                    if cat_n.startswith(".") or (cat_n == "env" and tool_n in ("installers", "commands", "keys", "catalogs")):
+                        continue
+                    if fn == tool_n or fn == f"{tool_n}.sh":
+                        c_tools.add(f"{cat_n}/{tool_n}")
+                elif len(parts) == 4 and parts[0] == "env":
+                    sub, nm, fn = parts[1], parts[2], parts[3]
+                    if sub == "installers" and (fn == nm or fn == f"{nm}.sh"):
+                        c_installers.add(nm)
+                    elif sub == "commands" and (fn == nm or fn == f"{nm}.sh"):
+                        c_commands.add(nm)
+                    elif sub == "keys" and fn.endswith(".pub"):
+                        c_keys.add(nm)
+        except Exception:
+            pass
+
+    for cname, citems in (
+        ("canonical_tools.txt", c_tools),
+        ("canonical_installers.txt", c_installers),
+        ("canonical_keys.txt", c_keys),
+        ("canonical_commands.txt", c_commands),
+    ):
+        if not citems:
+            continue
+        dest_c = cache_dir / cname
+        new_bytes = (" ".join(sorted(citems)) + "\n").encode("utf-8")
+        old_bytes: Optional[bytes] = dest_c.read_bytes() if dest_c.is_file() else None
+        c_diff = _build_unified_diff_lines(cname, old_bytes, new_bytes)
+        if c_diff:
+            diff_entries.append((cname, c_diff))
+        if old_bytes != new_bytes:
+            tmp_c = cache_dir / f"{cname}.tmp.{os.getpid()}"
+            tmp_c.write_bytes(new_bytes)
+            os.replace(tmp_c, dest_c)
 
     ACTIVE_SPINNER.stop_line(clear_only=True)
     ok_cnt = total - fail_cnt

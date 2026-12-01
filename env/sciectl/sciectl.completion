@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/sciectl.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 #   2. copy the completion file to /usr/share/bash-completion/completions/sciectl (1st) or /etc/bash_completion.d/sciectl.completion (2nd) for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.01.11"
+# readonly SCRIPT_FILE_VERSION="2026.12.01.12"
 
 # =======================================
 # [Bash Completion Parameter Description]
@@ -117,12 +117,43 @@ _sciectl_refresh_cache_async() {
       ) &
     done
 
+    # catalogs.ini에서 제거된 구 *.catalog 캐시 정리
+    local existing_cf base_cf keep_cf found_cf
+    for existing_cf in "${cache_dir}"/*.catalog; do
+      [[ -e "$existing_cf" ]] || continue
+      base_cf="$(basename "$existing_cf")"
+      found_cf=0
+      for keep_cf in "${cat_files[@]}"; do
+        if [[ "$base_cf" == "$keep_cf" ]]; then
+          found_cf=1
+          break
+        fi
+      done
+      (( found_cf == 0 )) && rm -f "$existing_cf" 2>/dev/null || true
+    done
+
     # Canonical 전체 도구/인스톨러/키/명령어 목록(GitHub Git Trees API) 동시 갱신
     if command -v python3 >/dev/null 2>&1; then
       (
-        local tree_url="${SCIECTL_REPO_TREE_API_URL:-https://api.github.com/repos/parkjunhong/shellscripts/git/trees/main?recursive=1}"
-        curl -sfL --connect-timeout 3 --max-time 6 -H "Accept: application/vnd.github+json" "$tree_url" 2>/dev/null | \
-          python3 -c '
+        _sciectl_sync_canonical_caches "$cache_dir"
+      ) &
+    fi
+
+    wait
+  ) >/dev/null 2>&1 &
+}
+
+##
+# GitHub Git Trees API로부터 Canonical 4종 캐시를 동기 생성/갱신합니다.
+#
+# @param $1 {string} 캐시 디렉토리 경로
+##
+_sciectl_sync_canonical_caches() {
+  local cache_dir="$1"
+  command -v python3 >/dev/null 2>&1 || return 1
+  local tree_url="${SCIECTL_REPO_TREE_API_URL:-https://api.github.com/repos/parkjunhong/shellscripts/git/trees/main?recursive=1}"
+  curl -sfL --connect-timeout 2 --max-time 4 -H "Accept: application/vnd.github+json" "$tree_url" 2>/dev/null | \
+    python3 -c '
 import json, os, sys
 
 cache_dir = sys.argv[1]
@@ -168,15 +199,13 @@ for fname, items in (
         fh.write(" ".join(sorted(items)) + "\n")
     os.replace(tmp_path, dst_path)
 ' "$cache_dir" "$$" 2>/dev/null || true
-      ) &
-    fi
-
-    wait
-  ) >/dev/null 2>&1 &
 }
 
 ##
 # 원격 GitHub에서 Canonical 컴포넌트 캐시 파일을 TTL(기본 3600초) 캐시로 조회합니다.
+# <TAB> 입력 시 화면 멈춤을 방지하기 위해 항상 논블로킹으로 동작하며,
+# 캐시가 없거나 만료된 경우 백그라운드 비동기 갱신만 트리거하고 즉시 반환합니다.
+# (캐시 미존재 시 호출측은 내장 Fallback 목록을 즉시 사용)
 #
 # @param $1 {string} 캐시 파일명 (예: canonical_tools.txt)
 # @return 캐시 파일 경로
@@ -354,16 +383,13 @@ _sciectl_load_candidates() {
 
   (( ${#cached_cat_paths[@]} > 0 )) || return 0
 
-  # *.catalog 파일 파싱 결과와 Canonical 저장소 트리 캐시를 결합하여 후보군 구성
-  local canonical_file canonical_val parsed_tools parsed_insts parsed_cmds parsed_keys
+  # --tool 후보는 *.catalog를 참조하지 않고 Canonical 전체 도구 캐시(canonical_tools.txt)만 사용
+  local canonical_file canonical_val parsed_insts parsed_cmds parsed_keys
 
   canonical_file="$(_sciectl_fetch_remote_canonical_cache "canonical_tools.txt")" || canonical_file=""
   if [[ -n "$canonical_file" && -f "$canonical_file" ]]; then
     canonical_val="$(<"$canonical_file")"
     [[ -n "${canonical_val//[[:space:]]/}" ]] && tool_candidates="$canonical_val"
-  else
-    parsed_tools="$(_sciectl_parse_catalog_field "TOOLS" "${cached_cat_paths[@]}")"
-    [[ -n "$parsed_tools" ]] && tool_candidates="$parsed_tools"
   fi
 
   parsed_insts="$(_sciectl_parse_catalog_field "INSTALLERS" "${cached_cat_paths[@]}")"
