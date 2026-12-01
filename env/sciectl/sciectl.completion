@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/sciectl.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 #   2. copy the completion file to /usr/share/bash-completion/completions/sciectl (1st) or /etc/bash_completion.d/sciectl.completion (2nd) for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.01.10"
+# readonly SCRIPT_FILE_VERSION="2026.12.01.11"
 
 # =======================================
 # [Bash Completion Parameter Description]
