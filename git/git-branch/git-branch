@@ -10,7 +10,7 @@
 #   2. 시스템 전역: utils/scriptctl/scriptctl install --script ./git-branch --target global
 # ==============================================================================
 
-readonly SCRIPT_FILE_VERSION="2026.11.30.1"
+readonly SCRIPT_FILE_VERSION="2026.12.03.1"
 
 set -Eeuo pipefail
 
@@ -45,6 +45,7 @@ OPT_MERGED=false
 OPT_TARGET="develop"
 OPT_SCOPE="both"
 OPT_REMOTE="origin"
+OPT_REMOTE_EXPLICIT=false
 OPT_FORCE=false
 OPT_DRY_RUN=false
 OPT_FROM=""
@@ -54,6 +55,9 @@ OPT_PUSH=true
 REMOTE_PROTECTED_PATTERNS=()
 REMOTE_PROTECTION_SOURCE="none"
 REMOTE_PROTECTION_NOTE=""
+declare -A REMOTE_PROTECTED_MAP=()
+declare -A REMOTE_PROTECTION_SOURCE_MAP=()
+declare -A REMOTE_PROTECTION_NOTE_MAP=()
 
 # 진행 스피너 상태 변수
 SPINNER_PID=""
@@ -196,25 +200,30 @@ parse_remote_repo_info() {
 }
 
 ##
-# 원격 저장소의 보호 브랜치(Protected Branch) 설정 조회
+# 지정 원격 저장소의 보호 브랜치(Protected Branch) 설정 조회
 #
-# @return 0 (항상 정상 반환, 조회 상태는 REMOTE_PROTECTION_SOURCE에 기록)
+# @param $1 {string} 원격 저장소 이름 (기본값: $OPT_REMOTE)
+# @return 0 (항상 정상 반환, 조회 상태는 REMOTE_PROTECTION_SOURCE 및 맵에 기록)
 ##
 fetch_remote_protected_branches() {
+  local target_remote="${1:-$OPT_REMOTE}"
   REMOTE_PROTECTED_PATTERNS=()
   REMOTE_PROTECTION_SOURCE="none"
   REMOTE_PROTECTION_NOTE=""
 
   if [[ "$OPT_SCOPE" == "local" ]]; then
     REMOTE_PROTECTION_SOURCE="local-only"
+    REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="local-only"
     return 0
   fi
 
   local remote_url=""
-  remote_url="$(git remote get-url "$OPT_REMOTE" 2>/dev/null || echo '')"
+  remote_url="$(git remote get-url "$target_remote" 2>/dev/null || echo '')"
   if [[ -z "$remote_url" ]]; then
     REMOTE_PROTECTION_SOURCE="unavailable"
-    REMOTE_PROTECTION_NOTE="원격 저장소 '${OPT_REMOTE}' URL을 찾을 수 없음"
+    REMOTE_PROTECTION_NOTE="원격 저장소 '${target_remote}' URL을 찾을 수 없음"
+    REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="$REMOTE_PROTECTION_SOURCE"
+    REMOTE_PROTECTION_NOTE_MAP["$target_remote"]="$REMOTE_PROTECTION_NOTE"
     return 0
   fi
 
@@ -222,6 +231,8 @@ fetch_remote_protected_branches() {
   if ! repo_info="$(parse_remote_repo_info "$remote_url")"; then
     REMOTE_PROTECTION_SOURCE="unsupported"
     REMOTE_PROTECTION_NOTE="원격 URL 형식 미지원"
+    REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="$REMOTE_PROTECTION_SOURCE"
+    REMOTE_PROTECTION_NOTE_MAP["$target_remote"]="$REMOTE_PROTECTION_NOTE"
     return 0
   fi
 
@@ -232,15 +243,19 @@ fetch_remote_protected_branches() {
     if ! command -v gh >/dev/null 2>&1; then
       REMOTE_PROTECTION_SOURCE="unavailable"
       REMOTE_PROTECTION_NOTE="'gh' CLI 미설치"
+      REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="$REMOTE_PROTECTION_SOURCE"
+      REMOTE_PROTECTION_NOTE_MAP["$target_remote"]="$REMOTE_PROTECTION_NOTE"
       return 0
     fi
     if ! GH_HOST="$repo_host" gh auth status >/dev/null 2>&1; then
       REMOTE_PROTECTION_SOURCE="unavailable"
       REMOTE_PROTECTION_NOTE="'gh' CLI 미인증"
+      REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="$REMOTE_PROTECTION_SOURCE"
+      REMOTE_PROTECTION_NOTE_MAP["$target_remote"]="$REMOTE_PROTECTION_NOTE"
       return 0
     fi
 
-    start_step_spinner "원격 보호 브랜치 설정 조회 중 (GitHub: ${repo_path})"
+    start_step_spinner "원격 보호 브랜치 설정 조회 중 (${target_remote} / GitHub: ${repo_path})"
     local gh_out=""
     if gh_out="$(GH_HOST="$repo_host" gh api "repos/${repo_path}/branches?protected=true&per_page=100" --paginate --jq '.[].name' 2>/dev/null)"; then
       while IFS= read -r pb; do
@@ -253,6 +268,9 @@ fetch_remote_protected_branches() {
       REMOTE_PROTECTION_NOTE="GitHub API 조회 실패"
       stop_step_spinner "조회 실패 (삭제 시 원격 서버 정책에 따름)"
     fi
+    REMOTE_PROTECTED_MAP["$target_remote"]="$(printf "%s\n" "${REMOTE_PROTECTED_PATTERNS[@]}")"
+    REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="$REMOTE_PROTECTION_SOURCE"
+    REMOTE_PROTECTION_NOTE_MAP["$target_remote"]="$REMOTE_PROTECTION_NOTE"
     return 0
   fi
 
@@ -260,16 +278,20 @@ fetch_remote_protected_branches() {
     if ! command -v glab >/dev/null 2>&1; then
       REMOTE_PROTECTION_SOURCE="unavailable"
       REMOTE_PROTECTION_NOTE="'glab' CLI 미설치"
+      REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="$REMOTE_PROTECTION_SOURCE"
+      REMOTE_PROTECTION_NOTE_MAP["$target_remote"]="$REMOTE_PROTECTION_NOTE"
       return 0
     fi
     if ! GITLAB_HOST="$repo_host" glab auth status >/dev/null 2>&1; then
       REMOTE_PROTECTION_SOURCE="unavailable"
       REMOTE_PROTECTION_NOTE="'glab' CLI 미인증"
+      REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="$REMOTE_PROTECTION_SOURCE"
+      REMOTE_PROTECTION_NOTE_MAP["$target_remote"]="$REMOTE_PROTECTION_NOTE"
       return 0
     fi
 
     local encoded_path="${repo_path//\//%2F}"
-    start_step_spinner "원격 보호 브랜치 설정 조회 중 (GitLab: ${repo_path})"
+    start_step_spinner "원격 보호 브랜치 설정 조회 중 (${target_remote} / GitLab: ${repo_path})"
     local glab_out=""
     if glab_out="$(GITLAB_HOST="$repo_host" glab api "projects/${encoded_path}/protected_branches?per_page=100" 2>/dev/null)"; then
       local parsed_names=""
@@ -288,11 +310,16 @@ fetch_remote_protected_branches() {
       REMOTE_PROTECTION_NOTE="GitLab API 조회 실패"
       stop_step_spinner "조회 실패 (삭제 시 원격 서버 정책에 따름)"
     fi
+    REMOTE_PROTECTED_MAP["$target_remote"]="$(printf "%s\n" "${REMOTE_PROTECTED_PATTERNS[@]}")"
+    REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="$REMOTE_PROTECTION_SOURCE"
+    REMOTE_PROTECTION_NOTE_MAP["$target_remote"]="$REMOTE_PROTECTION_NOTE"
     return 0
   fi
 
   REMOTE_PROTECTION_SOURCE="unsupported"
   REMOTE_PROTECTION_NOTE="지원되지 않는 원격 호스트(${repo_host})"
+  REMOTE_PROTECTION_SOURCE_MAP["$target_remote"]="$REMOTE_PROTECTION_SOURCE"
+  REMOTE_PROTECTION_NOTE_MAP["$target_remote"]="$REMOTE_PROTECTION_NOTE"
   return 0
 }
 
@@ -300,10 +327,27 @@ fetch_remote_protected_branches() {
 # 원격 보호 브랜치 여부 검사 (글롭 패턴 매칭 지원)
 #
 # @param $1 {string} 브랜치명
+# @param $2 {string} 원격 저장소 이름 (미지정 시 전역 REMOTE_PROTECTED_PATTERNS 사용)
 # @return 0 (원격 보호 브랜치임), 1 (일반 브랜치임)
 ##
 is_protected_branch() {
   local target="$1"
+  local target_remote="${2:-}"
+
+  if [[ -n "$target_remote" ]]; then
+    local raw_patterns="${REMOTE_PROTECTED_MAP[$target_remote]:-}"
+    [[ -z "$raw_patterns" ]] && return 1
+    local pb
+    while IFS= read -r pb; do
+      [[ -z "$pb" ]] && continue
+      # shellcheck disable=SC2053
+      if [[ "$target" == $pb ]]; then
+        return 0
+      fi
+    done <<< "$raw_patterns"
+    return 1
+  fi
+
   (( ${#REMOTE_PROTECTED_PATTERNS[@]} == 0 )) && return 1
 
   local pb
@@ -456,6 +500,7 @@ parse_arguments() {
                 exit 1
               fi
               OPT_REMOTE="$2"
+              OPT_REMOTE_EXPLICIT=true
               shift 2
               ;;
             --force)
@@ -523,6 +568,7 @@ parse_arguments() {
                 exit 1
               fi
               OPT_REMOTE="$2"
+              OPT_REMOTE_EXPLICIT=true
               shift 2
               ;;
             --dry-run)
@@ -581,6 +627,114 @@ parse_arguments() {
 }
 
 ##
+# 사용자 번호 선택 문자열 파싱 (예: "1,3,5", "1-3", "all")
+#
+# @param $1 {string} 사용자 입력 문자열
+# @param $2 {number} 전체 선택 가능한 항목 수 (1..max_idx)
+# @param $3 {string} 선택된 인덱스(0-based)를 저장할 배열 변수명
+# @return 0 (성공), 1 (잘못된 입력), 2 (사용자 취소)
+##
+parse_selection_indices() {
+  local raw_input="$1"
+  local max_idx="$2"
+  local -n out_indices_ref="$3"
+  out_indices_ref=()
+
+  local trimmed
+  trimmed="$(echo "$raw_input" | xargs)"
+  if [[ -z "$trimmed" ]]; then
+    return 2
+  fi
+
+  local lower_input="${trimmed,,}"
+  if [[ "$lower_input" == "n" || "$lower_input" == "no" || "$lower_input" == "q" || "$lower_input" == "quit" ]]; then
+    return 2
+  fi
+
+  local -A seen_idx=()
+  if [[ "$lower_input" == "all" || "$lower_input" == "a" ]]; then
+    local i
+    for (( i=0; i<max_idx; i++ )); do
+      out_indices_ref+=("$i")
+    done
+    return 0
+  fi
+
+  local normalized="${trimmed//,/ }"
+  local token
+  for token in $normalized; do
+    if [[ "$token" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+      local start_num="${BASH_REMATCH[1]}"
+      local end_num="${BASH_REMATCH[2]}"
+      if (( start_num < 1 || end_num > max_idx || start_num > end_num )); then
+        return 1
+      fi
+      local k
+      for (( k=start_num; k<=end_num; k++ )); do
+        local idx=$((k - 1))
+        if [[ -z "${seen_idx[$idx]:-}" ]]; then
+          seen_idx["$idx"]=1
+          out_indices_ref+=("$idx")
+        fi
+      done
+    elif [[ "$token" =~ ^[0-9]+$ ]]; then
+      local num="$token"
+      if (( num < 1 || num > max_idx )); then
+        return 1
+      fi
+      local idx=$((num - 1))
+      if [[ -z "${seen_idx[$idx]:-}" ]]; then
+        seen_idx["$idx"]=1
+        out_indices_ref+=("$idx")
+      fi
+    else
+      return 1
+    fi
+  done
+
+  if (( ${#out_indices_ref[@]} == 0 )); then
+    return 1
+  fi
+  return 0
+}
+
+##
+# 원격 저장소 보호 브랜치 요약 라인 출력
+#
+# @param $1 {string} 원격 저장소 이름
+# @param $2 {string} 출력 접두사 라벨
+##
+print_remote_protection_summary() {
+  local remote_name="$1"
+  local label="$2"
+  local src="${REMOTE_PROTECTION_SOURCE_MAP[$remote_name]:-$REMOTE_PROTECTION_SOURCE}"
+  local note="${REMOTE_PROTECTION_NOTE_MAP[$remote_name]:-$REMOTE_PROTECTION_NOTE}"
+  local raw_patterns="${REMOTE_PROTECTED_MAP[$remote_name]:-}"
+  local -a patterns=()
+  if [[ -n "$raw_patterns" ]]; then
+    while IFS= read -r p; do
+      [[ -n "$p" ]] && patterns+=("$p")
+    done <<< "$raw_patterns"
+  fi
+
+  case "$src" in
+    github|gitlab)
+      if (( ${#patterns[@]} > 0 )); then
+        echo -e "  ${label}: ${CLR_YELLOW}${patterns[*]}${CLR_RESET} (${src} 설정 기준)"
+      else
+        echo -e "  ${label}: ${CLR_GRAY}없음 (${src} 설정 기준)${CLR_RESET}"
+      fi
+      ;;
+    local-only)
+      echo -e "  ${label}: ${CLR_GRAY}검사 생략 (--scope local)${CLR_RESET}"
+      ;;
+    *)
+      echo -e "  ${label}: ${CLR_GRAY}사전 조회 불가 (${note:-원격 서버 정책에 따름})${CLR_RESET}"
+      ;;
+  esac
+}
+
+##
 # delete 서브커맨드 실행 로직
 ##
 run_delete_command() {
@@ -588,6 +742,28 @@ run_delete_command() {
   current_branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo '')"
   local default_branch
   default_branch="$(get_default_branch)"
+
+  # 대상 원격 저장소 목록 결정
+  local -a target_remotes=()
+  local is_multi_remote=false
+  if [[ "$OPT_REMOTE_EXPLICIT" == "true" ]]; then
+    target_remotes=("$OPT_REMOTE")
+  else
+    local -a all_remotes=()
+    while IFS= read -r rm_name; do
+      [[ -n "$rm_name" ]] && all_remotes+=("$rm_name")
+    done < <(git remote 2>/dev/null || true)
+
+    if (( ${#all_remotes[@]} == 0 )); then
+      target_remotes=()
+    elif (( ${#all_remotes[@]} == 1 )); then
+      OPT_REMOTE="${all_remotes[0]}"
+      target_remotes=("$OPT_REMOTE")
+    else
+      is_multi_remote=true
+      target_remotes=("${all_remotes[@]}")
+    fi
+  fi
 
   # 삭제 기준 타겟 브랜치 유효성 확인
   if [[ "$OPT_MERGED" == "true" ]]; then
@@ -600,29 +776,31 @@ run_delete_command() {
     fi
   fi
 
-  # 원격 저장소 보호 브랜치 설정 조회
-  fetch_remote_protected_branches
+  # 원격 저장소별 보호 브랜치 설정 조회
+  if [[ "$OPT_SCOPE" == "local" ]] || (( ${#target_remotes[@]} == 0 )); then
+    REMOTE_PROTECTION_SOURCE="local-only"
+    REMOTE_PROTECTION_SOURCE_MAP["$OPT_REMOTE"]="local-only"
+  else
+    local rm_name
+    for rm_name in "${target_remotes[@]}"; do
+      fetch_remote_protected_branches "$rm_name"
+    done
+  fi
 
   echo "$SEPARATOR_LINE"
   echo -e "${CLR_BOLD}🌿 [git-branch delete] 브랜치 일괄 삭제 및 정리${CLR_RESET}"
   echo "$SEPARATOR_LINE"
   echo -e "  - 삭제 대상 범위   : ${CLR_CYAN}${OPT_SCOPE^^}${CLR_RESET} (local: 로컬, remote: 원격, both: 로컬+원격)"
-  echo -e "  - 원격 저장소 명   : ${CLR_BOLD}${OPT_REMOTE}${CLR_RESET}"
-  case "$REMOTE_PROTECTION_SOURCE" in
-    github|gitlab)
-      if (( ${#REMOTE_PROTECTED_PATTERNS[@]} > 0 )); then
-        echo -e "  - 원격 보호 브랜치 : ${CLR_YELLOW}${REMOTE_PROTECTED_PATTERNS[*]}${CLR_RESET} (${REMOTE_PROTECTION_SOURCE} 설정 기준)"
-      else
-        echo -e "  - 원격 보호 브랜치 : ${CLR_GRAY}없음 (${REMOTE_PROTECTION_SOURCE} 설정 기준)${CLR_RESET}"
-      fi
-      ;;
-    local-only)
-      echo -e "  - 원격 보호 브랜치 : ${CLR_GRAY}검사 생략 (--scope local)${CLR_RESET}"
-      ;;
-    *)
-      echo -e "  - 원격 보호 브랜치 : ${CLR_GRAY}사전 조회 불가 (${REMOTE_PROTECTION_NOTE:-원격 서버 정책에 따름})${CLR_RESET}"
-      ;;
-  esac
+  if [[ "$is_multi_remote" == "true" ]]; then
+    echo -e "  - 원격 저장소 명   : ${CLR_BOLD}${target_remotes[*]}${CLR_RESET} (다중 원격 저장소)"
+    local rm_name
+    for rm_name in "${target_remotes[@]}"; do
+      print_remote_protection_summary "$rm_name" "- 원격 보호 (${rm_name})"
+    done
+  else
+    echo -e "  - 원격 저장소 명   : ${CLR_BOLD}${OPT_REMOTE}${CLR_RESET}"
+    print_remote_protection_summary "$OPT_REMOTE" "- 원격 보호 브랜치 "
+  fi
   echo -e "  - 현재 작업 브랜치 : ${CLR_BOLD}${current_branch}${CLR_RESET}"
   echo -e "  - 기본 전환 브랜치 : ${CLR_GREEN}${default_branch}${CLR_RESET}"
   if [[ -n "$OPT_BRANCH" ]]; then
@@ -660,13 +838,16 @@ run_delete_command() {
       [[ -n "$lb" ]] && repo_branches+=("$lb")
     done < <(git for-each-ref --format='%(refname:short)' refs/heads/)
 
-    # 원격 브랜치 목록 (접두사 $OPT_REMOTE/ 제거)
-    while IFS= read -r rb; do
-      if [[ -n "$rb" && "$rb" != "${OPT_REMOTE}/HEAD" ]]; then
-        local short_rb="${rb#${OPT_REMOTE}/}"
-        repo_branches+=("$short_rb")
-      fi
-    done < <(git for-each-ref --format='%(refname:short)' "refs/remotes/${OPT_REMOTE}/" 2>/dev/null || true)
+    # 원격 브랜치 목록 (대상 원격 저장소 전체)
+    local rm_name
+    for rm_name in "${target_remotes[@]}"; do
+      while IFS= read -r rb; do
+        if [[ -n "$rb" && "$rb" != "${rm_name}/HEAD" ]]; then
+          local short_rb="${rb#${rm_name}/}"
+          repo_branches+=("$short_rb")
+        fi
+      done < <(git for-each-ref --format='%(refname:short)' "refs/remotes/${rm_name}/" 2>/dev/null || true)
+    done
 
     # 패턴 필터링
     for candidate in "${repo_branches[@]}"; do
@@ -696,94 +877,264 @@ run_delete_command() {
     fi
   done
 
-  # 2. 브랜치별 안전성 및 상태 필터링
+  # 2. 브랜치별 안전성, 상태 필터링 및 선택 항목 구성
   local -a local_del_list=()
-  local -a remote_del_list=()
+  local -a remote_del_list=()        # 단일 원격 요약 출력용
+  local -A multi_remote_del_map=()   # 다중 원격 요약 출력용 (remote -> "b1 b2 ...")
   local -a skipped_list=()
   local need_switch_branch=false
+
+  # 선택 목록 데이터 (0-based 병렬 배열)
+  # sel_item_branch[i], sel_item_has_local[i], sel_item_remote[i], sel_item_label[i], sel_item_group[i]
+  local -a sel_item_branch=()
+  local -a sel_item_has_local=()
+  local -a sel_item_remote=()
+  local -a sel_item_label=()
+  local -a sel_item_group=()
 
   # 머지된 로컬/원격 브랜치 목록 조회
   local merged_local_branches=""
   local merged_remote_branches=""
   if [[ "$OPT_MERGED" == "true" ]]; then
     merged_local_branches="$(git branch --merged "$OPT_TARGET" 2>/dev/null | sed 's/^[ *]*//' || echo '')"
-    merged_remote_branches="$(git branch -r --merged "$OPT_TARGET" 2>/dev/null | sed 's/^[ *]*//' | sed "s|^${OPT_REMOTE}/||" || echo '')"
+    merged_remote_branches="$(git branch -r --merged "$OPT_TARGET" 2>/dev/null | sed 's/^[ *]*//' || echo '')"
   fi
 
-  for b in "${unique_targets[@]}"; do
-    # 2-1. 원격 보호 브랜치 필터링 (--scope local이 아닌 경우 원격 저장소 보호 설정 적용)
-    if [[ "$OPT_SCOPE" != "local" ]] && is_protected_branch "$b"; then
-      echo -e "   ${CLR_YELLOW}🛡️  [원격 보호 브랜치] '${b}' 은(는) 원격 저장소('${OPT_REMOTE}') 보호 설정에 의해 삭제 대상에서 제외합니다.${CLR_RESET}"
-      skipped_list+=("${b} (원격 보호 브랜치)")
-      continue
-    fi
-
-    local has_local=false
-    local has_remote=false
-
-    if git rev-parse --verify "refs/heads/$b" >/dev/null 2>&1; then
-      has_local=true
-    fi
-    if git rev-parse --verify "refs/remotes/$OPT_REMOTE/$b" >/dev/null 2>&1; then
-      has_remote=true
-    fi
-
-    if [[ "$has_local" == "false" && "$has_remote" == "false" ]]; then
-      echo -e "   ${CLR_GRAY}ℹ️  [존재하지 않음] '${b}' 브랜치가 로컬 및 원격에 존재하지 않습니다.${CLR_RESET}"
-      continue
-    fi
-
-    # --merged 검증
-    if [[ "$OPT_MERGED" == "true" ]]; then
-      local is_m_local=false
-      local is_m_remote=false
-      if echo "$merged_local_branches" | grep -qx "$b"; then
-        is_m_local=true
-      fi
-      if echo "$merged_remote_branches" | grep -qx "$b"; then
-        is_m_remote=true
-      fi
-
-      if [[ "$has_local" == "true" && "$is_m_local" == "false" && "$has_remote" == "true" && "$is_m_remote" == "false" ]]; then
-        echo -e "   ${CLR_GRAY}ℹ️  [미머지 스킵] '${b}' 은(는) '${OPT_TARGET}' 브랜치에 머지되지 않아 제외합니다.${CLR_RESET}"
-        skipped_list+=("${b} (미머지)")
+  if [[ "$is_multi_remote" == "false" ]]; then
+    # [단일 원격 저장소 모드] 로컬 + 단일 원격을 하나의 목록으로 통합
+    for b in "${unique_targets[@]}"; do
+      if [[ "$OPT_SCOPE" != "local" ]] && is_protected_branch "$b" "$OPT_REMOTE"; then
+        echo -e "   ${CLR_YELLOW}🛡️  [원격 보호 브랜치] '${b}' 은(는) 원격 저장소('${OPT_REMOTE}') 보호 설정에 의해 삭제 대상에서 제외합니다.${CLR_RESET}"
+        skipped_list+=("${b} (원격 보호 브랜치)")
         continue
       fi
-    fi
 
-    # 로컬 삭제 대상 판별 (현재 브랜치인 경우 기본 브랜치로 자동 전환 후 삭제 예정으로 등록)
-    if [[ "$OPT_SCOPE" == "both" || "$OPT_SCOPE" == "local" ]] && [[ "$has_local" == "true" ]]; then
-      if [[ "$b" == "$current_branch" ]]; then
-        need_switch_branch=true
+      local has_local=false
+      local has_remote=false
+      git rev-parse --verify "refs/heads/$b" >/dev/null 2>&1 && has_local=true
+      if (( ${#target_remotes[@]} > 0 )) && git rev-parse --verify "refs/remotes/$OPT_REMOTE/$b" >/dev/null 2>&1; then
+        has_remote=true
       fi
-      local_del_list+=("$b")
-    fi
 
-    # 원격 삭제 대상 판별
-    if [[ "$OPT_SCOPE" == "both" || "$OPT_SCOPE" == "remote" ]] && [[ "$has_remote" == "true" ]]; then
-      remote_del_list+=("$b")
-    fi
-  done
+      if [[ "$has_local" == "false" && "$has_remote" == "false" ]]; then
+        echo -e "   ${CLR_GRAY}ℹ️  [존재하지 않음] '${b}' 브랜치가 로컬 및 원격에 존재하지 않습니다.${CLR_RESET}"
+        continue
+      fi
 
-  if (( ${#local_del_list[@]} == 0 && ${#remote_del_list[@]} == 0 )); then
+      if [[ "$OPT_MERGED" == "true" ]]; then
+        local is_m_local=false
+        local is_m_remote=false
+        echo "$merged_local_branches" | grep -qx "$b" && is_m_local=true
+        echo "$merged_remote_branches" | grep -qx "${OPT_REMOTE}/${b}" && is_m_remote=true
+        if [[ "$has_local" == "true" && "$is_m_local" == "false" && "$has_remote" == "true" && "$is_m_remote" == "false" ]]; then
+          echo -e "   ${CLR_GRAY}ℹ️  [미머지 스킵] '${b}' 은(는) '${OPT_TARGET}' 브랜치에 머지되지 않아 제외합니다.${CLR_RESET}"
+          skipped_list+=("${b} (미머지)")
+          continue
+        fi
+      fi
+
+      local add_local=false
+      local add_remote=false
+      if [[ "$OPT_SCOPE" == "both" || "$OPT_SCOPE" == "local" ]] && [[ "$has_local" == "true" ]]; then
+        add_local=true
+        local_del_list+=("$b")
+        [[ "$b" == "$current_branch" ]] && need_switch_branch=true
+      fi
+      if [[ "$OPT_SCOPE" == "both" || "$OPT_SCOPE" == "remote" ]] && [[ "$has_remote" == "true" ]]; then
+        add_remote=true
+        remote_del_list+=("$b")
+      fi
+
+      if [[ "$add_local" == "true" || "$add_remote" == "true" ]]; then
+        local loc_tag=""
+        if [[ "$add_local" == "true" && "$add_remote" == "true" ]]; then
+          loc_tag="로컬, 원격: ${OPT_REMOTE}"
+        elif [[ "$add_local" == "true" ]]; then
+          loc_tag="로컬"
+        else
+          loc_tag="원격: ${OPT_REMOTE}"
+        fi
+        [[ "$add_local" == "true" && "$b" == "$current_branch" ]] && loc_tag="${loc_tag}, 현재 브랜치"
+
+        sel_item_branch+=("$b")
+        sel_item_has_local+=("$add_local")
+        sel_item_remote+=("$([[ "$add_remote" == "true" ]] && echo "$OPT_REMOTE" || echo "")")
+        sel_item_label+=("${b} [${loc_tag}]")
+        sel_item_group+=("__single__")
+      fi
+    done
+  else
+    # [다중 원격 저장소 모드] 원격 저장소별로 분리하여 수집
+    local -A local_assigned=()
+
+    # 각 원격 저장소별 대상 수집
+    local rm_name
+    for rm_name in "${target_remotes[@]}"; do
+      local -a rm_branches=()
+      for b in "${unique_targets[@]}"; do
+        local has_local=false
+        local has_remote=false
+        git rev-parse --verify "refs/heads/$b" >/dev/null 2>&1 && has_local=true
+        git rev-parse --verify "refs/remotes/${rm_name}/$b" >/dev/null 2>&1 && has_remote=true
+
+        [[ "$has_local" == "false" && "$has_remote" == "false" ]] && continue
+
+        # 원격 보호 브랜치 검사
+        if [[ "$OPT_SCOPE" != "local" && "$has_remote" == "true" ]] && is_protected_branch "$b" "$rm_name"; then
+          echo -e "   ${CLR_YELLOW}🛡️  [원격 보호 브랜치] '${rm_name}/${b}' 은(는) 원격 저장소('${rm_name}') 보호 설정에 의해 삭제 대상에서 제외합니다.${CLR_RESET}"
+          skipped_list+=("${rm_name}/${b} (원격 보호 브랜치)")
+          has_remote=false
+        fi
+
+        if [[ "$OPT_MERGED" == "true" ]]; then
+          local is_m_local=false
+          local is_m_remote=false
+          echo "$merged_local_branches" | grep -qx "$b" && is_m_local=true
+          echo "$merged_remote_branches" | grep -qx "${rm_name}/${b}" && is_m_remote=true
+          if [[ "$has_remote" == "true" && "$is_m_remote" == "false" ]]; then
+            echo -e "   ${CLR_GRAY}ℹ️  [미머지 스킵] '${rm_name}/${b}' 은(는) '${OPT_TARGET}' 브랜치에 머지되지 않아 제외합니다.${CLR_RESET}"
+            skipped_list+=("${rm_name}/${b} (미머지)")
+            has_remote=false
+          fi
+          if [[ "$has_local" == "true" && "$is_m_local" == "false" ]]; then
+            has_local=false
+          fi
+        fi
+
+        local add_remote=false
+        if [[ "$OPT_SCOPE" == "both" || "$OPT_SCOPE" == "remote" ]] && [[ "$has_remote" == "true" ]]; then
+          add_remote=true
+          multi_remote_del_map["$rm_name"]="${multi_remote_del_map[$rm_name]:+${multi_remote_del_map[$rm_name]} }${b}"
+        fi
+
+        # 로컬 브랜치는 추적 원격이 현재 원격과 일치하거나, 아직 할당되지 않았고 현재 원격에 브랜치가 있을 때 결합
+        local add_local=false
+        if [[ "$OPT_SCOPE" == "both" || "$OPT_SCOPE" == "local" ]] && [[ "$has_local" == "true" && -z "${local_assigned[$b]:-}" ]]; then
+          local tracked_remote=""
+          tracked_remote="$(git config --get "branch.${b}.remote" 2>/dev/null || echo '')"
+          if [[ "$tracked_remote" == "$rm_name" ]] || [[ -z "$tracked_remote" && "$add_remote" == "true" ]]; then
+            add_local=true
+            local_assigned["$b"]=1
+            local_del_list+=("$b")
+            [[ "$b" == "$current_branch" ]] && need_switch_branch=true
+          fi
+        fi
+
+        if [[ "$add_local" == "true" || "$add_remote" == "true" ]]; then
+          local loc_tag=""
+          if [[ "$add_local" == "true" && "$add_remote" == "true" ]]; then
+            loc_tag="로컬, 원격: ${rm_name}"
+          elif [[ "$add_local" == "true" ]]; then
+            loc_tag="로컬"
+          else
+            loc_tag="원격: ${rm_name}"
+          fi
+          [[ "$add_local" == "true" && "$b" == "$current_branch" ]] && loc_tag="${loc_tag}, 현재 브랜치"
+
+          sel_item_branch+=("$b")
+          sel_item_has_local+=("$add_local")
+          sel_item_remote+=("$([[ "$add_remote" == "true" ]] && echo "$rm_name" || echo "")")
+          sel_item_label+=("${b} [${loc_tag}]")
+          sel_item_group+=("$rm_name")
+        fi
+      done
+    done
+
+    # 어떤 원격 저장소에도 귀속되지 않은 로컬 전용 브랜치 처리
+    if [[ "$OPT_SCOPE" == "both" || "$OPT_SCOPE" == "local" ]]; then
+      for b in "${unique_targets[@]}"; do
+        if [[ -z "${local_assigned[$b]:-}" ]] && git rev-parse --verify "refs/heads/$b" >/dev/null 2>&1; then
+          if [[ "$OPT_MERGED" == "true" ]] && ! echo "$merged_local_branches" | grep -qx "$b"; then
+            echo -e "   ${CLR_GRAY}ℹ️  [미머지 스킵] '${b}' 은(는) '${OPT_TARGET}' 브랜치에 머지되지 않아 제외합니다.${CLR_RESET}"
+            skipped_list+=("${b} (미머지)")
+            continue
+          fi
+          local_assigned["$b"]=1
+          local_del_list+=("$b")
+          [[ "$b" == "$current_branch" ]] && need_switch_branch=true
+          local loc_tag="로컬"
+          [[ "$b" == "$current_branch" ]] && loc_tag="로컬, 현재 브랜치"
+
+          sel_item_branch+=("$b")
+          sel_item_has_local+=("true")
+          sel_item_remote+=("")
+          sel_item_label+=("${b} [${loc_tag}]")
+          sel_item_group+=("__local_only__")
+        fi
+      done
+    fi
+  fi
+
+  if (( ${#sel_item_branch[@]} == 0 )); then
     echo -e "\n${CLR_YELLOW}ℹ️  삭제 가능한 대상 브랜치가 존재하지 않습니다.${CLR_RESET}"
     exit 0
   fi
 
-  # 3. 삭제 예정 목록 출력
+  # 3. 삭제 예정 목록 요약 출력 (가로 형태, 공백 구분 유지)
   echo -e "\n📋 ${CLR_BOLD}[삭제 대상 브랜치 요약]${CLR_RESET}"
   if (( ${#local_del_list[@]} > 0 )); then
     echo -e "  - 로컬 브랜치 (${#local_del_list[@]}개): ${CLR_CYAN}${local_del_list[*]}${CLR_RESET}"
   else
     echo -e "  - 로컬 브랜치: 없음"
   fi
-  if (( ${#remote_del_list[@]} > 0 )); then
-    echo -e "  - 원격 브랜치 (${#remote_del_list[@]}개): ${CLR_CYAN}${remote_del_list[*]}${CLR_RESET} (원격: ${OPT_REMOTE})"
+  if [[ "$is_multi_remote" == "false" ]]; then
+    if (( ${#remote_del_list[@]} > 0 )); then
+      echo -e "  - 원격 브랜치 (${#remote_del_list[@]}개): ${CLR_CYAN}${remote_del_list[*]}${CLR_RESET} (원격: ${OPT_REMOTE})"
+    else
+      echo -e "  - 원격 브랜치: 없음"
+    fi
   else
-    echo -e "  - 원격 브랜치: 없음"
+    local any_multi_remote=false
+    local rm_name
+    for rm_name in "${target_remotes[@]}"; do
+      local rm_str="${multi_remote_del_map[$rm_name]:-}"
+      if [[ -n "$rm_str" ]]; then
+        any_multi_remote=true
+        local -a rm_arr=()
+        read -r -a rm_arr <<< "$rm_str"
+        echo -e "  - 원격 브랜치 (${rm_name}, ${#rm_arr[@]}개): ${CLR_CYAN}${rm_arr[*]}${CLR_RESET}"
+      fi
+    done
+    if [[ "$any_multi_remote" == "false" ]]; then
+      echo -e "  - 원격 브랜치: 없음"
+    fi
   fi
   if [[ "$need_switch_branch" == "true" ]]; then
     echo -e "  - 브랜치 자동 전환: ${CLR_YELLOW}현재 브랜치('${current_branch}') 삭제를 위해 '${default_branch}'(으)로 이동 후 삭제 및 잔류${CLR_RESET}"
+  fi
+
+  # 3-1. 번호 기반 세로 선택 목록 출력
+  echo -e "\n📝 ${CLR_BOLD}[삭제할 브랜치 목록]${CLR_RESET}"
+  local total_items="${#sel_item_branch[@]}"
+  local idx
+  if [[ "$is_multi_remote" == "false" ]]; then
+    for (( idx=0; idx<total_items; idx++ )); do
+      printf "  %2d) %s\n" "$((idx + 1))" "${sel_item_label[$idx]}"
+    done
+  else
+    local rm_name
+    for rm_name in "${target_remotes[@]}"; do
+      local has_group_items=false
+      for (( idx=0; idx<total_items; idx++ )); do
+        if [[ "${sel_item_group[$idx]}" == "$rm_name" ]]; then
+          if [[ "$has_group_items" == "false" ]]; then
+            echo -e "  ${CLR_BOLD}[원격 저장소: ${rm_name}]${CLR_RESET}"
+            has_group_items=true
+          fi
+          printf "    %2d) %s\n" "$((idx + 1))" "${sel_item_label[$idx]}"
+        fi
+      done
+    done
+    local has_local_only_items=false
+    for (( idx=0; idx<total_items; idx++ )); do
+      if [[ "${sel_item_group[$idx]}" == "__local_only__" ]]; then
+        if [[ "$has_local_only_items" == "false" ]]; then
+          echo -e "  ${CLR_BOLD}[로컬 전용]${CLR_RESET}"
+          has_local_only_items=true
+        fi
+        printf "    %2d) %s\n" "$((idx + 1))" "${sel_item_label[$idx]}"
+      fi
+    done
   fi
 
   # Dry-run 분기
@@ -793,14 +1144,65 @@ run_delete_command() {
     return 0
   fi
 
-  # 사용자 확인 프롬프트 (--force 미지정 시)
-  if [[ "$OPT_FORCE" != "true" ]]; then
+  # 3-2. 사용자 선택 입력 (--force 미지정 시)
+  local -a selected_indices=()
+  if [[ "$OPT_FORCE" == "true" ]]; then
+    for (( idx=0; idx<total_items; idx++ )); do
+      selected_indices+=("$idx")
+    done
+  else
     echo
-    read -r -p "정말 위 브랜치들을 삭제하시겠습니까? (y/N): " confirm_ans
-    if [[ ! "$confirm_ans" =~ ^[yY]([eE][sS])?$ ]]; then
-      echo -e "${CLR_YELLOW}작업이 사용자에 의해 취소되었습니다.${CLR_RESET}"
-      exit 0
+    while true; do
+      local sel_input=""
+      if ! read -r -p "삭제할 브랜치 번호를 선택하세요 (예: 1,3,5 / 1-3 / all / 취소: Enter 또는 n): " sel_input; then
+        echo -e "\n${CLR_YELLOW}작업이 사용자에 의해 취소되었습니다.${CLR_RESET}"
+        exit 0
+      fi
+
+      local parse_rc=0
+      parse_selection_indices "$sel_input" "$total_items" selected_indices || parse_rc=$?
+      if (( parse_rc == 0 )); then
+        break
+      elif (( parse_rc == 2 )); then
+        echo -e "${CLR_YELLOW}작업이 사용자에 의해 취소되었습니다.${CLR_RESET}"
+        exit 0
+      else
+        echo -e "${CLR_RED}⚠️  잘못된 입력입니다. 1~${total_items} 범위의 번호, 범위(예: 1-3), 또는 'all'을 입력하세요.${CLR_RESET}"
+      fi
+    done
+  fi
+
+  # 선택된 항목으로부터 최종 삭제 대상 확정
+  local -a final_local_del_list=()
+  local -A seen_final_local=()
+  local -a final_remote_del_pairs=()
+  local -a final_remote_order=()
+  local -A seen_final_remote=()
+  need_switch_branch=false
+
+  for idx in "${selected_indices[@]}"; do
+    local b="${sel_item_branch[$idx]}"
+    local do_local="${sel_item_has_local[$idx]}"
+    local rm="${sel_item_remote[$idx]}"
+
+    if [[ "$do_local" == "true" && -z "${seen_final_local[$b]:-}" ]]; then
+      seen_final_local["$b"]=1
+      final_local_del_list+=("$b")
+      [[ "$b" == "$current_branch" ]] && need_switch_branch=true
     fi
+
+    if [[ -n "$rm" ]]; then
+      final_remote_del_pairs+=("${rm}:${b}")
+      if [[ -z "${seen_final_remote[$rm]:-}" ]]; then
+        seen_final_remote["$rm"]=1
+        final_remote_order+=("$rm")
+      fi
+    fi
+  done
+
+  if (( ${#final_local_del_list[@]} == 0 && ${#final_remote_del_pairs[@]} == 0 )); then
+    echo -e "${CLR_YELLOW}선택된 삭제 대상이 없어 작업을 종료합니다.${CLR_RESET}"
+    exit 0
   fi
 
   # 4. 현재 브랜치 삭제가 포함된 경우 기본 브랜치로 자동 이동
@@ -822,16 +1224,15 @@ run_delete_command() {
   echo -e "\n🚀 ${CLR_BOLD}[브랜치 삭제 작업 실행 중...]${CLR_RESET}"
 
   # 로컬 브랜치 삭제
-  if (( ${#local_del_list[@]} > 0 )); then
+  if (( ${#final_local_del_list[@]} > 0 )); then
     echo -e "\n  [로컬 브랜치 삭제]:"
-    for b in "${local_del_list[@]}"; do
+    for b in "${final_local_del_list[@]}"; do
       local del_opt="-d"
       [[ "$OPT_FORCE" == "true" ]] && del_opt="-D"
       if git branch "$del_opt" "$b" >/dev/null 2>&1; then
         echo -e "   ${CLR_GREEN}✅ [로컬 삭제 완료] '${b}' (옵션: ${del_opt})${CLR_RESET}"
         local_success_count=$((local_success_count + 1))
       else
-        # -d 실패 시 안내
         if [[ "$OPT_FORCE" != "true" ]]; then
           echo -e "   ${CLR_RED}❌ [로컬 삭제 실패] '${b}' 브랜치가 머지되지 않았습니다. 강제 삭제하려면 '--force'를 사용하십시오.${CLR_RESET}" >&2
         else
@@ -842,24 +1243,32 @@ run_delete_command() {
     done
   fi
 
-  # 원격 브랜치 삭제
-  if (( ${#remote_del_list[@]} > 0 )); then
-    echo -e "\n  [원격 브랜치 삭제 (원격: ${OPT_REMOTE})]:"
-    for b in "${remote_del_list[@]}"; do
-      local remote_del_err=""
-      if remote_del_err="$(git push "$OPT_REMOTE" --delete "$b" 2>&1)"; then
-        echo -e "   ${CLR_GREEN}✅ [원격 삭제 완료] '${OPT_REMOTE}/${b}'${CLR_RESET}"
-        remote_success_count=$((remote_success_count + 1))
-      else
-        if echo "$remote_del_err" | grep -qiE "protected branch|GH006|not allowed to delete|pre-receive hook|default branch|cannot delete.*default"; then
-          echo -e "   ${CLR_YELLOW}🛡️  [원격 보호 거부] '${OPT_REMOTE}/${b}' 은(는) 원격 저장소의 보호 브랜치 설정으로 인해 삭제가 거부되었습니다.${CLR_RESET}" >&2
+  # 원격 브랜치 삭제 (원격 저장소별 그룹 실행)
+  if (( ${#final_remote_del_pairs[@]} > 0 )); then
+    local rm
+    for rm in "${final_remote_order[@]}"; do
+      echo -e "\n  [원격 브랜치 삭제 (원격: ${rm})]:"
+      local pair
+      for pair in "${final_remote_del_pairs[@]}"; do
+        local p_rm="${pair%%:*}"
+        local p_b="${pair#*:}"
+        [[ "$p_rm" != "$rm" ]] && continue
+
+        local remote_del_err=""
+        if remote_del_err="$(git push "$p_rm" --delete "$p_b" 2>&1)"; then
+          echo -e "   ${CLR_GREEN}✅ [원격 삭제 완료] '${p_rm}/${p_b}'${CLR_RESET}"
+          remote_success_count=$((remote_success_count + 1))
         else
-          local first_err=""
-          first_err="$(echo "$remote_del_err" | grep -m1 -E "error:|fatal:|remote:" || echo "$remote_del_err" | head -n 1)"
-          echo -e "   ${CLR_RED}❌ [원격 삭제 실패] '${OPT_REMOTE}/${b}' 삭제 실패 (${first_err:-권한 또는 원격 상태 확인 필요})${CLR_RESET}" >&2
+          if echo "$remote_del_err" | grep -qiE "protected branch|GH006|not allowed to delete|pre-receive hook|default branch|cannot delete.*default"; then
+            echo -e "   ${CLR_YELLOW}🛡️  [원격 보호 거부] '${p_rm}/${p_b}' 은(는) 원격 저장소의 보호 브랜치 설정으로 인해 삭제가 거부되었습니다.${CLR_RESET}" >&2
+          else
+            local first_err=""
+            first_err="$(echo "$remote_del_err" | grep -m1 -E "error:|fatal:|remote:" || echo "$remote_del_err" | head -n 1)"
+            echo -e "   ${CLR_RED}❌ [원격 삭제 실패] '${p_rm}/${p_b}' 삭제 실패 (${first_err:-권한 또는 원격 상태 확인 필요})${CLR_RESET}" >&2
+          fi
+          remote_fail_count=$((remote_fail_count + 1))
         fi
-        remote_fail_count=$((remote_fail_count + 1))
-      fi
+      done
     done
   fi
 
