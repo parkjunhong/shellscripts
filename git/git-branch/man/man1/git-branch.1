@@ -1,4 +1,4 @@
-.TH GIT-BRANCH 1 "2026-11-30" "git-branch 2026.11.30.1" "User Commands"
+.TH GIT-BRANCH 1 "2026-12-03" "git-branch 2026.12.03.1" "User Commands"
 .SH NAME
 git-branch \- Manage Git branch lifecycles (batch deletion and single addition)
 
@@ -41,7 +41,7 @@ Git 저장소에서 로컬 및 원격(\fIorigin\fR) 브랜치를 일괄 삭제(\
 .SH SUBCOMMANDS
 .TP
 .B delete
-로컬 및 원격에 존재하는 브랜치를 직접 지정하거나 패턴/머지 조건에 따라 일괄 삭제합니다.
+로컬 및 원격에 존재하는 브랜치를 직접 지정하거나 패턴/머지 조건에 따라 조회한 뒤, 번호 기반 대화형 선택(\fI1,3,5\fR, \fI1-3\fR, \fIall\fR)으로 일괄 삭제합니다. 원격 저장소가 2개 이상인 경우 원격 저장소별로 구분하여 제시합니다.
 .TP
 .B add
 단일 신규 브랜치를 안전하게 생성하고 원격 저장소에 자동으로 푸시 및 업스트림 트래킹을 구성합니다. (동시 다중 생성 불가, 1개 브랜치 전용)
