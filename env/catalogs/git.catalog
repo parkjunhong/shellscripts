@@ -22,7 +22,6 @@ INSTALL_PACKAGES=git
 # ==============================================================================
 TOOLS=\
   git/git-branch, \
-  git/git-branch-cmd, \
   git/git-commit, \
   git/git-config, \
   git/git-ff-sync, \

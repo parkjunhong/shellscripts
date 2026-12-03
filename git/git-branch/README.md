@@ -34,6 +34,10 @@ git-branch [--all]
 git-branch <서브커맨드> [옵션...]
 git-branch delete [<브랜치명,...>] [--branch <브랜치명,...>] [--pattern <패턴>] [옵션...]
 git-branch add --branch <브랜치명> [--from <기준브랜치>] [옵션...]
+git-branch clone --from <기준브랜치> --branch <신규브랜치> [옵션...]
+git-branch find --branch <브랜치명,...> [옵션...]
+git-branch protect [--list | --add <브랜치명,...> | --remove <브랜치명,...>] [옵션...]
+git-branch default [--get | --set <브랜치명>] [옵션...]
 git-branch --help
 ```
 
@@ -49,8 +53,12 @@ git-branch --help
 ### 서브커맨드
 | 서브커맨드 | 설명 |
 | :--- | :--- |
-| **`delete`** | 로컬 및 원격 브랜치를 직접 지정하거나 패턴/머지 조건에 따라 일괄 삭제합니다. |
+| **`delete`** | 로컬 및 원격 브랜치를 직접 지정하거나 패턴/머지 조건에 따라 일괄 삭제합니다 (`--dir` 다중 저장소 지원). |
 | **`add`** | 신규 브랜치를 단일 생성하고 원격 저장소에 자동으로 푸시합니다. |
+| **`clone`** | 기준 브랜치 최신화 후 신규 브랜치로 복제·푸시하며 선택적으로 기준 브랜치를 삭제합니다 (`--dir` 다중 저장소 지원). |
+| **`find`** | 지정 브랜치의 로컬/원격 존재 여부를 검색합니다 (`--dir` 다중 저장소 지원). |
+| **`protect`** | GitHub/GitLab API로 원격 보호 브랜치 목록 조회(`--list`), 설정(`--add`), 해제(`--remove`)를 수행합니다 (`--dir` 다중 저장소 지원). |
+| **`default`** | GitHub/GitLab API로 원격 기본 브랜치를 조회(`--get`)하거나 변경(`--set`)합니다 (`--dir` 다중 저장소 지원). |
 
 ---
 
