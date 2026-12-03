@@ -10,7 +10,7 @@
 #   2. 시스템 전역: utils/scriptctl/scriptctl install --script ./git-branch --target global
 # ==============================================================================
 
-readonly SCRIPT_FILE_VERSION="2026.12.03.1"
+readonly SCRIPT_FILE_VERSION="2026.12.03.2"
 
 set -Eeuo pipefail
 
