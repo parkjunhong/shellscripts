@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/git-ff-sync.completion' into ~/.bashrc or ~/.bash_profile for personal usage.
 #   2. copy to /etc/bash_completion.d/ for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.11.11.1"
+# readonly SCRIPT_FILE_VERSION="2026.12.03.1"
 
 _git_ff_sync_completion() {
   local cur prev opts remotes branches

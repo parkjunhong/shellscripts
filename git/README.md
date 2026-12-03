@@ -11,7 +11,8 @@ Git 저장소 초기화, 브랜치 제어(GitHub/GitLab API 연동), 커밋 및 
 ```
 shellscripts/git/
 ├── README.md                      # [현재 문서] Git 도구 모음 통합 색인 및 안내
-├── git-branch/                    # 로컬/원격 브랜치 통합 관리(삭제·추가·복제·검색·보호/기본 브랜치 API)
+├── gitctl/                        # [통합 코어] Python 3 기반 Git 라이프사이클·API·다중 저장소 제어 컨트롤러
+├── git-branch/                    # 로컬/원격 브랜치 통합 관리(gitctl branch 래퍼)
 ├── git-commit/                    # 커밋+푸시, 취소, 언스테이징, 롤백 통합 관리
 ├── git-config/                    # Git 로컬 사용자 이름 및 이메일 설정
 ├── git-ff-sync/                   # Fast-Forward 전용 안전 원격 브랜치 선형 동기화
@@ -37,6 +38,7 @@ shellscripts/git/
 ### 1. 🌿 브랜치 및 저장소 라이프사이클 (Branch & Repository)
 | 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
 | :--- | :--- | :--- | :---: | :---: |
+| **gitctl** | [`gitctl/`](gitctl/gitctl) | Git 브랜치·커밋·병합·동기화·PR/MR·태그·다중 저장소 통합 제어 코어 CLI | ✅ 지원 | [상세보기](gitctl/README.md) |
 | **git-init** | [`git-init/`](git-init/git-init) | 기존 폴더를 Git 초기화하고 원격 브랜치 연결 후 신규 또는 히스토리 병합 푸시 | ✅ 지원 | [상세보기](git-init/README.md) |
 | **git-branch** | [`git-branch/`](git-branch/git-branch) | 브랜치 삭제(`delete`)·생성(`add`)·복제(`clone`)·검색(`find`) 및 GitHub/GitLab 보호/기본 브랜치 제어(`protect`, `default`) | ✅ 지원 | [상세보기](git-branch/README.md) |
 | **git-merge** | [`git-merge/`](git-merge/git-merge) | 타겟 브랜치로 최신화(Pull) &rarr; 병합(Merge) &rarr; 반영(Push) &rarr; 복귀(Checkout) 자동화 | ✅ 지원 | [상세보기](git-merge/README.md) |
