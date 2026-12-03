@@ -11,8 +11,7 @@ Git 저장소 초기화, 브랜치 제어(GitHub/GitLab API 연동), 커밋 및 
 ```
 shellscripts/git/
 ├── README.md                      # [현재 문서] Git 도구 모음 통합 색인 및 안내
-├── git-branch/                    # 로컬 및 원격 브랜치 일괄 삭제 및 안전 추가
-├── git-branch-cmd/                # 다중 저장소 브랜치 제어 및 GitHub/GitLab API 연동
+├── git-branch/                    # 로컬/원격 브랜치 통합 관리(삭제·추가·복제·검색·보호/기본 브랜치 API)
 ├── git-commit/                    # 커밋+푸시, 취소, 언스테이징, 롤백 통합 관리
 ├── git-config/                    # Git 로컬 사용자 이름 및 이메일 설정
 ├── git-ff-sync/                   # Fast-Forward 전용 안전 원격 브랜치 선형 동기화
@@ -39,8 +38,7 @@ shellscripts/git/
 | 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
 | :--- | :--- | :--- | :---: | :---: |
 | **git-init** | [`git-init/`](git-init/git-init) | 기존 폴더를 Git 초기화하고 원격 브랜치 연결 후 신규 또는 히스토리 병합 푸시 | ✅ 지원 | [상세보기](git-init/README.md) |
-| **git-branch** | [`git-branch/`](git-branch/git-branch) | 로컬 및 원격 브랜치 일괄 삭제(delete) 및 신규 단일 브랜치 안전 추가(add) | ✅ 지원 | [상세보기](git-branch/README.md) |
-| **git-branch-cmd** | [`git-branch-cmd/`](git-branch-cmd/git-branch-cmd) | 다중 저장소 브랜치 복제·삭제·검색 및 GitHub(`gh`)/GitLab(`glab`) 보호 브랜치 설정 | ✅ 지원 | [상세보기](git-branch-cmd/README.md) |
+| **git-branch** | [`git-branch/`](git-branch/git-branch) | 브랜치 삭제(`delete`)·생성(`add`)·복제(`clone`)·검색(`find`) 및 GitHub/GitLab 보호/기본 브랜치 제어(`protect`, `default`) | ✅ 지원 | [상세보기](git-branch/README.md) |
 | **git-merge** | [`git-merge/`](git-merge/git-merge) | 타겟 브랜치로 최신화(Pull) &rarr; 병합(Merge) &rarr; 반영(Push) &rarr; 복귀(Checkout) 자동화 | ✅ 지원 | [상세보기](git-merge/README.md) |
 | **git-ff-sync** | [`git-ff-sync/`](git-ff-sync/git-ff-sync) | 원격 소스 브랜치를 대상 브랜치로 Fast-Forward 전진 병합 및 푸시 선형 동기화 | ✅ 지원 | [상세보기](git-ff-sync/README.md) |
 | **git-mrq** | [`git-mrq/`](git-mrq/git-mrq) | 플랫폼별 CLI(gh/glab/git)를 활용한 원격 Merge/Pull Request 생성 및 푸시 | ✅ 지원 | [상세보기](git-mrq/README.md) |
@@ -96,7 +94,7 @@ sciectl install --catalog git --target local
 
 # 2. 개별 도구 설치 (개인 환경 ~/.local/bin, 사용자 자동완성 등록)
 sciectl install --tool git/git-branch --target local
-sciectl install --tool git/git-branch-cmd --target local
+sciectl install --tool git/git-branch --target local
 sciectl install --tool git/git-commit --target local
 sciectl install --tool git/git-config --target local
 sciectl install --tool git/git-ff-sync --target local
@@ -116,7 +114,7 @@ sciectl install --tool git/git-tags --target local
 
 # 3. 개별 도구 설치 (시스템 전역 /usr/local/bin, /usr/share/bash-completion/completions/ 등록)
 sciectl install --tool git/git-branch --target global
-sciectl install --tool git/git-branch-cmd --target global
+sciectl install --tool git/git-branch --target global
 sciectl install --tool git/git-commit --target global
 sciectl install --tool git/git-config --target global
 sciectl install --tool git/git-ff-sync --target global
