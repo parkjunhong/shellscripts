@@ -27,8 +27,9 @@ import sys
 import threading
 import time
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
+import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.03.2"
+SCRIPT_FILE_VERSION = "2026.12.03.3"
 
 UNIT_FACTORS: Dict[str, int] = {
     "B": 1,
@@ -66,15 +67,37 @@ class ScanStats:
     skipped_errors: int = 0
 
 
-def truncate_path_for_width(path: str, max_width: int) -> str:
-    """터미널 한 줄 너비를 넘지 않도록 긴 경로의 앞부분을 '...'로 줄입니다."""
+def char_display_width(ch: str) -> int:
+    """단일 문자의 터미널 표시 폭(0, 1, 2)을 반환합니다."""
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def get_display_width(text: str) -> int:
+    """문자열의 실제 터미널 표시 폭을 계산합니다."""
+    return sum(char_display_width(ch) for ch in text)
+
+
+def truncate_to_display_width(path: str, max_width: int) -> str:
+    """터미널 표시 폭을 넘지 않도록 긴 경로의 앞부분을 '...'로 줄입니다."""
     if max_width <= 0:
         return ""
-    if len(path) <= max_width:
+    if get_display_width(path) <= max_width:
         return path
     if max_width <= 3:
         return "." * max_width
-    return "..." + path[-(max_width - 3) :]
+
+    target_width = max_width - 3
+    kept_chars: List[str] = []
+    acc_width = 0
+    for ch in reversed(path):
+        w = char_display_width(ch)
+        if acc_width + w > target_width:
+            break
+        kept_chars.append(ch)
+        acc_width += w
+    return "..." + "".join(reversed(kept_chars))
 
 
 class StepSpinner:
@@ -112,20 +135,28 @@ class StepSpinner:
             elapsed = int(time.monotonic() - self._start_ts)
             frame = self.FRAMES[idx % len(self.FRAMES)]
             term_cols = shutil.get_terminal_size(fallback=(80, 24)).columns
+            safe_cols = max(20, term_cols - 2)
             prefix_plain = f"  {frame} {self._label} ({elapsed}s)"
+            prefix_width = get_display_width(prefix_plain)
             detail = self._detail
-            if detail and term_cols > len(prefix_plain) + 6:
-                avail = term_cols - len(prefix_plain) - 4
-                short_detail = truncate_path_for_width(detail, avail)
+
+            if detail and safe_cols > prefix_width + 6:
+                avail = safe_cols - prefix_width - 3
+                short_detail = truncate_to_display_width(detail, avail)
                 line = (
                     f"\r\033[K  \033[36m{frame}\033[0m {self._label} "
                     f"\033[2m({elapsed}s) - {short_detail}\033[0m"
                 )
             else:
-                line = (
-                    f"\r\033[K  \033[36m{frame}\033[0m {self._label}: "
-                    f"\033[2m진행 중... ({elapsed}s)\033[0m"
-                )
+                idle_plain = f"  {frame} {self._label} ({elapsed}s)"
+                if get_display_width(idle_plain) > safe_cols:
+                    short_idle = truncate_to_display_width(idle_plain, safe_cols)
+                    line = f"\r\033[K{short_idle}"
+                else:
+                    line = (
+                        f"\r\033[K  \033[36m{frame}\033[0m {self._label}: "
+                        f"\033[2m진행 중... ({elapsed}s)\033[0m"
+                    )
             sys.stderr.write(line)
             sys.stderr.flush()
             idx += 1
@@ -392,7 +423,13 @@ def resolve_pager_command() -> Optional[List[str]]:
         except ValueError:
             pass
     if shutil.which("less"):
-        return ["less", "-R"]
+        return [
+            "less",
+            "-R",
+            "-X",
+            "-P",
+            "[종료 q | 이동 Space/b/방향키 | 전체출력 --no-pager]",
+        ]
     if shutil.which("more"):
         return ["more"]
     return None
@@ -405,7 +442,7 @@ def emit_output(output_text: str, no_pager: bool) -> None:
         cols = max(1, term_size.columns)
         term_lines = max(1, term_size.lines)
         lines = output_text.splitlines()
-        visual_lines = sum(max(1, (len(line) + cols - 1) // cols) for line in lines)
+        visual_lines = sum(max(1, (get_display_width(line) + cols - 1) // cols) for line in lines)
 
         if visual_lines >= term_lines:
             pager_cmd = resolve_pager_command()
