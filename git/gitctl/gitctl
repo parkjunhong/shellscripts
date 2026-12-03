@@ -1,0 +1,3151 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : Git 통합 제어 및 자동화 CLI 도구 (gitctl)
+# @description  : Git 브랜치·커밋·병합·동기화·PR/MR·태그 및 다중 저장소 일괄 제어 통합 CLI
+# @license      : Apache License 2.0
+# @since        : 2026-12-03
+# @desc         : support Python 3.8+, Linux, macOS
+# @installation : sciectl install --tool git/gitctl --target local
+# ==============================================================================
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import fnmatch
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from typing import Callable, Dict, List, Optional, Sequence, Set, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SCRIPT_FILE_VERSION = "2026.12.03.1"
+SEPARATOR_LINE = "=" * 86
+SUB_SEPARATOR_LINE = "-" * 86
+GITHUB_API_VERSION = "2022-11-28"
+
+
+# ==============================================================================
+# [Core: UI / Colors / Spinner]
+# ==============================================================================
+
+class Colors:
+    """터미널 TTY 연결 여부에 따라 ANSI 컬러 코드를 제공합니다."""
+
+    def __init__(self, enabled: Optional[bool] = None) -> None:
+        is_tty = sys.stdout.isatty() if enabled is None else enabled
+        self.reset = "\033[0m" if is_tty else ""
+        self.bold = "\033[1m" if is_tty else ""
+        self.green = "\033[32m" if is_tty else ""
+        self.yellow = "\033[33m" if is_tty else ""
+        self.red = "\033[31m" if is_tty else ""
+        self.cyan = "\033[36m" if is_tty else ""
+        self.gray = "\033[90m" if is_tty else ""
+
+
+CLR = Colors()
+
+
+class StepSpinner:
+    """장시간 작업 및 원격 API 호출 시 stderr TTY에 진행 스피너를 표시합니다."""
+
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled and sys.stderr.isatty()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._label = ""
+        self._start_ts = 0.0
+
+    def start(self, label: str) -> None:
+        self.stop_line(clear_only=True)
+        self._label = label
+        self._start_ts = time.monotonic()
+        if not self.enabled:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+
+    def _spin(self) -> None:
+        idx = 0
+        while not self._stop_event.is_set():
+            elapsed = int(time.monotonic() - self._start_ts)
+            frame = self.FRAMES[idx % len(self.FRAMES)]
+            sys.stderr.write(
+                f"\r\033[K  \033[36m{frame}\033[0m {self._label}: \033[2m진행 중... ({elapsed}s)\033[0m"
+            )
+            sys.stderr.flush()
+            idx += 1
+            self._stop_event.wait(0.15)
+
+    def stop(self, result_text: str = "완료") -> None:
+        self.stop_line(clear_only=False, result_text=result_text)
+
+    def stop_line(self, clear_only: bool = False, result_text: str = "완료") -> None:
+        if self._thread is not None:
+            self._stop_event.set()
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if not self.enabled:
+            return
+        if clear_only:
+            sys.stderr.write("\r\033[K")
+            sys.stderr.flush()
+            return
+        elapsed = int(time.monotonic() - self._start_ts)
+        sys.stderr.write(f"\r\033[K  ✓ {self._label}: {result_text} ({elapsed}s)\n")
+        sys.stderr.flush()
+
+
+SPINNER = StepSpinner()
+
+
+def _handle_signal(signum: int, _frame: object) -> None:
+    """SIGINT/SIGTERM 수신 시 스피너를 안전 종료하고 종료합니다."""
+    SPINNER.stop_line(clear_only=True)
+    sys.exit(128 + signum)
+
+
+signal.signal(signal.SIGINT, _handle_signal)
+signal.signal(signal.SIGTERM, _handle_signal)
+
+
+# ==============================================================================
+# [Core: Security / Environment / Git Low-Level Helpers]
+# ==============================================================================
+
+def reject_external_sudo() -> None:
+    """root 또는 sudo 권한으로 직접 실행되는 것을 차단합니다."""
+    euid = os.geteuid() if hasattr(os, "geteuid") else 1000
+    if euid == 0 or os.environ.get("SUDO_USER") or os.environ.get("SUDO_UID"):
+        print(
+            f"{CLR.red}🚫 보안 정책 위반: 'gitctl' 스크립트 자체를 sudo 또는 root 권한으로 직접 실행할 수 없습니다.{CLR_RESET_SAFE()}",
+            file=sys.stderr,
+        )
+        print(
+            f"{CLR.red}   Git 명령어는 일반 사용자 권한으로 안전하게 실행되어야 합니다.{CLR_RESET_SAFE()}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def CLR_RESET_SAFE() -> str:
+    return CLR.reset
+
+
+def eprint(msg: str) -> None:
+    """표준 에러로 메시지를 출력합니다."""
+    print(msg, file=sys.stderr)
+
+
+def run_cmd(
+    cmd: Sequence[str],
+    cwd: Optional[str] = None,
+    capture: bool = True,
+    input_text: Optional[str] = None,
+    env: Optional[Dict[str, str]] = None,
+    timeout: Optional[int] = None,
+) -> subprocess.CompletedProcess:
+    """외부 명령을 shell=False로 안전하게 실행합니다."""
+    run_env = os.environ.copy()
+    if env:
+        run_env.update(env)
+    return subprocess.run(
+        list(cmd),
+        cwd=cwd,
+        shell=False,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.PIPE if capture else None,
+        input=input_text,
+        text=True,
+        env=run_env,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def run_git(
+    args: Sequence[str],
+    cwd: Optional[str] = None,
+    capture: bool = True,
+    input_text: Optional[str] = None,
+) -> subprocess.CompletedProcess:
+    """Git 명령을 안전하게 실행합니다."""
+    return run_cmd(["git", *args], cwd=cwd, capture=capture, input_text=input_text)
+
+
+def check_git_repository(cwd: Optional[str] = None) -> None:
+    """현재 디렉토리가 Git 작업 저장소인지 검증합니다."""
+    res = run_git(["rev-parse", "--is-inside-work-tree"], cwd=cwd)
+    if res.returncode != 0:
+        eprint(f"{CLR.red}❌ 오류: 현재 디렉토리는 Git 작업 저장소가 아닙니다.{CLR.reset}")
+        sys.exit(1)
+
+
+def is_invoked_by_watch() -> bool:
+    """조상 프로세스 중 'watch' 명령어가 존재하는지 판별합니다."""
+    pid = os.getpid()
+    for _ in range(6):
+        if pid <= 1:
+            break
+        comm = ""
+        ppid = 0
+        proc_comm = Path(f"/proc/{pid}/comm")
+        proc_stat = Path(f"/proc/{pid}/stat")
+        if proc_comm.is_file():
+            try:
+                comm = proc_comm.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                comm = ""
+        else:
+            r = run_cmd(["ps", "-o", "comm=", "-p", str(pid)])
+            comm = r.stdout.strip() if r.returncode == 0 else ""
+
+        if comm == "watch":
+            return True
+
+        if proc_stat.is_file():
+            try:
+                stat_line = proc_stat.read_text(encoding="utf-8", errors="replace").strip()
+                after_comm = stat_line.rsplit(") ", 1)[-1]
+                parts = after_comm.split()
+                if len(parts) >= 2:
+                    ppid = int(parts[1])
+            except (OSError, ValueError):
+                ppid = 0
+        else:
+            r = run_cmd(["ps", "-o", "ppid=", "-p", str(pid)])
+            try:
+                ppid = int(r.stdout.strip()) if r.returncode == 0 else 0
+            except ValueError:
+                ppid = 0
+        pid = ppid
+    return False
+
+
+def split_csv(csv_str: str) -> List[str]:
+    """콤마 구분 문자열을 공백 제거 후 리스트로 변환합니다."""
+    return [item.strip() for item in csv_str.split(",") if item.strip()]
+
+
+def collect_target_repos(dir_csv: str) -> List[str]:
+    """지정된 디렉토리 목록에서 하위 Git 저장소 경로를 수집합니다."""
+    if not dir_csv:
+        return [os.path.abspath(".")]
+
+    seen: Set[str] = set()
+    repos: List[str] = []
+    for raw_dir in split_csv(dir_csv):
+        path = Path(raw_dir).expanduser()
+        if not path.is_dir():
+            eprint(f"{CLR.red}❌ 오류: 유효한 디렉토리가 아닙니다: '{raw_dir}'{CLR.reset}")
+            sys.exit(1)
+        abs_path = path.resolve()
+        if (abs_path / ".git").is_dir():
+            key = str(abs_path)
+            if key not in seen:
+                seen.add(key)
+                repos.append(key)
+        else:
+            found: List[Path] = []
+            for root, dirs, _files in os.walk(abs_path):
+                if ".git" in dirs:
+                    found.append(Path(root))
+                    dirs.remove(".git")
+            for repo_root in sorted(found):
+                key = str(repo_root)
+                if key not in seen:
+                    seen.add(key)
+                    repos.append(key)
+
+    if not repos:
+        print(f"{CLR.yellow}ℹ️  지정된 경로에서 Git 저장소를 찾지 못했습니다: {dir_csv}{CLR.reset}")
+        sys.exit(0)
+    return repos
+
+
+def get_repo_display_name(repo_path: str, remote_name: str = "origin") -> str:
+    """저장소 표시 이름(원격 저장소명 우선, 없을 시 디렉토리명)을 반환합니다."""
+    res = run_git(["remote", "get-url", remote_name], cwd=repo_path)
+    if res.returncode == 0 and res.stdout.strip():
+        name = os.path.basename(res.stdout.strip())
+        return name[:-4] if name.endswith(".git") else name
+    return Path(repo_path).resolve().name
+
+
+def parse_remote_repo_info(remote_url: str) -> Optional[Tuple[str, str]]:
+    """원격 URL에서 (host, owner/repo) 튜플을 추출합니다."""
+    host = ""
+    repo_path = ""
+    m = re.match(r"^https?://(?:[^/@]+@)?([^/:]+)(?::[0-9]+)?/(.+)$", remote_url)
+    if m:
+        host, repo_path = m.group(1), m.group(2)
+    else:
+        m = re.match(r"^ssh://(?:[^/@]+@)?([^/:]+)(?::[0-9]+)?/(.+)$", remote_url)
+        if m:
+            host, repo_path = m.group(1), m.group(2)
+        else:
+            m = re.match(r"^(?:[^/@]+@)?([^:]+):(.+)$", remote_url)
+            if m:
+                host, repo_path = m.group(1), m.group(2)
+            else:
+                return None
+
+    if repo_path.endswith(".git"):
+        repo_path = repo_path[:-4]
+    repo_path = repo_path.strip("/")
+    if not host or not repo_path:
+        return None
+    return host, repo_path
+
+
+def get_default_branch(cwd: Optional[str] = None) -> str:
+    """로컬 저장소의 대표 기본 브랜치를 판별합니다."""
+    for candidate in ("develop", "main", "master"):
+        if run_git(["rev-parse", "--verify", f"refs/heads/{candidate}"], cwd=cwd).returncode == 0:
+            return candidate
+    res = run_git(["for-each-ref", "--format=%(refname:short)", "refs/heads/"], cwd=cwd)
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            if line.strip():
+                return line.strip()
+    return "develop"
+
+
+def resolve_switch_branch(excluded: Sequence[str], cwd: Optional[str] = None) -> Optional[str]:
+    """삭제 대상에서 제외된 안전한 전환 브랜치를 탐색합니다."""
+    excluded_set = set(excluded)
+    for candidate in ("develop", "main", "master"):
+        if candidate not in excluded_set:
+            if run_git(["rev-parse", "--verify", f"refs/heads/{candidate}"], cwd=cwd).returncode == 0:
+                return candidate
+    res = run_git(["for-each-ref", "--format=%(refname:short)", "refs/heads/"], cwd=cwd)
+    if res.returncode == 0:
+        for line in res.stdout.splitlines():
+            lb = line.strip()
+            if lb and lb not in excluded_set:
+                return lb
+    return None
+
+
+def parse_selection_indices(raw_input: str, max_idx: int) -> Tuple[int, List[int]]:
+    """사용자 번호 선택 문자열('1,3,5', '1-3', 'all')을 파싱합니다.
+
+    Returns:
+        (status_code, indices) where status_code: 0=성공, 1=잘못된 입력, 2=취소
+    """
+    trimmed = raw_input.strip()
+    if not trimmed:
+        return 2, []
+    lower = trimmed.lower()
+    if lower in ("n", "no", "q", "quit"):
+        return 2, []
+    if lower in ("all", "a"):
+        return 0, list(range(max_idx))
+
+    seen: Set[int] = set()
+    indices: List[int] = []
+    for token in trimmed.replace(",", " ").split():
+        m = re.match(r"^([0-9]+)-([0-9]+)$", token)
+        if m:
+            start, end = int(m.group(1)), int(m.group(2))
+            if start < 1 or end < 1 or start > max_idx or end > max_idx or start > end:
+                return 1, []
+            for num in range(start, end + 1):
+                if (num - 1) not in seen:
+                    seen.add(num - 1)
+                    indices.append(num - 1)
+        elif re.match(r"^[0-9]+$", token):
+            num = int(token)
+            if num < 1 or num > max_idx:
+                return 1, []
+            if (num - 1) not in seen:
+                seen.add(num - 1)
+                indices.append(num - 1)
+        else:
+            return 1, []
+
+    if not indices:
+        return 1, []
+    return 0, indices
+
+
+# ==============================================================================
+# [Core: Provider Auth & API Client (GitHub / GitLab)]
+# ==============================================================================
+
+@dataclass
+class RemoteProtectionInfo:
+    patterns: List[str] = field(default_factory=list)
+    source: str = "none"
+    note: str = ""
+
+
+class ProviderClient:
+    """GitHub / GitLab API 인증 및 원격 저장소 제어를 담당합니다."""
+
+    def __init__(self) -> None:
+        self.domain_pat_map: Dict[str, str] = {}
+        self.resolved_pat: str = ""
+
+    @staticmethod
+    def _sanitize_env_key(value: str) -> str:
+        return re.sub(r"[^A-Z0-9]", "_", value.upper())
+
+    def detect_provider(self, remote_name: str = "origin", cwd: Optional[str] = None) -> Optional[Tuple[str, str, str]]:
+        """현재 저장소의 (provider, host, remote_url)을 판별합니다."""
+        res = run_git(["remote", "get-url", remote_name], cwd=cwd)
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        remote_url = res.stdout.strip()
+        info = parse_remote_repo_info(remote_url)
+        if not info:
+            return None
+        host, _ = info
+        if "github" in host:
+            return "github", host, remote_url
+        if "gitlab" in host:
+            return "gitlab", host, remote_url
+        return None
+
+    def ensure_pat_for_domain(self, domain: str, remote_url: str) -> bool:
+        """도메인별 PAT 환경변수를 조회하거나 대화형 입력을 받습니다."""
+        domain_upper = self._sanitize_env_key(domain)
+        env_var_name = f"PAT_{domain_upper}"
+        display_target = domain
+
+        if "github.com" in domain:
+            info = parse_remote_repo_info(remote_url)
+            account_name = info[1].split("/", 1)[0] if info else ""
+            account_upper = self._sanitize_env_key(account_name) if account_name else ""
+            if account_upper:
+                check_org = f"PAT_{domain_upper}_ORG_{account_upper}"
+                check_usr = f"PAT_{domain_upper}_USER_{account_upper}"
+                if self.domain_pat_map.get(check_org) or os.environ.get(check_org):
+                    env_var_name = check_org
+                    display_target = f"{domain} - 조직: {account_name}"
+                elif self.domain_pat_map.get(check_usr) or os.environ.get(check_usr):
+                    env_var_name = check_usr
+                    display_target = f"{domain} - 개인: {account_name}"
+                else:
+                    acct_type = self._fetch_github_account_type(account_name)
+                    if acct_type == "Organization":
+                        env_var_name = check_org
+                        display_target = f"{domain} - 조직: {account_name}"
+                    else:
+                        env_var_name = check_usr
+                        display_target = f"{domain} - 개인: {account_name}"
+
+        if env_var_name in self.domain_pat_map and self.domain_pat_map[env_var_name]:
+            self.resolved_pat = self.domain_pat_map[env_var_name]
+            return True
+        if os.environ.get(env_var_name):
+            self.domain_pat_map[env_var_name] = os.environ[env_var_name]
+            self.resolved_pat = os.environ[env_var_name]
+            return True
+
+        eprint(f"{CLR.yellow}🔒 [인증] CLI 인증이 확인되지 않아 PAT 입력이 필요합니다 ({display_target}).{CLR.reset}")
+        try:
+            user_pat = getpass.getpass("👉 Personal Access Token 입력: ")
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if not user_pat:
+            return False
+
+        os.environ[env_var_name] = user_pat
+        self.domain_pat_map[env_var_name] = user_pat
+        self.resolved_pat = user_pat
+        return True
+
+    @staticmethod
+    def _fetch_github_account_type(account_name: str) -> str:
+        try:
+            req = urllib.request.Request(
+                f"https://api.github.com/users/{urllib.parse.quote(account_name)}",
+                headers={"User-Agent": "gitctl"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return str(payload.get("type", ""))
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            return ""
+
+    def ensure_provider_auth(self, provider: str, host: str, remote_url: str) -> bool:
+        """Provider별 CLI 설치 및 인증을 준비합니다."""
+        if provider == "github":
+            if not shutil.which("gh"):
+                eprint(f"{CLR.red}❌ 오류: 'gh' CLI가 설치되어 있지 않습니다.{CLR.reset}")
+                return False
+            os.environ["GH_HOST"] = host
+            if run_cmd(["gh", "auth", "status"], env={"GH_HOST": host}).returncode == 0:
+                return True
+            if self.ensure_pat_for_domain(host, remote_url):
+                os.environ["GITHUB_TOKEN"] = self.resolved_pat
+                return True
+            eprint(f"{CLR.red}❌ 오류: GitHub 인증에 실패했습니다. ('gh auth login' 또는 PAT 설정 필요){CLR.reset}")
+            return False
+
+        if provider == "gitlab":
+            if not shutil.which("glab"):
+                eprint(f"{CLR.red}❌ 오류: 'glab' CLI가 설치되어 있지 않습니다.{CLR.reset}")
+                return False
+            os.environ["GITLAB_HOST"] = host
+            if run_cmd(["glab", "auth", "status"], env={"GITLAB_HOST": host}).returncode == 0:
+                return True
+            if self.ensure_pat_for_domain(host, remote_url):
+                os.environ["GITLAB_TOKEN"] = self.resolved_pat
+                return True
+            eprint(f"{CLR.red}❌ 오류: GitLab 인증에 실패했습니다. ('glab auth login' 또는 PAT 설정 필요){CLR.reset}")
+            return False
+
+        return False
+
+    def fetch_remote_protected_branches(
+        self,
+        remote_name: str,
+        scope: str = "both",
+        cwd: Optional[str] = None,
+    ) -> RemoteProtectionInfo:
+        """지정 원격 저장소의 보호 브랜치 설정을 조회합니다."""
+        if scope == "local":
+            return RemoteProtectionInfo(source="local-only")
+
+        url_res = run_git(["remote", "get-url", remote_name], cwd=cwd)
+        remote_url = url_res.stdout.strip() if url_res.returncode == 0 else ""
+        if not remote_url:
+            return RemoteProtectionInfo(
+                source="unavailable",
+                note=f"원격 저장소 '{remote_name}' URL을 찾을 수 없음",
+            )
+
+        info = parse_remote_repo_info(remote_url)
+        if not info:
+            return RemoteProtectionInfo(source="unsupported", note="원격 URL 형식 미지원")
+
+        repo_host, repo_path = info
+        if "github" in repo_host:
+            if not shutil.which("gh"):
+                return RemoteProtectionInfo(source="unavailable", note="'gh' CLI 미설치")
+            if run_cmd(["gh", "auth", "status"], env={"GH_HOST": repo_host}).returncode != 0:
+                return RemoteProtectionInfo(source="unavailable", note="'gh' CLI 미인증")
+
+            SPINNER.start(f"원격 보호 브랜치 설정 조회 중 ({remote_name} / GitHub: {repo_path})")
+            res = run_cmd(
+                ["gh", "api", f"repos/{repo_path}/branches?protected=true&per_page=100", "--paginate", "--jq", ".[].name"],
+                env={"GH_HOST": repo_host},
+            )
+            if res.returncode == 0:
+                patterns = [line.strip() for line in res.stdout.splitlines() if line.strip()]
+                SPINNER.stop(f"원격 보호 브랜치 {len(patterns)}개 확인")
+                return RemoteProtectionInfo(patterns=patterns, source="github")
+            SPINNER.stop("조회 실패 (삭제 시 원격 서버 정책에 따름)")
+            return RemoteProtectionInfo(source="unavailable", note="GitHub API 조회 실패")
+
+        if "gitlab" in repo_host:
+            if not shutil.which("glab"):
+                return RemoteProtectionInfo(source="unavailable", note="'glab' CLI 미설치")
+            if run_cmd(["glab", "auth", "status"], env={"GITLAB_HOST": repo_host}).returncode != 0:
+                return RemoteProtectionInfo(source="unavailable", note="'glab' CLI 미인증")
+
+            encoded_path = urllib.parse.quote(repo_path, safe="")
+            SPINNER.start(f"원격 보호 브랜치 설정 조회 중 ({remote_name} / GitLab: {repo_path})")
+            res = run_cmd(
+                ["glab", "api", f"projects/{encoded_path}/protected_branches?per_page=100"],
+                env={"GITLAB_HOST": repo_host},
+            )
+            if res.returncode == 0:
+                patterns: List[str] = []
+                try:
+                    data = json.loads(res.stdout or "[]")
+                    if isinstance(data, list):
+                        patterns = [str(item["name"]) for item in data if isinstance(item, dict) and item.get("name")]
+                except json.JSONDecodeError:
+                    patterns = re.findall(r'"name":"([^"]+)"', res.stdout or "")
+                SPINNER.stop(f"원격 보호 브랜치 {len(patterns)}개 확인")
+                return RemoteProtectionInfo(patterns=patterns, source="gitlab")
+            SPINNER.stop("조회 실패 (삭제 시 원격 서버 정책에 따름)")
+            return RemoteProtectionInfo(source="unavailable", note="GitLab API 조회 실패")
+
+        return RemoteProtectionInfo(source="unsupported", note=f"지원되지 않는 원격 호스트({repo_host})")
+
+    @staticmethod
+    def _github_repo(remote_name: str, cwd: Optional[str] = None) -> str:
+        res = run_git(["remote", "get-url", remote_name], cwd=cwd)
+        if res.returncode == 0 and res.stdout.strip():
+            info = parse_remote_repo_info(res.stdout.strip())
+            if info:
+                return info[1]
+        gh_res = run_cmd(["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], cwd=cwd)
+        return gh_res.stdout.strip() if gh_res.returncode == 0 else ""
+
+    @staticmethod
+    def _parse_github_error(raw_res: str) -> str:
+        err_msg = ""
+        if "Resource not accessible by personal access token" in raw_res:
+            err_msg = "토큰 권한 부족 (비공개 저장소의 경우 'Contents/Administration' 권한 확인 필요)"
+        elif "message" in raw_res:
+            m = re.search(r'"message":"([^"]*)"', raw_res)
+            if m:
+                err_msg = m.group(1)
+
+        if not err_msg or err_msg == "null":
+            m = re.search(r"(gh: .*)", raw_res)
+            err_msg = m.group(1) if m else raw_res
+
+        if "Upgrade to GitHub Pro" in err_msg or "Upgrade to GitHub Pro" in raw_res:
+            err_msg = "GitHub 무료 계정 제한 (비공개 저장소의 브랜치 보호 기능은 GitHub Pro 이상 필요)"
+
+        return re.sub(r"\s+", " ", err_msg).strip()
+
+    def api_dispatch(
+        self,
+        action: str,
+        provider: str,
+        branch: str = "",
+        remote_name: str = "origin",
+        cwd: Optional[str] = None,
+    ) -> Tuple[bool, str]:
+        """통합 API 디스패처. (ok, output_or_error)를 반환합니다."""
+        if provider == "github":
+            repo = self._github_repo(remote_name, cwd=cwd)
+            if not repo:
+                return False, "리포지토리 정보를 가져올 수 없습니다."
+            headers = ["-H", f"X-GitHub-Api-Version: {GITHUB_API_VERSION}"]
+
+            if action == "protect":
+                payload = json.dumps(
+                    {
+                        "required_status_checks": None,
+                        "enforce_admins": True,
+                        "required_pull_request_reviews": None,
+                        "restrictions": None,
+                        "allow_force_pushes": False,
+                        "allow_deletions": False,
+                    }
+                )
+                res = run_cmd(
+                    ["gh", "api", "--method", "PUT", *headers, f"repos/{repo}/branches/{branch}/protection", "--input", "-"],
+                    cwd=cwd,
+                    input_text=payload,
+                )
+                if res.returncode != 0:
+                    return False, self._parse_github_error(f"{res.stdout}\n{res.stderr}")
+                return True, ""
+
+            if action == "unprotect":
+                res = run_cmd(
+                    ["gh", "api", "--method", "DELETE", *headers, f"repos/{repo}/branches/{branch}/protection"],
+                    cwd=cwd,
+                )
+                combined = f"{res.stdout}\n{res.stderr}"
+                if res.returncode != 0 and "Not Found" not in combined:
+                    return False, self._parse_github_error(combined)
+                return True, ""
+
+            if action == "show_protected":
+                res = run_cmd(
+                    ["gh", "api", *headers, f"repos/{repo}/branches", "--jq", ".[] | select(.protected==true) | .name"],
+                    cwd=cwd,
+                )
+                if res.returncode == 0:
+                    return True, res.stdout.strip()
+                return False, self._parse_github_error(f"{res.stdout}\n{res.stderr}")
+
+            if action == "set_default":
+                res = run_cmd(
+                    ["gh", "api", "--method", "PATCH", *headers, f"repos/{repo}", "-f", f"default_branch={branch}"],
+                    cwd=cwd,
+                )
+                if res.returncode != 0:
+                    return False, self._parse_github_error(f"{res.stdout}\n{res.stderr}")
+                return True, ""
+
+            if action == "show_default":
+                res = run_cmd(
+                    ["gh", "api", *headers, f"repos/{repo}", "--jq", ".default_branch"],
+                    cwd=cwd,
+                )
+                if res.returncode == 0:
+                    return True, res.stdout.strip()
+                return False, self._parse_github_error(f"{res.stdout}\n{res.stderr}")
+
+        elif provider == "gitlab":
+            if action == "protect":
+                res = run_cmd(
+                    [
+                        "glab", "api", "--method", "POST", "projects/:fullpath/protected_branches",
+                        "-f", f"name={branch}", "-f", "push_access_level=0",
+                        "-f", "merge_access_level=40", "-f", "allow_force_push=false",
+                    ],
+                    cwd=cwd,
+                )
+                combined = f"{res.stdout}\n{res.stderr}"
+                if res.returncode != 0 and "409" not in combined:
+                    return False, combined.strip()
+                return True, ""
+
+            if action == "unprotect":
+                enc_branch = urllib.parse.quote(branch, safe="")
+                res = run_cmd(
+                    ["glab", "api", "--method", "DELETE", f"projects/:fullpath/protected_branches/{enc_branch}"],
+                    cwd=cwd,
+                )
+                combined = f"{res.stdout}\n{res.stderr}"
+                if res.returncode != 0 and "404" not in combined:
+                    return False, combined.strip()
+                return True, ""
+
+            if action == "show_protected":
+                res = run_cmd(["glab", "api", "projects/:fullpath/protected_branches"], cwd=cwd)
+                if res.returncode != 0:
+                    return False, f"{res.stdout}\n{res.stderr}".strip()
+                try:
+                    data = json.loads(res.stdout or "[]")
+                    names = [str(item["name"]) for item in data if isinstance(item, dict) and item.get("name")]
+                    return True, "\n".join(names)
+                except json.JSONDecodeError:
+                    names = re.findall(r'"name":"([^"]*)"', res.stdout or "")
+                    return True, "\n".join(names)
+
+            if action == "set_default":
+                res = run_cmd(
+                    ["glab", "api", "--method", "PUT", "projects/:fullpath", "-f", f"default_branch={branch}"],
+                    cwd=cwd,
+                )
+                if res.returncode != 0:
+                    return False, f"{res.stdout}\n{res.stderr}".strip()
+                return True, ""
+
+            if action == "show_default":
+                res = run_cmd(["glab", "api", "projects/:fullpath"], cwd=cwd)
+                if res.returncode != 0:
+                    return False, f"{res.stdout}\n{res.stderr}".strip()
+                try:
+                    data = json.loads(res.stdout or "{}")
+                    return True, str(data.get("default_branch", "") or "")
+                except json.JSONDecodeError:
+                    m = re.search(r'"default_branch":"([^"]*)"', res.stdout or "")
+                    return True, (m.group(1) if m else "")
+
+        return False, f"지원하지 않는 API 작업입니다 ({provider}/{action})"
+
+
+PROVIDER_CLIENT = ProviderClient()
+
+
+# ==============================================================================
+# [Domain: branch]
+# ==============================================================================
+
+def _is_protected_branch(branch: str, patterns: Sequence[str]) -> bool:
+    return any(fnmatch.fnmatchcase(branch, pat) for pat in patterns)
+
+
+def _print_remote_protection_summary(remote_name: str, prot_info: RemoteProtectionInfo, label: str) -> None:
+    if prot_info.source in ("github", "gitlab"):
+        if prot_info.patterns:
+            print(f"  {label}: {CLR.yellow}{' '.join(prot_info.patterns)}{CLR.reset} ({prot_info.source} API)")
+        else:
+            print(f"  {label}: {CLR.gray}없음 ({prot_info.source} API){CLR.reset}")
+    elif prot_info.source == "local-only":
+        print(f"  {label}: {CLR.gray}로컬 전용 삭제(--scope local)로 조회 생략{CLR.reset}")
+    else:
+        note = prot_info.note or "조회 불가"
+        print(f"  {label}: {CLR.gray}{note} (원격 서버 정책에 따름){CLR.reset}")
+
+
+@dataclass
+class DeleteItem:
+    branch: str
+    has_local: bool
+    remote: str
+    label: str
+    group: str
+
+
+def _branch_run_list(list_all: bool) -> int:
+    cmd_args = ["branch"]
+    if list_all:
+        cmd_args.append("-a")
+    if is_invoked_by_watch():
+        cmd_args.append("--color=always")
+    res = run_git(cmd_args, capture=False)
+    return res.returncode
+
+
+def _branch_delete_single_repo(
+    cwd: str,
+    branch_csv: str,
+    pattern: str,
+    merged: bool,
+    target: str,
+    scope: str,
+    remote_opt: str,
+    remote_explicit: bool,
+    force: bool,
+    dry_run: bool,
+) -> int:
+    cur_res = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd)
+    current_branch = cur_res.stdout.strip() if cur_res.returncode == 0 else ""
+    default_branch = get_default_branch(cwd=cwd)
+
+    opt_remote = remote_opt
+    target_remotes: List[str] = []
+    is_multi_remote = False
+
+    if remote_explicit:
+        target_remotes = [opt_remote]
+    else:
+        rm_res = run_git(["remote"], cwd=cwd)
+        all_remotes = [line.strip() for line in rm_res.stdout.splitlines() if line.strip()] if rm_res.returncode == 0 else []
+        if len(all_remotes) == 0:
+            target_remotes = []
+        elif len(all_remotes) == 1:
+            opt_remote = all_remotes[0]
+            target_remotes = [opt_remote]
+        else:
+            is_multi_remote = True
+            target_remotes = all_remotes
+
+    opt_target = target
+    if merged:
+        has_t_local = run_git(["rev-parse", "--verify", f"refs/heads/{opt_target}"], cwd=cwd).returncode == 0
+        has_t_remote = run_git(["rev-parse", "--verify", f"refs/remotes/{opt_remote}/{opt_target}"], cwd=cwd).returncode == 0
+        if not has_t_local and not has_t_remote:
+            has_m_local = run_git(["rev-parse", "--verify", "refs/heads/main"], cwd=cwd).returncode == 0
+            has_m_remote = run_git(["rev-parse", "--verify", f"refs/remotes/{opt_remote}/main"], cwd=cwd).returncode == 0
+            if has_m_local or has_m_remote:
+                opt_target = "main"
+
+    protection_map: Dict[str, RemoteProtectionInfo] = {}
+    if scope == "local" or not target_remotes:
+        protection_map[opt_remote] = RemoteProtectionInfo(source="local-only")
+    else:
+        for rm_name in target_remotes:
+            protection_map[rm_name] = PROVIDER_CLIENT.fetch_remote_protected_branches(rm_name, scope=scope, cwd=cwd)
+
+    print(SEPARATOR_LINE)
+    print(f"{CLR.bold}🌿 [gitctl branch delete] 브랜치 일괄 삭제 및 정리{CLR.reset}")
+    print(SEPARATOR_LINE)
+    print(f"  - 삭제 대상 범위   : {CLR.cyan}{scope.upper()}{CLR.reset} (local: 로컬, remote: 원격, both: 로컬+원격)")
+    if is_multi_remote:
+        print(f"  - 원격 저장소 명   : {CLR.bold}{' '.join(target_remotes)}{CLR.reset} (다중 원격 저장소)")
+        for rm_name in target_remotes:
+            _print_remote_protection_summary(rm_name, protection_map[rm_name], f"- 원격 보호 ({rm_name})")
+    else:
+        print(f"  - 원격 저장소 명   : {CLR.bold}{opt_remote}{CLR.reset}")
+        _print_remote_protection_summary(opt_remote, protection_map.get(opt_remote, RemoteProtectionInfo()), "- 원격 보호 브랜치 ")
+    print(f"  - 현재 작업 브랜치 : {CLR.bold}{current_branch}{CLR.reset}")
+    print(f"  - 기본 전환 브랜치 : {CLR.green}{default_branch}{CLR.reset}")
+    if branch_csv:
+        print(f"  - 지정 브랜치 목록 : {CLR.bold}{branch_csv}{CLR.reset}")
+    if pattern:
+        print(f"  - 매칭 글롭 패턴   : {CLR.bold}{pattern}{CLR.reset}")
+    if merged:
+        print(f"  - 머지 필터링 적용 : {CLR.yellow}활성화 (기준 브랜치: {opt_target}){CLR.reset}")
+    force_txt = f"{CLR.red}활성화 (--force){CLR.reset}" if force else "비활성화 (안전 검증 모드)"
+    dry_txt = f"{CLR.yellow}활성화 (Dry-Run: 실제 삭제 안 함){CLR.reset}" if dry_run else "비활성화 (실제 삭제)"
+    print(f"  - 강제 삭제 모드   : {force_txt}")
+    print(f"  - 시뮬레이션 모드  : {dry_txt}")
+    print(SUB_SEPARATOR_LINE)
+
+    # 1. 후보 브랜치 수집
+    all_candidates: List[str] = []
+    if branch_csv:
+        all_candidates.extend(split_csv(branch_csv))
+
+    if pattern or merged:
+        repo_branches: List[str] = []
+        lb_res = run_git(["for-each-ref", "--format=%(refname:short)", "refs/heads/"], cwd=cwd)
+        if lb_res.returncode == 0:
+            repo_branches.extend(line.strip() for line in lb_res.stdout.splitlines() if line.strip())
+
+        for rm_name in target_remotes:
+            rb_res = run_git(["for-each-ref", "--format=%(refname:short)", f"refs/remotes/{rm_name}/"], cwd=cwd)
+            if rb_res.returncode == 0:
+                for line in rb_res.stdout.splitlines():
+                    rb = line.strip()
+                    if rb and rb != f"{rm_name}/HEAD":
+                        prefix = f"{rm_name}/"
+                        repo_branches.append(rb[len(prefix):] if rb.startswith(prefix) else rb)
+
+        for candidate in repo_branches:
+            if pattern:
+                if fnmatch.fnmatchcase(candidate, pattern):
+                    all_candidates.append(candidate)
+            elif merged:
+                all_candidates.append(candidate)
+
+    if not all_candidates:
+        eprint(f"{CLR.red}❌ 오류: 삭제할 대상 브랜치를 지정해야 합니다. (--branch 또는 --pattern 지정 필요){CLR.reset}")
+        return 1
+
+    unique_targets: List[str] = []
+    seen_targets: Set[str] = set()
+    for b in all_candidates:
+        if b not in seen_targets:
+            seen_targets.add(b)
+            unique_targets.append(b)
+
+    # 2. 안전성 및 상태 필터링
+    local_del_list: List[str] = []
+    remote_del_list: List[str] = []
+    multi_remote_del_map: Dict[str, List[str]] = {}
+    skipped_list: List[str] = []
+    need_switch_branch = False
+    sel_items: List[DeleteItem] = []
+
+    merged_local_set: Set[str] = set()
+    merged_remote_set: Set[str] = set()
+    if merged:
+        ml_res = run_git(["branch", "--merged", opt_target], cwd=cwd)
+        if ml_res.returncode == 0:
+            merged_local_set = {line.lstrip(" *").strip() for line in ml_res.stdout.splitlines() if line.strip()}
+        mr_res = run_git(["branch", "-r", "--merged", opt_target], cwd=cwd)
+        if mr_res.returncode == 0:
+            merged_remote_set = {line.lstrip(" *").strip() for line in mr_res.stdout.splitlines() if line.strip()}
+
+    if not is_multi_remote:
+        prot_patterns = protection_map.get(opt_remote, RemoteProtectionInfo()).patterns
+        for b in unique_targets:
+            if scope != "local" and _is_protected_branch(b, prot_patterns):
+                print(f"   {CLR.yellow}🛡️  [원격 보호 브랜치] '{b}' 은(는) 원격 저장소('{opt_remote}') 보호 설정에 의해 삭제 대상에서 제외합니다.{CLR.reset}")
+                skipped_list.append(f"{b} (원격 보호 브랜치)")
+                continue
+
+            has_local = run_git(["rev-parse", "--verify", f"refs/heads/{b}"], cwd=cwd).returncode == 0
+            has_remote = bool(target_remotes) and (
+                run_git(["rev-parse", "--verify", f"refs/remotes/{opt_remote}/{b}"], cwd=cwd).returncode == 0
+            )
+            if not has_local and not has_remote:
+                print(f"   {CLR.gray}ℹ️  [존재하지 않음] '{b}' 브랜치가 로컬 및 원격에 존재하지 않습니다.{CLR.reset}")
+                continue
+
+            if merged:
+                is_m_local = b in merged_local_set
+                is_m_remote = f"{opt_remote}/{b}" in merged_remote_set
+                if (has_local and not is_m_local) and (has_remote and not is_m_remote):
+                    print(f"   {CLR.gray}ℹ️  [미머지 스킵] '{b}' 은(는) '{opt_target}' 브랜치에 머지되지 않아 제외합니다.{CLR.reset}")
+                    skipped_list.append(f"{b} (미머지)")
+                    continue
+
+            add_local = scope in ("both", "local") and has_local
+            add_remote = scope in ("both", "remote") and has_remote
+            if add_local:
+                local_del_list.append(b)
+                if b == current_branch:
+                    need_switch_branch = True
+            if add_remote:
+                remote_del_list.append(b)
+
+            if add_local or add_remote:
+                if add_local and add_remote:
+                    loc_tag = f"로컬, 원격: {opt_remote}"
+                elif add_local:
+                    loc_tag = "로컬"
+                else:
+                    loc_tag = f"원격: {opt_remote}"
+                if add_local and b == current_branch:
+                    loc_tag += ", 현재 브랜치"
+
+                sel_items.append(
+                    DeleteItem(
+                        branch=b,
+                        has_local=add_local,
+                        remote=opt_remote if add_remote else "",
+                        label=f"{b} [{loc_tag}]",
+                        group="__single__",
+                    )
+                )
+    else:
+        local_assigned: Set[str] = set()
+        for rm_name in target_remotes:
+            prot_patterns = protection_map.get(rm_name, RemoteProtectionInfo()).patterns
+            for b in unique_targets:
+                has_local = run_git(["rev-parse", "--verify", f"refs/heads/{b}"], cwd=cwd).returncode == 0
+                has_remote = run_git(["rev-parse", "--verify", f"refs/remotes/{rm_name}/{b}"], cwd=cwd).returncode == 0
+                if not has_local and not has_remote:
+                    continue
+
+                if scope != "local" and has_remote and _is_protected_branch(b, prot_patterns):
+                    print(f"   {CLR.yellow}🛡️  [원격 보호 브랜치] '{rm_name}/{b}' 은(는) 원격 저장소('{rm_name}') 보호 설정에 의해 삭제 대상에서 제외합니다.{CLR.reset}")
+                    skipped_list.append(f"{rm_name}/{b} (원격 보호 브랜치)")
+                    has_remote = False
+
+                if merged:
+                    if has_remote and f"{rm_name}/{b}" not in merged_remote_set:
+                        print(f"   {CLR.gray}ℹ️  [미머지 스킵] '{rm_name}/{b}' 은(는) '{opt_target}' 브랜치에 머지되지 않아 제외합니다.{CLR.reset}")
+                        skipped_list.append(f"{rm_name}/{b} (미머지)")
+                        has_remote = False
+                    if has_local and b not in merged_local_set:
+                        has_local = False
+
+                add_remote = scope in ("both", "remote") and has_remote
+                if add_remote:
+                    multi_remote_del_map.setdefault(rm_name, []).append(b)
+
+                add_local = False
+                if scope in ("both", "local") and has_local and b not in local_assigned:
+                    tr_res = run_git(["config", "--get", f"branch.{b}.remote"], cwd=cwd)
+                    tracked_remote = tr_res.stdout.strip() if tr_res.returncode == 0 else ""
+                    if tracked_remote == rm_name or (not tracked_remote and add_remote):
+                        add_local = True
+                        local_assigned.add(b)
+                        local_del_list.append(b)
+                        if b == current_branch:
+                            need_switch_branch = True
+
+                if add_local or add_remote:
+                    if add_local and add_remote:
+                        loc_tag = f"로컬, 원격: {rm_name}"
+                    elif add_local:
+                        loc_tag = "로컬"
+                    else:
+                        loc_tag = f"원격: {rm_name}"
+                    if add_local and b == current_branch:
+                        loc_tag += ", 현재 브랜치"
+                    sel_items.append(
+                        DeleteItem(
+                            branch=b,
+                            has_local=add_local,
+                            remote=rm_name if add_remote else "",
+                            label=f"{b} [{loc_tag}]",
+                            group=rm_name,
+                        )
+                    )
+
+        if scope in ("both", "local"):
+            for b in unique_targets:
+                if b not in local_assigned and run_git(["rev-parse", "--verify", f"refs/heads/{b}"], cwd=cwd).returncode == 0:
+                    if merged and b not in merged_local_set:
+                        print(f"   {CLR.gray}ℹ️  [미머지 스킵] '{b}' 은(는) '{opt_target}' 브랜치에 머지되지 않아 제외합니다.{CLR.reset}")
+                        skipped_list.append(f"{b} (미머지)")
+                        continue
+                    local_assigned.add(b)
+                    local_del_list.append(b)
+                    if b == current_branch:
+                        need_switch_branch = True
+                    loc_tag = "로컬, 현재 브랜치" if b == current_branch else "로컬"
+                    sel_items.append(
+                        DeleteItem(
+                            branch=b,
+                            has_local=True,
+                            remote="",
+                            label=f"{b} [{loc_tag}]",
+                            group="__local_only__",
+                        )
+                    )
+
+    if not sel_items:
+        print(f"\n{CLR.yellow}ℹ️  삭제 가능한 대상 브랜치가 존재하지 않습니다.{CLR.reset}")
+        return 0
+
+    # 3. 삭제 예정 목록 요약 출력
+    print(f"\n📋 {CLR.bold}[삭제 대상 브랜치 요약]{CLR.reset}")
+    if local_del_list:
+        print(f"  - 로컬 브랜치 ({len(local_del_list)}개): {CLR.cyan}{' '.join(local_del_list)}{CLR.reset}")
+    else:
+        print("  - 로컬 브랜치: 없음")
+
+    if not is_multi_remote:
+        if remote_del_list:
+            print(f"  - 원격 브랜치 ({len(remote_del_list)}개): {CLR.cyan}{' '.join(remote_del_list)}{CLR.reset} (원격: {opt_remote})")
+        else:
+            print("  - 원격 브랜치: 없음")
+    else:
+        any_multi = False
+        for rm_name in target_remotes:
+            rm_arr = multi_remote_del_map.get(rm_name, [])
+            if rm_arr:
+                any_multi = True
+                print(f"  - 원격 브랜치 ({rm_name}, {len(rm_arr)}개): {CLR.cyan}{' '.join(rm_arr)}{CLR.reset}")
+        if not any_multi:
+            print("  - 원격 브랜치: 없음")
+
+    if need_switch_branch:
+        switch_preview = resolve_switch_branch(local_del_list, cwd=cwd)
+        if switch_preview:
+            print(f"  - 브랜치 자동 전환: {CLR.yellow}현재 브랜치('{current_branch}') 선택 시 '{switch_preview}'(으)로 이동 후 삭제 및 잔류{CLR.reset}")
+        else:
+            print(f"  - 브랜치 자동 전환: {CLR.red}전환 가능한 다른 로컬 브랜치가 없어 '{current_branch}' 로컬 삭제는 건너뜁니다{CLR.reset}")
+
+    # 3-1. 번호 기반 세로 선택 목록
+    print(f"\n📝 {CLR.bold}[삭제할 브랜치 목록]{CLR.reset}")
+    if not is_multi_remote:
+        for idx, item in enumerate(sel_items, 1):
+            print(f"  {idx:2d}) {item.label}")
+    else:
+        for rm_name in target_remotes:
+            group_items = [(idx, item) for idx, item in enumerate(sel_items, 1) if item.group == rm_name]
+            if group_items:
+                print(f"  {CLR.bold}[원격 저장소: {rm_name}]{CLR.reset}")
+                for idx, item in group_items:
+                    print(f"    {idx:2d}) {item.label}")
+        local_only_items = [(idx, item) for idx, item in enumerate(sel_items, 1) if item.group == "__local_only__"]
+        if local_only_items:
+            print(f"  {CLR.bold}[로컬 전용]{CLR.reset}")
+            for idx, item in local_only_items:
+                print(f"    {idx:2d}) {item.label}")
+
+    if dry_run:
+        print(f"\n{CLR.yellow}✨ [Dry-Run 시뮬레이션 완료] 실제 삭제 명령은 수행되지 않았습니다.{CLR.reset}")
+        print(SEPARATOR_LINE)
+        return 0
+
+    # 3-2. 사용자 선택 입력
+    selected_indices: List[int] = []
+    if force:
+        selected_indices = list(range(len(sel_items)))
+    else:
+        print()
+        while True:
+            try:
+                sel_input = input("삭제할 브랜치 번호를 선택하세요 (예: 1,3,5 / 1-3 / all / 취소: Enter 또는 n): ")
+            except (EOFError, KeyboardInterrupt):
+                print(f"\n{CLR.yellow}작업이 사용자에 의해 취소되었습니다.{CLR.reset}")
+                return 0
+            rc, parsed = parse_selection_indices(sel_input, len(sel_items))
+            if rc == 0:
+                selected_indices = parsed
+                break
+            if rc == 2:
+                print(f"{CLR.yellow}작업이 사용자에 의해 취소되었습니다.{CLR.reset}")
+                return 0
+            print(f"{CLR.red}⚠️  잘못된 입력입니다. 1~{len(sel_items)} 범위의 번호, 범위(예: 1-3), 또는 'all'을 입력하세요.{CLR.reset}")
+
+    final_local_del_list: List[str] = []
+    seen_final_local: Set[str] = set()
+    final_remote_del_pairs: List[Tuple[str, str]] = []
+    final_remote_order: List[str] = []
+    seen_final_remote: Set[str] = set()
+    need_switch_branch = False
+
+    for idx in selected_indices:
+        item = sel_items[idx]
+        if item.has_local and item.branch not in seen_final_local:
+            seen_final_local.add(item.branch)
+            final_local_del_list.append(item.branch)
+            if item.branch == current_branch:
+                need_switch_branch = True
+        if item.remote:
+            final_remote_del_pairs.append((item.remote, item.branch))
+            if item.remote not in seen_final_remote:
+                seen_final_remote.add(item.remote)
+                final_remote_order.append(item.remote)
+
+    if not final_local_del_list and not final_remote_del_pairs:
+        print(f"{CLR.yellow}선택된 삭제 대상이 없어 작업을 종료합니다.{CLR.reset}")
+        return 0
+
+    # 4. 현재 브랜치 자동 전환
+    if need_switch_branch:
+        switch_target = resolve_switch_branch(final_local_del_list, cwd=cwd)
+        if not switch_target:
+            eprint(f"\n{CLR.yellow}⚠️  전환 가능한 다른 로컬 브랜치가 없어 현재 체크아웃된 '{current_branch}'의 로컬 삭제를 건너뜁니다.{CLR.reset}")
+            final_local_del_list = [b for b in final_local_del_list if b != current_branch]
+            need_switch_branch = False
+            if not final_local_del_list and not final_remote_del_pairs:
+                print(f"{CLR.yellow}삭제할 대상이 남아있지 않아 작업을 종료합니다.{CLR.reset}")
+                return 0
+        else:
+            print(f"\n🔄 [브랜치 전환] 현재 브랜치('{current_branch}') 삭제를 위해 '{switch_target}'(으)로 이동합니다...")
+            sw_res = run_git(["switch", switch_target], cwd=cwd, capture=False)
+            if sw_res.returncode != 0:
+                eprint(f"{CLR.red}❌ '{switch_target}' 브랜치로 전환에 실패하여 작업을 중단합니다.{CLR.reset}")
+                return 1
+            print(f"{CLR.green}✅ '{switch_target}' 브랜치로 안전하게 전환되었습니다.{CLR.reset}")
+
+    # 5. 실제 삭제 수행
+    local_ok = local_fail = remote_ok = remote_fail = 0
+    print(f"\n🚀 {CLR.bold}[브랜치 삭제 작업 실행 중...]{CLR.reset}")
+
+    if final_local_del_list:
+        print("\n  [로컬 브랜치 삭제]:")
+        del_opt = "-D" if force else "-d"
+        for b in final_local_del_list:
+            res = run_git(["branch", del_opt, b], cwd=cwd)
+            if res.returncode == 0:
+                print(f"   {CLR.green}✅ [로컬 삭제 완료] '{b}' (옵션: {del_opt}){CLR.reset}")
+                local_ok += 1
+            else:
+                if not force:
+                    eprint(f"   {CLR.red}❌ [로컬 삭제 실패] '{b}' 브랜치가 머지되지 않았습니다. 강제 삭제하려면 '--force'를 사용하십시오.{CLR.reset}")
+                else:
+                    eprint(f"   {CLR.red}❌ [로컬 삭제 실패] '{b}' 삭제 중 오류 발생{CLR.reset}")
+                local_fail += 1
+
+    if final_remote_del_pairs:
+        for rm in final_remote_order:
+            print(f"\n  [원격 브랜치 삭제 (원격: {rm})]:")
+            for p_rm, p_b in final_remote_del_pairs:
+                if p_rm != rm:
+                    continue
+                res = run_git(["push", p_rm, "--delete", p_b], cwd=cwd)
+                if res.returncode == 0:
+                    print(f"   {CLR.green}✅ [원격 삭제 완료] '{p_rm}/{p_b}'{CLR.reset}")
+                    remote_ok += 1
+                else:
+                    combined = f"{res.stdout}\n{res.stderr}"
+                    if re.search(r"protected branch|GH006|not allowed to delete|pre-receive hook|default branch|cannot delete.*default", combined, re.IGNORECASE):
+                        eprint(f"   {CLR.yellow}🛡️  [원격 보호 거부] '{p_rm}/{p_b}' 은(는) 원격 저장소의 보호 브랜치 설정으로 인해 삭제가 거부되었습니다.{CLR.reset}")
+                    else:
+                        first_err = ""
+                        for line in combined.splitlines():
+                            if re.search(r"error:|fatal:|remote:", line):
+                                first_err = line.strip()
+                                break
+                        if not first_err:
+                            first_err = combined.splitlines()[0].strip() if combined.strip() else "권한 또는 원격 상태 확인 필요"
+                        eprint(f"   {CLR.red}❌ [원격 삭제 실패] '{p_rm}/{p_b}' 삭제 실패 ({first_err}){CLR.reset}")
+                    remote_fail += 1
+
+    # 6. 요약 보고
+    print(SEPARATOR_LINE)
+    print(f"{CLR.bold}📊 [작업 요약 보고]{CLR.reset}")
+    print(SEPARATOR_LINE)
+    print(f"  - 로컬 브랜치 삭제  : {CLR.green}성공 {local_ok}개{CLR.reset} / {CLR.red}실패 {local_fail}개{CLR.reset}")
+    print(f"  - 원격 브랜치 삭제  : {CLR.green}성공 {remote_ok}개{CLR.reset} / {CLR.red}실패 {remote_fail}개{CLR.reset}")
+    if skipped_list:
+        print(f"  - 스킵/보호 브랜치 : {CLR.yellow}{len(skipped_list)}개{CLR.reset} ({' '.join(skipped_list)})")
+    if need_switch_branch:
+        cur_now = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd).stdout.strip()
+        print(f"  - 현재 위치 브랜치 : {CLR.cyan}{cur_now}{CLR.reset} (기본 브랜치로 유지됨)")
+    print(SEPARATOR_LINE)
+    return 0
+
+
+def _branch_run_add(branch: str, from_branch: str, push: bool, remote: str, dry_run: bool) -> int:
+    if not branch:
+        eprint(f"{CLR.red}오류: 신규 생성할 브랜치명을 '--branch' 옵션으로 지정해야 합니다.{CLR.reset}")
+        return 1
+    if "," in branch or re.search(r"\s", branch):
+        eprint(f"{CLR.red}오류: 'add' 서브커맨드는 브랜치를 1개만 생성할 수 있습니다.{CLR.reset}")
+        eprint(f"{CLR.red}   입력값: '{branch}' (콤마나 공백 없이 단일 브랜치명을 입력하십시오){CLR.reset}")
+        return 1
+
+    if not from_branch:
+        res = run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+        from_branch = res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else "develop"
+
+    print(SEPARATOR_LINE)
+    print(f"{CLR.bold}🌱 [gitctl branch add] 신규 브랜치 단일 생성 및 푸시{CLR.reset}")
+    print(SEPARATOR_LINE)
+    print(f"  - 신규 생성 브랜치 : {CLR.green}{branch}{CLR.reset}")
+    print(f"  - 분기 기준 브랜치 : {CLR.bold}{from_branch}{CLR.reset}")
+    print(f"  - 원격 저장소 명   : {CLR.bold}{remote}{CLR.reset}")
+    push_txt = f"{CLR.cyan}활성화 (--push){CLR.reset}" if push else "비활성화 (로컬 전용)"
+    dry_txt = f"{CLR.yellow}활성화 (Dry-Run: 실제 생성 안 함){CLR.reset}" if dry_run else "비활성화 (실제 생성)"
+    print(f"  - 원격 자동 푸시   : {push_txt}")
+    print(f"  - 시뮬레이션 모드  : {dry_txt}")
+    print(SUB_SEPARATOR_LINE)
+
+    if run_git(["rev-parse", "--verify", f"refs/heads/{branch}"]).returncode == 0:
+        eprint(f"{CLR.red}❌ 오류: 로컬에 이미 동일한 이름의 브랜치가 존재합니다: '{branch}'{CLR.reset}")
+        return 1
+    if run_git(["rev-parse", "--verify", f"refs/remotes/{remote}/{branch}"]).returncode == 0:
+        eprint(f"{CLR.red}❌ 오류: 원격({remote})에 이미 동일한 이름의 브랜치가 존재합니다: '{branch}'{CLR.reset}")
+        return 1
+    if run_git(["rev-parse", "--verify", from_branch]).returncode != 0:
+        eprint(f"{CLR.red}❌ 오류: 기준 브랜치 '{from_branch}' 을(를) 찾을 수 없습니다.{CLR.reset}")
+        return 1
+
+    if dry_run:
+        print("  🛠️  [실행 예정 명령]:")
+        print(f"     1) git branch {branch} {from_branch}")
+        if push:
+            print(f"     2) git push -u {remote} {branch}")
+        print(f"\n{CLR.yellow}✨ [Dry-Run 시뮬레이션 완료] 실제 브랜치 생성은 수행되지 않았습니다.{CLR.reset}")
+        print(SEPARATOR_LINE)
+        return 0
+
+    print(f"🚀 [1/2] 로컬 브랜치 생성 중: '{branch}' (기준: {from_branch})...")
+    if run_git(["branch", branch, from_branch], capture=False).returncode != 0:
+        return 1
+    print(f"{CLR.green}✅ 로컬 브랜치 생성 완료!{CLR.reset}")
+
+    if push:
+        print(f"\n📤 [2/2] 원격 저장소({remote})로 신규 브랜치 푸시 중...")
+        if run_git(["push", "-u", remote, branch], capture=False).returncode == 0:
+            print(f"{CLR.green}✅ 원격 브랜치 푸시 및 트래킹 설정 완료: {remote}/{branch}{CLR.reset}")
+        else:
+            eprint(f"{CLR.red}❌ 원격 브랜치 푸시에 실패했습니다. 네트워크 및 권한을 확인하십시오.{CLR.reset}")
+            return 1
+    else:
+        print("\nℹ️  [2/2] 원격 푸시가 생략되었습니다 (--no-push).")
+
+    print(SEPARATOR_LINE)
+    print(f"{CLR.bold}🎉 [작업 완료] 신규 브랜치 '{branch}' 가 성공적으로 준비되었습니다.{CLR.reset}")
+    print(SEPARATOR_LINE)
+    return 0
+
+
+def _branch_run_clone(
+    from_branch: str,
+    branch: str,
+    delete_source: bool,
+    remote: str,
+    dir_csv: str,
+    dry_run: bool,
+) -> int:
+    if not from_branch or not branch:
+        eprint(f"{CLR.red}오류: 'clone' 서브커맨드는 '--from <기준브랜치>'와 '--branch <신규브랜치>'가 필수입니다.{CLR.reset}")
+        return 1
+
+    repos = collect_target_repos(dir_csv)
+    print(SEPARATOR_LINE)
+    print(f"{CLR.bold}📦 [gitctl branch clone] 브랜치 최신화 및 복제{CLR.reset}")
+    print(SEPARATOR_LINE)
+    print(f"  - 복제 전략        : {CLR.bold}{from_branch}{CLR.reset} -> {CLR.green}{branch}{CLR.reset}")
+    print(f"  - 원격 저장소 명   : {CLR.bold}{remote}{CLR.reset}")
+    del_src_txt = f"{CLR.red}활성화 (--delete-source){CLR.reset}" if delete_source else "비활성화"
+    dry_txt = f"{CLR.yellow}활성화 (Dry-Run){CLR.reset}" if dry_run else "비활성화"
+    print(f"  - 기준 브랜치 삭제 : {del_src_txt}")
+    print(f"  - 대상 저장소 수   : {CLR.cyan}{len(repos)}개{CLR.reset}")
+    print(f"  - 시뮬레이션 모드  : {dry_txt}")
+    print(SUB_SEPARATOR_LINE)
+
+    ok_count = fail_count = 0
+    for repo_path in repos:
+        repo_name = get_repo_display_name(repo_path, remote)
+        print(f"\n🚀 [저장소: {repo_name}]")
+        step_err = False
+        if run_git(["rev-parse", "--verify", from_branch], cwd=repo_path).returncode != 0:
+            eprint(f"  {CLR.red}❌ 기준 브랜치 '{from_branch}' 이(가) 로컬에 존재하지 않습니다.{CLR.reset}")
+            step_err = True
+        elif dry_run:
+            print(f'  [DRY-RUN] git switch "{from_branch}" && git pull "{remote}" "{from_branch}"')
+            print(f'  [DRY-RUN] git branch "{branch}" && git switch "{branch}"')
+            print(f'  [DRY-RUN] git push -u "{remote}" "{branch}"')
+            if delete_source:
+                print(f'  [DRY-RUN] git branch -d "{from_branch}" && git push "{remote}" --delete "{from_branch}"')
+        else:
+            print(f"  1) '{from_branch}' 전환 및 최신화...")
+            sw = run_git(["switch", from_branch], cwd=repo_path)
+            if sw.returncode != 0:
+                sw = run_git(["checkout", from_branch], cwd=repo_path)
+            if sw.returncode != 0 or run_git(["pull", remote, from_branch], cwd=repo_path).returncode != 0:
+                step_err = True
+
+            if not step_err:
+                print(f"  2) '{branch}' 생성 및 전환...")
+                if run_git(["rev-parse", "--verify", branch], cwd=repo_path).returncode != 0:
+                    if run_git(["branch", branch], cwd=repo_path).returncode != 0:
+                        step_err = True
+                if not step_err:
+                    sw2 = run_git(["switch", branch], cwd=repo_path)
+                    if sw2.returncode != 0:
+                        sw2 = run_git(["checkout", branch], cwd=repo_path)
+                    if sw2.returncode != 0:
+                        step_err = True
+
+            if not step_err:
+                print(f"  3) 원격('{remote}') 푸시...")
+                if run_git(["push", "-u", remote, branch], cwd=repo_path).returncode != 0:
+                    step_err = True
+
+            if not step_err and delete_source:
+                print(f"  4) 기준 브랜치('{from_branch}') 삭제...")
+                run_git(["branch", "-d", from_branch], cwd=repo_path)
+                run_git(["push", remote, "--delete", from_branch], cwd=repo_path)
+
+        if not step_err:
+            print(f"  {CLR.green}✅ 완료: {repo_name}{CLR.reset}")
+            ok_count += 1
+        else:
+            eprint(f"  {CLR.red}❌ 실패: {repo_name}{CLR.reset}")
+            fail_count += 1
+
+    print(SEPARATOR_LINE)
+    print(f"📊 [clone 요약] 성공: {CLR.green}{ok_count}개{CLR.reset} / 실패: {CLR.red}{fail_count}개{CLR.reset}")
+    print(SEPARATOR_LINE)
+    return 1 if fail_count > 0 else 0
+
+
+def _branch_run_find(branch_csv: str, remote: str, dir_csv: str) -> int:
+    if not branch_csv:
+        eprint(f"{CLR.red}오류: 'find' 서브커맨드는 검색할 '--branch <브랜치명,...>' 지정이 필수입니다.{CLR.reset}")
+        return 1
+
+    find_branches = split_csv(branch_csv)
+    repos = collect_target_repos(dir_csv)
+
+    print(SEPARATOR_LINE)
+    print(f"{CLR.bold}🔍 [gitctl branch find] 브랜치 존재 여부 검색{CLR.reset}")
+    print(SEPARATOR_LINE)
+    print(f"  - 검색 대상 브랜치 : {CLR.cyan}{' '.join(find_branches)}{CLR.reset}")
+    print(f"  - 원격 저장소 명   : {CLR.bold}{remote}{CLR.reset}")
+    print(f"  - 대상 저장소 수   : {CLR.cyan}{len(repos)}개{CLR.reset}")
+    print(SUB_SEPARATOR_LINE)
+
+    found_summary: List[str] = []
+    missing_summary: List[str] = []
+    for repo_path in repos:
+        repo_name = get_repo_display_name(repo_path, remote)
+        print(f"\n📂 [{repo_name}]")
+        repo_found = 0
+        for b in find_branches:
+            is_loc = "O" if run_git(["show-ref", "--verify", "--quiet", f"refs/heads/{b}"], cwd=repo_path).returncode == 0 else "X"
+            is_rmt = "O" if run_git(["ls-remote", "--exit-code", "--heads", remote, b], cwd=repo_path).returncode == 0 else "X"
+            print(f"  - {repr(b):<30} | 로컬: {is_loc} | 원격({remote}): {is_rmt}")
+            if is_loc == "O" or is_rmt == "O":
+                repo_found += 1
+                found_summary.append(f"{repo_name}: {b} (로컬:{is_loc}, 원격:{is_rmt})")
+        if repo_found == 0:
+            missing_summary.append(repo_name)
+
+    print(SEPARATOR_LINE)
+    print(f"{CLR.bold}📊 [검색 요약] 존재 항목: {len(found_summary)}건 / 미존재 저장소: {len(missing_summary)}개{CLR.reset}")
+    print(SEPARATOR_LINE)
+    return 0
+
+
+def _branch_run_protect(action: str, branch_csv: str, remote: str, dir_csv: str, dry_run: bool) -> int:
+    if action != "list" and not branch_csv:
+        eprint(f"{CLR.red}오류: '--{action}' 옵션에는 대상 브랜치명을 지정해야 합니다.{CLR.reset}")
+        return 1
+
+    target_branches = split_csv(branch_csv) if branch_csv else []
+    repos = collect_target_repos(dir_csv)
+
+    print(SEPARATOR_LINE)
+    print(f"{CLR.bold}🛡️  [gitctl branch protect] 원격 보호 브랜치 관리 ({action}){CLR.reset}")
+    print(SEPARATOR_LINE)
+
+    ok_count = fail_count = 0
+    for repo_path in repos:
+        repo_name = get_repo_display_name(repo_path, remote)
+        print(f"\n📂 [저장소: {repo_name}]")
+        p_info = PROVIDER_CLIENT.detect_provider(remote, cwd=repo_path)
+        if not p_info:
+            print(f"  {CLR.yellow}⚠️  GitHub/GitLab 원격 저장소가 아니어서 건너뜁니다.{CLR.reset}")
+            fail_count += 1
+            continue
+        provider, host, remote_url = p_info
+        if not PROVIDER_CLIENT.ensure_provider_auth(provider, host, remote_url):
+            fail_count += 1
+            continue
+
+        repo_err = False
+        if action == "list":
+            ok, res = PROVIDER_CLIENT.api_dispatch("show_protected", provider, remote_name=remote, cwd=repo_path)
+            if not ok:
+                eprint(f"  {CLR.red}❌ 조회 실패: {res}{CLR.reset}")
+                repo_err = True
+            elif res:
+                for line in res.splitlines():
+                    if line.strip():
+                        print(f"  - {CLR.yellow}{line.strip()}{CLR.reset}")
+            else:
+                print(f"  {CLR.gray}ℹ️  보호 설정된 브랜치가 없습니다.{CLR.reset}")
+        else:
+            api_fn = "protect" if action == "add" else "unprotect"
+            api_label = "보호 설정" if action == "add" else "보호 해제"
+            for b in target_branches:
+                if run_git(["ls-remote", "--exit-code", "--heads", remote, b], cwd=repo_path).returncode != 0:
+                    print(f"  {CLR.yellow}⚠️  원격('{remote}')에 '{b}' 브랜치가 없어 생략합니다.{CLR.reset}")
+                    repo_err = True
+                    continue
+                if dry_run:
+                    print(f'  [DRY-RUN] api_dispatch {api_fn} {provider} "{b}"')
+                else:
+                    ok, res = PROVIDER_CLIENT.api_dispatch(api_fn, provider, branch=b, remote_name=remote, cwd=repo_path)
+                    if not ok:
+                        eprint(f"  {CLR.red}❌ {api_label} 실패 ('{b}'): {res}{CLR.reset}")
+                        repo_err = True
+                    else:
+                        print(f"  {CLR.green}✅ {api_label} 완료: '{b}'{CLR.reset}")
+
+        if repo_err:
+            fail_count += 1
+        else:
+            ok_count += 1
+
+    print(SEPARATOR_LINE)
+    print(f"📊 [protect 요약] 성공: {CLR.green}{ok_count}개{CLR.reset} / 실패: {CLR.red}{fail_count}개{CLR.reset}")
+    print(SEPARATOR_LINE)
+    return 1 if fail_count > 0 else 0
+
+
+def _branch_run_default(action: str, default_branch: str, remote: str, dir_csv: str, dry_run: bool) -> int:
+    if action == "set" and not default_branch:
+        eprint(f"{CLR.red}오류: '--set' 옵션에는 변경할 기본 브랜치명을 지정해야 합니다.{CLR.reset}")
+        return 1
+
+    repos = collect_target_repos(dir_csv)
+    print(SEPARATOR_LINE)
+    print(f"{CLR.bold}⭐ [gitctl branch default] 원격 기본 브랜치 관리 ({action}){CLR.reset}")
+    print(SEPARATOR_LINE)
+
+    ok_count = fail_count = 0
+    for repo_path in repos:
+        repo_name = get_repo_display_name(repo_path, remote)
+        print(f"\n📂 [저장소: {repo_name}]")
+        p_info = PROVIDER_CLIENT.detect_provider(remote, cwd=repo_path)
+        if not p_info:
+            print(f"  {CLR.yellow}⚠️  GitHub/GitLab 원격 저장소가 아니어서 건너뜁니다.{CLR.reset}")
+            fail_count += 1
+            continue
+        provider, host, remote_url = p_info
+        if not PROVIDER_CLIENT.ensure_provider_auth(provider, host, remote_url):
+            fail_count += 1
+            continue
+
+        repo_err = False
+        if action == "get":
+            ok, res = PROVIDER_CLIENT.api_dispatch("show_default", provider, remote_name=remote, cwd=repo_path)
+            if not ok:
+                eprint(f"  {CLR.red}❌ 조회 실패: {res}{CLR.reset}")
+                repo_err = True
+            elif res:
+                print(f"  👉 현재 기본 브랜치: {CLR.green}{res}{CLR.reset}")
+            else:
+                print(f"  {CLR.gray}ℹ️  기본 브랜치 정보가 없습니다.{CLR.reset}")
+        else:
+            if run_git(["ls-remote", "--exit-code", "--heads", remote, default_branch], cwd=repo_path).returncode != 0:
+                print(f"  {CLR.yellow}⚠️  원격('{remote}')에 '{default_branch}' 브랜치가 없어 중단합니다.{CLR.reset}")
+                repo_err = True
+            elif dry_run:
+                print(f'  [DRY-RUN] api_dispatch set_default {provider} "{default_branch}"')
+            else:
+                ok, res = PROVIDER_CLIENT.api_dispatch("set_default", provider, branch=default_branch, remote_name=remote, cwd=repo_path)
+                if not ok:
+                    eprint(f"  {CLR.red}❌ 기본 브랜치 변경 실패: {res}{CLR.reset}")
+                    repo_err = True
+                else:
+                    print(f"  {CLR.green}✅ 기본 브랜치 변경 완료: '{default_branch}'{CLR.reset}")
+
+        if repo_err:
+            fail_count += 1
+        else:
+            ok_count += 1
+
+    print(SEPARATOR_LINE)
+    print(f"📊 [default 요약] 성공: {CLR.green}{ok_count}개{CLR.reset} / 실패: {CLR.red}{fail_count}개{CLR.reset}")
+    print(SEPARATOR_LINE)
+    return 1 if fail_count > 0 else 0
+
+
+def _show_branch_help() -> None:
+    print(
+        """사용법:
+  gitctl branch [--all]
+  gitctl branch <액션> [옵션...]
+  gitctl branch delete [<브랜치명,...>] [--branch <브랜치명,...>] [--pattern <패턴>] [옵션...]
+  gitctl branch add --branch <브랜치명> [--from <기준브랜치>] [옵션...]
+  gitctl branch clone --from <기준브랜치> --branch <신규브랜치> [옵션...]
+  gitctl branch find --branch <브랜치명,...> [옵션...]
+  gitctl branch protect [--list | --add <브랜치명,...> | --remove <브랜치명,...>] [옵션...]
+  gitctl branch default [--get | --set <브랜치명>] [옵션...]
+  gitctl branch --help
+
+액션:
+  list                   로컬 및 원격 브랜치 목록 조회 (액션 미지정 시 기본값)
+  delete                 로컬 및 원격 브랜치 일괄 삭제 (원격 저장소 보호 브랜치 설정 준수)
+  add                    신규 브랜치 단일 생성 및 원격 자동 푸시
+  clone                  기준 브랜치 최신화 후 신규 브랜치 복제 및 원격 푸시
+  find                   지정 브랜치의 로컬/원격 존재 여부 검색 (다중 저장소 지원)
+  protect                원격 저장소 보호 브랜치 목록 조회/설정/해제 (GitHub/GitLab API)
+  default                원격 저장소 기본 브랜치 조회/변경 (GitHub/GitLab API)
+
+공통 및 주요 옵션:
+  --all                  로컬 및 원격 추적 브랜치 전체 목록 출력 (list 전용)
+  --branch <브랜치명,...> 대상 브랜치명 (콤마 구분 다중 지정 가능)
+  --pattern <글롭패턴>   글롭 패턴 매칭 삭제 (delete 전용)
+  --merged               기준 타겟 브랜치에 머지된 브랜치만 필터링 (delete 전용)
+  --target <브랜치>      머지 판정 기준 브랜치 (기본값: develop, 없을 시 main)
+  --scope <범위>         삭제 범위: both(기본값), local, remote
+  --from <기준브랜치>    분기/복제 기준 브랜치
+  --push / --no-push     원격 저장소 자동 푸시 여부 (add 전용, 기본값: --push)
+  --delete-source        복제 완료 후 기준 브랜치 삭제 (clone 전용)
+  --list / --add / --remove  보호 브랜치 액션 (protect 전용)
+  --get / --set <브랜치> 기본 브랜치 액션 (default 전용)
+  --remote <원격저장소>  원격 저장소 이름 (기본값: origin)
+  --dir <경로,...>       대상 작업 디렉토리 지정 (하위 Git 저장소 재귀 탐색)
+  --force                미머지 강제 삭제 및 확인 프롬프트 생략
+  --dry-run              실제 변경 없이 시뮬레이션
+  --help                 도움말 출력"""
+    )
+
+
+def handle_branch_domain(argv: List[str]) -> int:
+    """'branch' 도메인 진입점."""
+    if not argv:
+        check_git_repository()
+        return _branch_run_list(list_all=False)
+
+    if argv[0] in ("--all", "list"):
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--all", action="store_true")
+        parser.add_argument("--help", action="store_true")
+        sub_argv = argv[1:] if argv[0] == "list" else argv
+        ns, unknown = parser.parse_known_args(sub_argv)
+        if unknown:
+            eprint(f"{CLR.red}오류: 알 수 없는 옵션입니다: {' '.join(unknown)}{CLR.reset}")
+            _show_branch_help()
+            return 1
+        if ns.help:
+            _show_branch_help()
+            return 0
+        check_git_repository()
+        return _branch_run_list(list_all=ns.all)
+
+    if argv[0] == "--help":
+        _show_branch_help()
+        return 0
+
+    action = argv[0]
+    rest = argv[1:]
+
+    if action == "delete":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--branch", action="append", default=[])
+        parser.add_argument("--pattern", default="")
+        parser.add_argument("--merged", action="store_true")
+        parser.add_argument("--target", default="develop")
+        parser.add_argument("--scope", default="both")
+        parser.add_argument("--remote", default="")
+        parser.add_argument("--dir", action="append", default=[])
+        parser.add_argument("--force", action="store_true")
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest)
+        if ns.help:
+            _show_branch_help()
+            return 0
+        pos_branches: List[str] = []
+        for tok in unknown:
+            if tok.startswith("-"):
+                eprint(f"{CLR.red}오류: 'delete' 서브커맨드에서 알 수 없는 옵션입니다: '{tok}'{CLR.reset}")
+                _show_branch_help()
+                return 1
+            pos_branches.append(tok)
+        if ns.scope not in ("both", "local", "remote"):
+            eprint(f"{CLR.red}오류: 지원하지 않는 scope 값입니다: '{ns.scope}' (both, local, remote 중 선택){CLR.reset}")
+            return 1
+
+        branch_csv = ",".join([*ns.branch, *pos_branches])
+        dir_csv = ",".join(ns.dir)
+        remote_explicit = bool(ns.remote)
+        remote_opt = ns.remote or "origin"
+
+        if not dir_csv:
+            check_git_repository()
+            return _branch_delete_single_repo(
+                os.path.abspath("."),
+                branch_csv, ns.pattern, ns.merged, ns.target,
+                ns.scope, remote_opt, remote_explicit, ns.force, ns.dry_run,
+            )
+
+        repos = collect_target_repos(dir_csv)
+        rc = 0
+        for repo_path in repos:
+            repo_name = get_repo_display_name(repo_path, remote_opt)
+            print(f"\n{CLR.bold}📂 [저장소: {repo_name}] ({repo_path}){CLR.reset}")
+            r = _branch_delete_single_repo(
+                repo_path,
+                branch_csv, ns.pattern, ns.merged, ns.target,
+                ns.scope, remote_opt, remote_explicit, ns.force, ns.dry_run,
+            )
+            if r != 0:
+                rc = r
+        return rc
+
+    if action == "add":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--branch", default="")
+        parser.add_argument("--from", dest="from_branch", default="")
+        parser.add_argument("--push", dest="push", action="store_true", default=True)
+        parser.add_argument("--no-push", dest="push", action="store_false")
+        parser.add_argument("--remote", default="origin")
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest)
+        if ns.help:
+            _show_branch_help()
+            return 0
+        if unknown:
+            eprint(f"{CLR.red}오류: 'add' 서브커맨드에서 알 수 없는 인자입니다: {' '.join(unknown)}{CLR.reset}")
+            _show_branch_help()
+            return 1
+        check_git_repository()
+        return _branch_run_add(ns.branch, ns.from_branch, ns.push, ns.remote, ns.dry_run)
+
+    if action == "clone":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--from", dest="from_branch", default="")
+        parser.add_argument("--branch", default="")
+        parser.add_argument("--delete-source", action="store_true")
+        parser.add_argument("--remote", default="origin")
+        parser.add_argument("--dir", action="append", default=[])
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest)
+        if ns.help:
+            _show_branch_help()
+            return 0
+        if unknown:
+            eprint(f"{CLR.red}오류: 'clone' 서브커맨드에서 알 수 없는 인자입니다: {' '.join(unknown)}{CLR.reset}")
+            _show_branch_help()
+            return 1
+        dir_csv = ",".join(ns.dir)
+        if not dir_csv:
+            check_git_repository()
+        return _branch_run_clone(ns.from_branch, ns.branch, ns.delete_source, ns.remote, dir_csv, ns.dry_run)
+
+    if action == "find":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--branch", action="append", default=[])
+        parser.add_argument("--remote", default="origin")
+        parser.add_argument("--dir", action="append", default=[])
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest)
+        if ns.help:
+            _show_branch_help()
+            return 0
+        pos_branches: List[str] = []
+        for tok in unknown:
+            if tok.startswith("-"):
+                eprint(f"{CLR.red}오류: 'find' 서브커맨드에서 알 수 없는 옵션입니다: '{tok}'{CLR.reset}")
+                _show_branch_help()
+                return 1
+            pos_branches.append(tok)
+        dir_csv = ",".join(ns.dir)
+        if not dir_csv:
+            check_git_repository()
+        return _branch_run_find(",".join([*ns.branch, *pos_branches]), ns.remote, dir_csv)
+
+    if action == "protect":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--list", dest="do_list", action="store_true")
+        parser.add_argument("--add", action="append", default=[])
+        parser.add_argument("--remove", action="append", default=[])
+        parser.add_argument("--remote", default="origin")
+        parser.add_argument("--dir", action="append", default=[])
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest)
+        if ns.help:
+            _show_branch_help()
+            return 0
+        if unknown:
+            eprint(f"{CLR.red}오류: 'protect' 서브커맨드에서 알 수 없는 인자입니다: {' '.join(unknown)}{CLR.reset}")
+            _show_branch_help()
+            return 1
+        p_action = "list"
+        p_branches: List[str] = []
+        if ns.add:
+            p_action = "add"
+            p_branches = ns.add
+        elif ns.remove:
+            p_action = "remove"
+            p_branches = ns.remove
+        dir_csv = ",".join(ns.dir)
+        if not dir_csv:
+            check_git_repository()
+        return _branch_run_protect(p_action, ",".join(p_branches), ns.remote, dir_csv, ns.dry_run)
+
+    if action == "default":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--get", action="store_true")
+        parser.add_argument("--set", dest="set_branch", default="")
+        parser.add_argument("--remote", default="origin")
+        parser.add_argument("--dir", action="append", default=[])
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest)
+        if ns.help:
+            _show_branch_help()
+            return 0
+        if unknown:
+            eprint(f"{CLR.red}오류: 'default' 서브커맨드에서 알 수 없는 인자입니다: {' '.join(unknown)}{CLR.reset}")
+            _show_branch_help()
+            return 1
+        d_action = "set" if ns.set_branch else "get"
+        dir_csv = ",".join(ns.dir)
+        if not dir_csv:
+            check_git_repository()
+        return _branch_run_default(d_action, ns.set_branch, ns.remote, dir_csv, ns.dry_run)
+
+    eprint(f"{CLR.red}오류: 알 수 없는 branch 액션입니다: '{action}'{CLR.reset}")
+    _show_branch_help()
+    return 1
+
+
+# ==============================================================================
+# [Domain: commit]
+# ==============================================================================
+
+def _show_commit_help() -> None:
+    print(
+        """사용법:
+  gitctl commit <액션> [옵션...]
+  gitctl commit --help
+
+액션:
+  push       커밋 메시지(제목/본문) 작성 후 git commit 및 git push 수행
+  cancel     최근 커밋만 취소하고 스테이징 및 작업 변경 내용은 유지 (git reset --soft)
+  unstaged   최근 커밋과 스테이징 영역을 초기화하고 작업 변경 내용은 유지 (git reset --mixed)
+  rollback   최근 커밋, 스테이징 및 작업 변경 내용을 모두 초기화 [복구 불가] (git reset --hard)
+
+[push 옵션]:
+  --message <msg>    커밋 제목 메시지 직접 지정 (생략 시 대화형 제목/본문 입력)
+  --add-all          커밋 전 변경/추적되지 않은 모든 파일을 스테이징 (git add -A)
+  --yes              커밋 및 푸시 전 확인 프롬프트 생략
+
+[cancel | unstaged | rollback 옵션]:
+  --steps <N>        되돌릴 커밋 단계 수 지정 (기본값: 1 -> HEAD~1)
+  --commit <hash>    되돌릴 기준 커밋 해시 또는 참조 직접 지정 (--steps와 동시 사용 불가)
+  --yes              (rollback 전용) 삭제 확인 프롬프트 생략
+
+공통 옵션:
+  --help             도움말 출력"""
+    )
+
+
+def handle_commit_domain(argv: List[str]) -> int:
+    """'commit' 도메인 진입점 (git-commit 기능 통합)."""
+    if not argv or argv[0] == "--help":
+        _show_commit_help()
+        return 0 if argv else 1
+
+    action = argv[0]
+    if action not in ("push", "cancel", "unstaged", "rollback"):
+        eprint(f"{CLR.red}오류: 알 수 없는 commit 액션입니다: '{action}' (허용: push, cancel, unstaged, rollback){CLR.reset}")
+        _show_commit_help()
+        return 1
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--message", default="")
+    parser.add_argument("--add-all", action="store_true")
+    parser.add_argument("--steps", type=int, default=None)
+    parser.add_argument("--commit", default="")
+    parser.add_argument("--yes", action="store_true")
+    parser.add_argument("--help", action="store_true")
+    ns, unknown = parser.parse_known_args(argv[1:])
+    if ns.help:
+        _show_commit_help()
+        return 0
+    if unknown:
+        eprint(f"{CLR.red}오류: 'commit {action}'에서 알 수 없는 인자입니다: {' '.join(unknown)}{CLR.reset}")
+        return 1
+
+    if action == "push":
+        if ns.steps is not None or ns.commit:
+            eprint(f"{CLR.red}오류: '--steps'/'--commit' 옵션은 'cancel', 'unstaged', 'rollback'에서만 사용할 수 있습니다.{CLR.reset}")
+            return 1
+        check_git_repository()
+        run_git(["config", "--local", "core.quotepath", "false"])
+
+        commit_subject = ns.message
+        commit_body = ""
+        if not commit_subject:
+            print()
+            print("📝 [입력] 커밋 메시지를 작성하세요.")
+            print(SUB_SEPARATOR_LINE)
+            print(" * 제목(필수)을 입력하고 Enter를 누르세요.")
+            print(" * 본문(선택)은 한 줄씩 입력하고 Enter를 누르면 줄바꿈됩니다.")
+            print(" * 본문 입력을 마치려면 [빈 줄에서 Enter]를 누르세요.")
+            print(SUB_SEPARATOR_LINE)
+            while not commit_subject.strip():
+                try:
+                    commit_subject = input("제목 > ")
+                except (EOFError, KeyboardInterrupt):
+                    print("\n🛑 [Cancel] 입력이 종료되어 작업을 취소합니다.")
+                    return 1
+                if not commit_subject.strip():
+                    commit_subject = ""
+                    print("⚠️  제목은 필수입니다. 다시 입력해 주세요.")
+
+            print("본문 (종료: 빈 줄에서 Enter)")
+            body_lines: List[str] = []
+            while True:
+                try:
+                    line = input("> ")
+                except (EOFError, KeyboardInterrupt):
+                    break
+                if line == "":
+                    break
+                body_lines.append(line)
+            commit_body = "\n".join(body_lines)
+
+        print()
+        print(SUB_SEPARATOR_LINE)
+        print("📋 [Commit Message Preview]")
+        print(f" - 제목: {commit_subject}")
+        if commit_body:
+            print(" - 본문:")
+            for bl in commit_body.splitlines():
+                print(f"   {bl}")
+        print(SUB_SEPARATOR_LINE)
+
+        if not ns.yes:
+            try:
+                confirm = input("❓ 위 메시지로 커밋 및 푸시를 진행하시겠습니까? (y/N): ")
+            except (EOFError, KeyboardInterrupt):
+                return 0
+            if not re.match(r"^[yY]([eE][sS])?$", confirm.strip()):
+                print("🛑 [Cancel] 사용자에 의해 작업이 취소되었습니다.")
+                return 0
+
+        print("\n⏳ [Committing...]")
+        if ns.add_all:
+            print(" - '--add-all' 옵션이 활성화되어 'git add -A'를 수행합니다.")
+            if run_git(["add", "-A"], capture=False).returncode != 0:
+                return 1
+
+        diff_res = run_git(["diff", "--cached", "--quiet"])
+        if diff_res.returncode == 0:
+            run_git(["status"], capture=False)
+            print("\n⏭️  [Skip] 스테이징된(커밋할) 변경 사항이 없어 커밋 단계를 건너뜁니다.")
+            print("💡 (추적되지 않은 파일 및 변경 파일 전체를 포함하려면 '--add-all' 옵션을 함께 사용하세요.)")
+        elif diff_res.returncode == 1:
+            cmd = ["commit", "-m", commit_subject]
+            if commit_body:
+                cmd.extend(["-m", commit_body])
+            if run_git(cmd, capture=False).returncode != 0:
+                return 1
+            print("\n✅ [Success] 커밋이 완료되었습니다.")
+        else:
+            eprint("❌ 오류: 커밋 준비 단계(git diff --cached)에서 오류가 발생했습니다.")
+            return 1
+
+        print("\n🚀 [Pushing...]")
+        push_res = run_git(["push"])
+        output = f"{push_res.stdout}{push_res.stderr}".strip()
+        if output:
+            print(output)
+        if re.search(r"Everything up-to-date|Everything up to date", output, re.IGNORECASE):
+            print("\n⏭️  [Skip] 푸시할 변경 사항이 없습니다 (Everything up-to-date).")
+            print("✅ [Success] 원격 저장소가 이미 최신 상태입니다.")
+            return 0
+        if push_res.returncode != 0:
+            eprint("\n❌ [Error] 푸시에 실패했습니다. 위 로그를 확인하세요.")
+            return 1
+        print("\n✅ [Success] 성공적으로 푸시되었습니다.")
+        return 0
+
+    # cancel | unstaged | rollback
+    if ns.message or ns.add_all:
+        eprint(f"{CLR.red}오류: '--message'/'--add-all' 옵션은 'push'에서만 사용할 수 있습니다.{CLR.reset}")
+        return 1
+    if ns.steps is not None and ns.commit:
+        eprint(f"{CLR.red}오류: '--steps' 옵션과 '--commit' 옵션은 동시에 지정할 수 없습니다.{CLR.reset}")
+        return 1
+    if ns.steps is not None and ns.steps < 1:
+        eprint(f"{CLR.red}오류: '--steps' 옵션에는 1 이상의 양의 정수를 입력해야 합니다.{CLR.reset}")
+        return 1
+
+    check_git_repository()
+    target_ref = ns.commit if ns.commit else f"HEAD~{ns.steps or 1}"
+    if run_git(["rev-parse", "--verify", f"{target_ref}^{{commit}}"]).returncode != 0:
+        eprint(f"{CLR.red}오류: 되돌릴 대상 커밋 참조('{target_ref}')가 현재 브랜치 히스토리에 존재하지 않습니다.{CLR.reset}")
+        return 1
+
+    flag_map = {
+        "cancel": ("--soft", "커밋만 취소하고 변경 내용은 스테이징 상태로 유지합니다."),
+        "unstaged": ("--mixed", "커밋과 스테이징을 취소하고 작업 디렉토리 변경 내용은 유지합니다."),
+        "rollback": ("--hard", "커밋, 스테이징 및 작업 디렉토리 변경 내용을 모두 초기화합니다. (복구 불가)"),
+    }
+    reset_flag, desc_title = flag_map[action]
+    print()
+    print(SEPARATOR_LINE)
+    print(f"🔄 [gitctl commit {action}] {desc_title}")
+    print(f" - 실행 명령 : git reset {reset_flag} {target_ref}")
+    print(SEPARATOR_LINE)
+
+    if action == "rollback" and not ns.yes:
+        try:
+            confirm = input("\n⚠️  [경고] 작업 디렉토리의 변경 내용이 영구 삭제됩니다. 계속하시겠습니까? (y/N): ")
+        except (EOFError, KeyboardInterrupt):
+            return 0
+        if not re.match(r"^[yY]([eE][sS])?$", confirm.strip()):
+            print("🛑 [Cancel] 사용자에 의해 rollback 작업이 취소되었습니다.")
+            return 0
+
+    print(f"\n▶️  실행: git reset {reset_flag} {target_ref}")
+    if run_git(["reset", reset_flag, target_ref], capture=False).returncode != 0:
+        return 1
+    print("\n>>> 현재 상태 (git status) >>>")
+    run_git(["status"], capture=False)
+    return 0
+
+
+# ==============================================================================
+# [Domain: sync (ff | pull | dir)]
+# ==============================================================================
+
+def _show_sync_help() -> None:
+    print(
+        """사용법:
+  gitctl sync <액션> [옵션...]
+  gitctl sync --help
+
+액션:
+  ff         원격 소스 브랜치를 대상 브랜치로 Fast-Forward(--ff-only) 동기화 및 푸시 (git-ff-sync)
+  pull       현재 또는 지정 브랜치 최신화(git pull) 후 원래 작업 브랜치로 자동 복귀 (git-pull)
+  dir        로컬 디렉토리를 Git 저장소로 파일 동기화 후 커밋·푸시 및 실패 시 자동 롤백 (git-push-after-sync)
+
+[ff 옵션]:
+  --remote <name>    원격 저장소 이름 (기본값: origin)
+  --source <branch>  원본 소스 브랜치 (기본값: main)
+  --target <branch>  대상 타겟 브랜치 (기본값: 현재 브랜치)
+  --dry-run          실제 병합/푸시 없이 Fast-Forward 가능 여부만 진단
+
+[pull 옵션]:
+  [<branch>]         pull 수행 대상 브랜치 (기본값: 현재 브랜치)
+
+[dir 옵션]:
+  --source <dir>     원본 디렉토리 경로 (필수)
+  --target <dir>     Git 연동 대상 디렉토리 경로 (필수)
+  --message <msg>    커밋 메시지 (기본값: Auto-sync: 소스 변경사항 동기화)
+
+공통 옵션:
+  --help             도움말 출력"""
+    )
+
+
+def _sync_ff(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--remote", default="origin")
+    parser.add_argument("--source", default="main")
+    parser.add_argument("--target", default="")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--help", action="store_true")
+    ns, unknown = parser.parse_known_args(argv)
+    if ns.help:
+        _show_sync_help()
+        return 0
+    if unknown:
+        eprint(f"{CLR.red}오류: 'sync ff'에서 알 수 없는 인자입니다: {' '.join(unknown)}{CLR.reset}")
+        return 1
+
+    check_git_repository()
+    origin_res = run_git(["symbolic-ref", "--short", "HEAD"])
+    origin_branch = origin_res.stdout.strip() if origin_res.returncode == 0 else ""
+    if not origin_branch:
+        eprint(f"{CLR.red}오류: 현재 저장소의 HEAD 브랜치 정보를 확인할 수 없습니다.{CLR.reset}")
+        return 1
+
+    target_branch = ns.target or origin_branch
+    if run_git(["diff-index", "--quiet", "HEAD", "--"]).returncode != 0 or run_git(["status", "--porcelain"]).stdout.strip():
+        eprint(f"{CLR.red}오류: 커밋되지 않은 로컬 변경사항이 존재합니다. 'git stash' 또는 커밋 후 실행하십시오.{CLR.reset}")
+        return 1
+
+    remotes = run_git(["remote"]).stdout.splitlines()
+    if ns.remote not in [r.strip() for r in remotes]:
+        eprint(f"{CLR.red}오류: 지정한 원격 저장소('{ns.remote}')가 등록되어 있지 않습니다.{CLR.reset}")
+        return 1
+    if ns.source == target_branch:
+        eprint(f"{CLR.red}오류: 소스 브랜치('{ns.source}')와 대상 브랜치('{target_branch}')가 동일합니다.{CLR.reset}")
+        return 1
+
+    try:
+        print(SEPARATOR_LINE)
+        if ns.dry_run:
+            print(f"🔍 [DRY-RUN] Fast-Forward 동기화 시뮬레이션: '{ns.remote}/{ns.source}' ➡️  '{target_branch}'")
+        else:
+            print(f"🔄 [Fast-Forward Sync] 브랜치 동기화 시작: '{ns.remote}/{ns.source}' ➡️  '{target_branch}'")
+        print(SEPARATOR_LINE)
+
+        print(f"📥 [1/4] 원격 저장소 '{ns.remote}' 최신 정보 수신 중 (git fetch {ns.remote})...")
+        if run_git(["fetch", ns.remote], capture=False).returncode != 0:
+            return 1
+        if run_git(["rev-parse", "--verify", f"{ns.remote}/{ns.source}"]).returncode != 0:
+            eprint(f"{CLR.red}오류: 원격 브랜치 '{ns.remote}/{ns.source}'(이)가 존재하지 않습니다.{CLR.reset}")
+            return 1
+
+        print(f"🔀 [2/4] 대상 브랜치 '{target_branch}'(으)로 전환 중...")
+        if run_git(["switch", target_branch]).returncode != 0:
+            if run_git(["rev-parse", "--verify", f"{ns.remote}/{target_branch}"]).returncode == 0:
+                print(f"  ℹ️  로컬 '{target_branch}' 브랜치를 원격 '{ns.remote}/{target_branch}'로부터 생성합니다...")
+                if run_git(["switch", "-c", target_branch, "--track", f"{ns.remote}/{target_branch}"], capture=False).returncode != 0:
+                    return 1
+            else:
+                eprint(f"{CLR.red}오류: 대상 브랜치 '{target_branch}'(이)가 로컬 및 원격에 존재하지 않습니다.{CLR.reset}")
+                return 1
+
+        print(f"⚡ [3/4] Fast-Forward 병합 검증 및 실행 (git merge --ff-only {ns.remote}/{ns.source})...")
+        is_ancestor = run_git(["merge-base", "--is-ancestor", "HEAD", f"{ns.remote}/{ns.source}"]).returncode == 0
+
+        if ns.dry_run:
+            print(SUB_SEPARATOR_LINE)
+            if is_ancestor:
+                print(f"✅ [DRY-RUN] 검증 통과! '{target_branch}' 브랜치는 '{ns.remote}/{ns.source}'(으)로 Fast-Forward 가능합니다.")
+                print(f'   1) git merge --ff-only "{ns.remote}/{ns.source}"')
+                print(f'   2) git push "{ns.remote}" "{target_branch}"')
+                print(SUB_SEPARATOR_LINE)
+                return 0
+            eprint(f"❌ [DRY-RUN 실패] Fast-Forward 불가능! ('{target_branch}'에 독자 커밋 존재)")
+            print(SUB_SEPARATOR_LINE)
+            return 1
+
+        if run_git(["merge", "--ff-only", f"{ns.remote}/{ns.source}"], capture=False).returncode != 0:
+            eprint("\n❌ [오류] Fast-Forward 병합 실패! 히스토리가 분기되어 중단합니다.")
+            return 1
+
+        print(f"🚀 [4/4] 갱신된 '{target_branch}' 브랜치를 원격에 반영 중 (git push {ns.remote} {target_branch})...")
+        if run_git(["push", ns.remote, target_branch], capture=False).returncode != 0:
+            return 1
+
+        print(SEPARATOR_LINE)
+        print(f"🎉 [완료] '{ns.remote}/{ns.source}' ➡️  '{target_branch}' 동기화 및 원격 푸시가 완료되었습니다.")
+        print(SEPARATOR_LINE)
+        return 0
+    finally:
+        cur_b = run_git(["symbolic-ref", "--short", "HEAD"]).stdout.strip()
+        if origin_branch and cur_b and cur_b != origin_branch:
+            print(f"\n↩️  [복귀] 원래 작업 브랜치('{origin_branch}')로 복귀 중...")
+            if run_git(["switch", origin_branch]).returncode != 0:
+                run_git(["checkout", origin_branch])
+
+
+def _sync_pull(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--help", action="store_true")
+    ns, unknown = parser.parse_known_args(argv)
+    if ns.help:
+        _show_sync_help()
+        return 0
+
+    target_branch = ""
+    for tok in unknown:
+        if tok.startswith("-"):
+            eprint(f"{CLR.red}오류: 단축 옵션('{tok}')은 지원하지 않습니다.{CLR.reset}")
+            return 1
+        if not target_branch:
+            target_branch = tok
+        else:
+            eprint(f"{CLR.red}오류: 알 수 없거나 중복된 인자입니다: '{tok}'{CLR.reset}")
+            return 1
+
+    check_git_repository()
+    cur_res = run_git(["symbolic-ref", "--short", "HEAD"])
+    origin_branch = cur_res.stdout.strip() if cur_res.returncode == 0 else ""
+    if not origin_branch:
+        eprint(f"{CLR.red}오류: 현재 저장소의 HEAD 브랜치 정보를 확인할 수 없습니다.{CLR.reset}")
+        return 1
+    if not target_branch:
+        target_branch = origin_branch
+
+    if origin_branch != target_branch:
+        if run_git(["diff-index", "--quiet", "HEAD", "--"]).returncode != 0 or run_git(["status", "--porcelain"]).stdout.strip():
+            eprint(f"{CLR.red}오류: 커밋되지 않은 로컬 변경사항이 존재합니다. 'git stash' 또는 커밋 후 실행하십시오.{CLR.reset}")
+            return 1
+        has_local = run_git(["rev-parse", "--verify", f"refs/heads/{target_branch}"]).returncode == 0
+        has_remote = run_git(["rev-parse", "--verify", f"refs/remotes/origin/{target_branch}"]).returncode == 0
+        if not has_local and not has_remote:
+            eprint(f"{CLR.red}오류: 지정한 브랜치('{target_branch}')가 로컬 및 원격 저장소에 존재하지 않습니다.{CLR.reset}")
+            return 1
+
+    try:
+        print(SEPARATOR_LINE)
+        if origin_branch == target_branch:
+            print(f"🔄 [Git Pull] 현재 브랜치('{origin_branch}')의 최신 변경사항을 가져옵니다...")
+            print(SEPARATOR_LINE)
+            if run_git(["pull"], capture=False).returncode != 0:
+                return 1
+        else:
+            print(f"🔄 [Git Pull] 대상 브랜치('{target_branch}') 동기화 및 복귀 파이프라인 시작")
+            print(f"   - 원래 작업 브랜치 : {origin_branch}")
+            print(f"   - 동기화 대상 브랜치: {target_branch}")
+            print(SEPARATOR_LINE)
+            print(f"🔀 [1/3] 대상 브랜치('{target_branch}')(으)로 전환 중...")
+            if run_git(["switch", target_branch], capture=False).returncode != 0:
+                return 1
+            print(f"📥 [2/3] '{target_branch}' 브랜치 최신화 중 (git pull)...")
+            if run_git(["pull"], capture=False).returncode != 0:
+                return 1
+            print(f"↩️  [3/3] 원래 작업 브랜치('{origin_branch}')로 복귀 중...")
+            if run_git(["switch", origin_branch], capture=False).returncode != 0:
+                return 1
+        print(SEPARATOR_LINE)
+        print(f"🎉 [완료] '{target_branch}' 브랜치의 git pull 작업이 성공적으로 완료되었습니다.")
+        print(SEPARATOR_LINE)
+        return 0
+    finally:
+        cur_b = run_git(["symbolic-ref", "--short", "HEAD"]).stdout.strip()
+        if origin_branch and cur_b and cur_b != origin_branch:
+            print(f"\n↩️  [복귀] 원래 작업 브랜치('{origin_branch}')로 복귀 중...")
+            if run_git(["switch", origin_branch]).returncode != 0:
+                run_git(["checkout", origin_branch])
+
+
+def _sync_dir(argv: List[str]) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--source", default="")
+    parser.add_argument("--target", default="")
+    parser.add_argument("--message", default="Auto-sync: 소스 변경사항 동기화")
+    parser.add_argument("--help", action="store_true")
+    ns, unknown = parser.parse_known_args(argv)
+    if ns.help:
+        _show_sync_help()
+        return 0
+    if unknown:
+        eprint(f"{CLR.red}오류: 알 수 없는 파라미터입니다: {' '.join(unknown)}{CLR.reset}")
+        return 1
+    if not ns.source or not ns.target:
+        eprint(f"{CLR.red}오류: '--source'와 '--target' 경로는 필수입니다.{CLR.reset}")
+        return 1
+
+    src_path = Path(ns.source).expanduser().resolve()
+    dst_path = Path(ns.target).expanduser().resolve()
+    if not src_path.is_dir():
+        eprint(f"{CLR.red}오류: 소스 경로가 존재하지 않거나 디렉토리가 아닙니다: {ns.source}{CLR.reset}")
+        return 1
+    dst_path.mkdir(parents=True, exist_ok=True)
+    if run_git(["rev-parse", "--is-inside-work-tree"], cwd=str(dst_path)).returncode != 0:
+        eprint(f"{CLR.red}오류: 대상 디렉토리가 유효한 Git 저장소에 포함되어 있지 않습니다: {ns.target}{CLR.reset}")
+        return 1
+
+    print(f"디렉토리 비교: {src_path} => {dst_path}")
+    for root, _dirs, files in os.walk(src_path):
+        for fname in files:
+            if fname.endswith((".tmp", ".swp", "~")):
+                continue
+            s_file = Path(root) / fname
+            rel = s_file.relative_to(src_path)
+            d_file = dst_path / rel
+            d_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(s_file, d_file)
+    print("파일 복사가 완료되었습니다.")
+
+    if not run_git(["status", "--porcelain", "."], cwd=str(dst_path)).stdout.strip():
+        print("Git에 추가할 변경사항이 없습니다.")
+        return 0
+
+    head_res = run_git(["rev-parse", "HEAD"], cwd=str(dst_path))
+    original_commit = head_res.stdout.strip() if head_res.returncode == 0 else ""
+
+    def _rollback() -> None:
+        print("장애 복구를 위해 파일 상태를 동기화 이전으로 롤백합니다.")
+        if original_commit:
+            run_git(["reset", "--hard", original_commit], cwd=str(dst_path))
+        else:
+            run_git(["rm", "-rf", "."], cwd=str(dst_path))
+        run_git(["clean", "-fd"], cwd=str(dst_path))
+        print("롤백이 완료되었습니다.")
+
+    run_git(["add", "."], cwd=str(dst_path))
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    if run_git(["commit", "-m", ns.message, "-m", f"동기화 일시: {ts}"], cwd=str(dst_path), capture=False).returncode != 0:
+        _rollback()
+        return 1
+
+    print("원격 저장소의 최신 변경사항을 병합합니다 (git pull --rebase)...")
+    if run_git(["pull", "--rebase"], cwd=str(dst_path)).returncode != 0:
+        eprint("오류: 원격 데이터를 병합하는 중 충돌이 발생했습니다.")
+        run_git(["rebase", "--abort"], cwd=str(dst_path))
+        _rollback()
+        return 1
+
+    if run_git(["push"], cwd=str(dst_path)).returncode != 0:
+        eprint("오류: Git Push에 실패했습니다. (네트워크/권한 문제)")
+        _rollback()
+        return 1
+
+    print("Git 커밋 및 푸시가 성공적으로 완료되었습니다.")
+    return 0
+
+
+def handle_sync_domain(argv: List[str]) -> int:
+    """'sync' 도메인 진입점."""
+    if not argv or argv[0] == "--help":
+        _show_sync_help()
+        return 0 if argv else 1
+    action = argv[0]
+    rest = argv[1:]
+    if action == "ff":
+        return _sync_ff(rest)
+    if action == "pull":
+        return _sync_pull(rest)
+    if action == "dir":
+        return _sync_dir(rest)
+    eprint(f"{CLR.red}오류: 알 수 없는 sync 액션입니다: '{action}' (허용: ff, pull, dir){CLR.reset}")
+    _show_sync_help()
+    return 1
+
+
+# ==============================================================================
+# [Domain: merge]
+# ==============================================================================
+
+def _show_merge_help() -> None:
+    print(
+        """사용법:
+  gitctl merge [--source <source>] [--target <target>] [--local-source]
+  gitctl merge --help
+
+설명:
+  소스 브랜치를 타겟 브랜치로 병합(Pull -> Merge -> Push)한 뒤 원래 브랜치로 안전 복귀합니다.
+  '--source'와 '--target'을 모두 생략하면 대화형으로 브랜치를 선택할 수 있습니다.
+
+옵션:
+  --source <branch>  병합 원본 브랜치 (미지정 시 현재 브랜치 또는 대화형 선택)
+  --target <branch>  병합 대상 브랜치 (미지정 시 현재 브랜치 또는 대화형 선택)
+  --local-source     소스 브랜치가 로컬 전용인 경우 git pull 생략
+  --help             도움말 출력"""
+    )
+
+
+def handle_merge_domain(argv: List[str]) -> int:
+    """'merge' 도메인 진입점 (git-merge 기능 통합)."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--source", default="")
+    parser.add_argument("--target", default="")
+    parser.add_argument("--local-source", action="store_true")
+    parser.add_argument("--help", action="store_true")
+    ns, unknown = parser.parse_known_args(argv)
+    if ns.help:
+        _show_merge_help()
+        return 0
+    if unknown:
+        eprint(f"{CLR.red}오류: 알 수 없는 인자입니다: {' '.join(unknown)}{CLR.reset}")
+        return 1
+
+    check_git_repository()
+    branches_res = run_git(["for-each-ref", "--format=%(refname:short)", "refs/heads/"])
+    branches = [line.strip() for line in branches_res.stdout.splitlines() if line.strip()]
+    if not branches:
+        eprint(f"{CLR.red}오류: 로컬 브랜치가 존재하지 않습니다.{CLR.reset}")
+        return 1
+
+    cur_branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+    source = ns.source
+    target = ns.target
+
+    def _pick_branch(role: str) -> str:
+        print("\n* Current branches")
+        for idx, b in enumerate(branches, 1):
+            print(f" [{idx:2d}] {b}")
+        print()
+        try:
+            raw = input(f"Select '{role}' branch [1 ~ {len(branches)}]: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return ""
+        if raw.isdigit() and 1 <= int(raw) <= len(branches):
+            return branches[int(raw) - 1]
+        return ""
+
+    if not source and not target:
+        source = _pick_branch("source")
+        target = _pick_branch("target")
+    elif not source:
+        source = cur_branch
+    elif not target:
+        target = cur_branch
+
+    if not source or not target:
+        eprint(f"{CLR.red}오류: 선택된 브랜치가 유효하지 않습니다.{CLR.reset}")
+        return 1
+    if source not in branches or target not in branches:
+        eprint(f"{CLR.red}오류: 지정한 브랜치('{source}' 또는 '{target}')가 존재하지 않습니다.{CLR.reset}")
+        return 1
+    if source == target:
+        eprint(f"{CLR.red}오류: Source 브랜치와 Target 브랜치가 동일합니다.{CLR.reset}")
+        return 1
+    if run_git(["diff-index", "--quiet", "HEAD", "--"]).returncode != 0:
+        eprint(f"{CLR.red}오류: 커밋되지 않은 변경사항이 존재합니다. 커밋 또는 stash 후 다시 시도하세요.{CLR.reset}")
+        return 1
+
+    try:
+        print(f'\n > > > git checkout "{source}"')
+        if run_git(["checkout", source], capture=False).returncode != 0:
+            return 1
+        if ns.local_source:
+            print(" > > > skip 'git pull' (Local-only source branch specified)")
+        elif run_git(["pull"], capture=False).returncode != 0:
+            return 1
+
+        print(f'\n > > > git checkout "{target}"')
+        if run_git(["checkout", target], capture=False).returncode != 0:
+            return 1
+        if run_git(["pull"], capture=False).returncode != 0:
+            return 1
+
+        print(f'\n > > > git merge "{source}"')
+        if run_git(["merge", source], capture=False).returncode != 0:
+            return 1
+
+        print("\n > > > git push")
+        if run_git(["push"], capture=False).returncode != 0:
+            return 1
+        return 0
+    finally:
+        cur_now = run_git(["rev-parse", "--abbrev-ref", "HEAD"]).stdout.strip()
+        if cur_branch and cur_now != cur_branch:
+            print(f'\n > > > git checkout "{cur_branch}"')
+            run_git(["checkout", cur_branch], capture=False)
+
+
+# ==============================================================================
+# [Domain: mrq]
+# ==============================================================================
+
+def _show_mrq_help() -> None:
+    print(
+        """사용법:
+  gitctl mrq [--source <branch>] [--target <branch>] [--title <title>] [옵션...]
+  gitctl mrq --help
+
+설명:
+  원격 저장소 플랫폼(GitHub/GitLab/기타)을 자동 감지하여 Pull Request / Merge Request를 생성합니다.
+  인자 없이 실행 시 대화형 모드로 동작합니다.
+
+옵션:
+  --source <branch>          원본 소스 브랜치 (기본값: 현재 브랜치)
+  --target <branch>          병합 대상 타겟 브랜치 (기본값: develop)
+  --title <text>             MR/PR 제목 (기본값: 최근 커밋 제목)
+  --desc, --description <text> 상세 설명 본문
+  --remote <name>            원격 저장소 이름 (기본값: origin)
+  --remove-source-branch     머지 완료 후 소스 브랜치 자동 삭제 설정
+  --draft                    Draft(WIP) 상태 생성
+  --squash                   스쿼시(Squash) 병합 설정
+  --assignee <username>      담당자 지정
+  --milestone <name>         마일스톤 지정
+  --label <name>             라벨 지정 (반복/콤마 가능)
+  --dry-run                  실제 푸시/생성 없이 시뮬레이션
+  --help                     도움말 출력"""
+    )
+
+
+def handle_mrq_domain(argv: List[str]) -> int:
+    """'mrq' 도메인 진입점 (git-mrq 기능 통합)."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--source", default="")
+    parser.add_argument("--target", default="develop")
+    parser.add_argument("--title", default="")
+    parser.add_argument("--desc", "--description", dest="desc", default="")
+    parser.add_argument("--remote", default="origin")
+    parser.add_argument("--remove-source-branch", action="store_true")
+    parser.add_argument("--draft", action="store_true")
+    parser.add_argument("--squash", action="store_true")
+    parser.add_argument("--assignee", default="")
+    parser.add_argument("--milestone", default="")
+    parser.add_argument("--label", action="append", default=[])
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--help", action="store_true")
+    ns, unknown = parser.parse_known_args(argv)
+    if ns.help:
+        _show_mrq_help()
+        return 0
+    if unknown:
+        eprint(f"{CLR.red}오류: 알 수 없는 인자입니다: {' '.join(unknown)}{CLR.reset}")
+        return 1
+
+    check_git_repository()
+    interactive = len(argv) == 0
+
+    source = ns.source or run_git(["symbolic-ref", "--short", "HEAD"]).stdout.strip()
+    if not source:
+        eprint(f"{CLR.red}오류: 현재 브랜치를 확인할 수 없습니다.{CLR.reset}")
+        return 1
+    target = ns.target
+    title = ns.title
+    desc = ns.desc
+
+    if interactive:
+        print(SEPARATOR_LINE)
+        print("📝 [gitctl mrq] 대화형 MR/PR 생성 모드")
+        print(SEPARATOR_LINE)
+        try:
+            in_src = input(f"  1. 소스 브랜치 [{source}]: ").strip()
+            if in_src:
+                source = in_src
+            in_tgt = input(f"  2. 타겟 브랜치 [{target}]: ").strip()
+            if in_tgt:
+                target = in_tgt
+            default_title = run_git(["log", "-1", "--pretty=%s", source]).stdout.strip() or source
+            in_title = input(f"  3. 제목 [{default_title}]: ").strip()
+            title = in_title or default_title
+            desc = input("  4. 설명 (선택): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return 0
+    elif not title:
+        title = run_git(["log", "-1", "--pretty=%s", source]).stdout.strip() or source
+
+    if source == target:
+        eprint(f"{CLR.red}오류: 소스 브랜치('{source}')와 타겟 브랜치('{target}')가 동일합니다.{CLR.reset}")
+        return 1
+
+    labels: List[str] = []
+    for raw_lbl in ns.label:
+        labels.extend(split_csv(raw_lbl))
+
+    p_info = PROVIDER_CLIENT.detect_provider(ns.remote)
+    platform = p_info[0] if p_info else "other"
+
+    print(SEPARATOR_LINE)
+    print(f"{'🔍 [DRY-RUN]' if ns.dry_run else '🚀 [MR/PR]'} Request 생성 (플랫폼: {platform})")
+    print(f"  - 원격 / 소스 -> 타겟 : {ns.remote} / {source} -> {target}")
+    print(f"  - 제목               : {title}")
+    if desc:
+        print(f"  - 설명               : {desc}")
+    print(SEPARATOR_LINE)
+
+    if platform in ("github", "gitlab"):
+        provider, host, remote_url = p_info  # type: ignore[misc]
+        if not PROVIDER_CLIENT.ensure_provider_auth(provider, host, remote_url):
+            return 1
+
+        if provider == "github":
+            gh_cmd = ["gh", "pr", "create", "--base", target, "--head", source, "--title", title, "--body", desc]
+            if ns.draft:
+                gh_cmd.append("--draft")
+            if ns.assignee:
+                gh_cmd.extend(["--assignee", ns.assignee])
+            if ns.milestone:
+                gh_cmd.extend(["--milestone", ns.milestone])
+            for lbl in labels:
+                gh_cmd.extend(["--label", lbl])
+            if ns.dry_run:
+                print(f"  [DRY-RUN] git push {ns.remote} {source}")
+                print(f"  [DRY-RUN] {' '.join(gh_cmd)}")
+                return 0
+            if run_git(["push", ns.remote, source], capture=False).returncode != 0:
+                return 1
+            res = run_cmd(gh_cmd, capture=False)
+            return res.returncode
+
+        glab_bin = "glab" if shutil.which("glab") else "gitlab"
+        glab_cmd = [
+            glab_bin, "mr", "create",
+            "--target-branch", target, "--source-branch", source,
+            "--title", title, "--description", desc, "--yes",
+        ]
+        if ns.remove_source_branch:
+            glab_cmd.append("--remove-source-branch")
+        if ns.draft:
+            glab_cmd.append("--draft")
+        if ns.squash:
+            glab_cmd.append("--squash-before-merge")
+        if ns.assignee:
+            glab_cmd.extend(["--assignee", ns.assignee])
+        if ns.milestone:
+            glab_cmd.extend(["--milestone", ns.milestone])
+        for lbl in labels:
+            glab_cmd.extend(["--label", lbl])
+        if ns.dry_run:
+            print(f"  [DRY-RUN] git push {ns.remote} {source}")
+            print(f"  [DRY-RUN] {' '.join(glab_cmd)}")
+            return 0
+        if run_git(["push", ns.remote, source], capture=False).returncode != 0:
+            return 1
+        res = run_cmd(glab_cmd)
+        if res.stdout:
+            print(res.stdout)
+        if res.stderr:
+            eprint(res.stderr)
+        if res.returncode != 0:
+            return res.returncode
+        if not ns.remove_source_branch:
+            m = re.search(r"/merge_requests/([0-9]+)", f"{res.stdout}\n{res.stderr}")
+            if m:
+                run_cmd([glab_bin, "api", "-X", "PUT", f"projects/:id/merge_requests/{m.group(1)}", "-F", "remove_source_branch=false"])
+        return 0
+
+    # Git Push Options 폴백
+    push_opts = [
+        "-o", "merge_request.create",
+        "-o", f"merge_request.target={target}",
+        "-o", f"merge_request.title={title}",
+    ]
+    if desc:
+        push_opts.extend(["-o", f"merge_request.description={desc}"])
+    if ns.remove_source_branch:
+        push_opts.extend(["-o", "merge_request.remove_source_branch"])
+    if ns.draft:
+        push_opts.extend(["-o", "merge_request.draft"])
+    if ns.squash:
+        push_opts.extend(["-o", "merge_request.squash"])
+    if ns.assignee:
+        push_opts.extend(["-o", f"merge_request.assign={ns.assignee}"])
+    if ns.milestone:
+        push_opts.extend(["-o", f"merge_request.milestone={ns.milestone}"])
+    for lbl in labels:
+        push_opts.extend(["-o", f"merge_request.label={lbl}"])
+
+    if ns.dry_run:
+        print(f"  [DRY-RUN] git push {' '.join(push_opts)} {ns.remote} {source}")
+        return 0
+    return run_git(["push", *push_opts, ns.remote, source], capture=False).returncode
+
+
+# ==============================================================================
+# [Domain: getpr]
+# ==============================================================================
+
+def _show_getpr_help() -> None:
+    print(
+        """사용법:
+  gitctl getpr [--git-url <url>] --project <project> --resource-type <d|f> --resource <path> [--branch <branch>] [--output-path <path>]
+  gitctl getpr --help
+
+옵션:
+  --git-url <url>        Git 서비스 URL (https:// 시작, 생략 시 GIT_GETPR_GIT_URL 환경변수 사용)
+  --project <name>       프로젝트 경로 (owner/repo)
+  --branch <branch>      대상 브랜치 (기본값: main, 없을 시 master 폴백)
+  --resource-type <type> 다운로드 유형 (directory, d | file, f)
+  --resource <path>      원격 저장소 내 파일/디렉토리 경로
+  --output-path <path>   로컬 저장 경로 (기본값: resource 마지막 이름)
+  --help                 도움말 출력"""
+    )
+
+
+def handle_getpr_domain(argv: List[str]) -> int:
+    """'getpr' 도메인 진입점 (git-getpr sparse-checkout 기능 통합)."""
+    import tempfile
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--git-url", default="")
+    parser.add_argument("--project", default="")
+    parser.add_argument("--branch", default="main")
+    parser.add_argument("--resource-type", default="")
+    parser.add_argument("--resource", default="")
+    parser.add_argument("--output-path", default="")
+    parser.add_argument("--help", action="store_true")
+    ns, unknown = parser.parse_known_args(argv)
+    if ns.help:
+        _show_getpr_help()
+        return 0
+    if unknown:
+        eprint(f"{CLR.red}오류: 알 수 없는 옵션: {' '.join(unknown)}{CLR.reset}")
+        return 1
+
+    git_url = ns.git_url
+    if git_url:
+        if not git_url.startswith("https://"):
+            eprint(f"{CLR.red}오류: '--git-url'은 'https://'로 시작해야 합니다.{CLR.reset}")
+            return 1
+    else:
+        env_urls = [u.strip() for u in os.environ.get("GIT_GETPR_GIT_URL", "").split(",") if u.strip()]
+        for u in env_urls:
+            if not u.startswith("https://"):
+                eprint(f"{CLR.red}오류: GIT_GETPR_GIT_URL 내 URL('{u}')은 'https://'로 시작해야 합니다.{CLR.reset}")
+                return 1
+        if len(env_urls) == 1:
+            git_url = env_urls[0]
+        elif len(env_urls) > 1:
+            print("🤔 환경변수(GIT_GETPR_GIT_URL)에서 사용할 Git URL을 선택해 주세요:")
+            for idx, u in enumerate(env_urls, 1):
+                print(f"  {idx}) {u}")
+            while True:
+                try:
+                    choice = input("👉 번호를 선택해 주세요 ❯ ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    return 0
+                if choice.isdigit() and 1 <= int(choice) <= len(env_urls):
+                    git_url = env_urls[int(choice) - 1]
+                    break
+                print("❌ 잘못된 선택입니다.")
+
+    if not git_url or not ns.project or not ns.resource_type or not ns.resource:
+        eprint(f"{CLR.red}오류: 필수 파라미터(--git-url/환경변수, --project, --resource-type, --resource)가 누락되었습니다.{CLR.reset}")
+        return 1
+
+    rtype = {"directory": "d", "d": "d", "file": "f", "f": "f"}.get(ns.resource_type, "")
+    if not rtype:
+        eprint(f"{CLR.red}오류: '--resource-type'은 directory, d, file, f 중 하나여야 합니다.{CLR.reset}")
+        return 1
+
+    output_path = Path(ns.output_path or Path(ns.resource).name)
+    project_url = f"{git_url.rstrip('/')}/{ns.project.lstrip('/')}"
+    actual_branch = ns.branch
+
+    if not run_git(["config", "--get", "credential.helper"]).stdout.strip():
+        run_git(["config", "--global", "credential.helper", "store"])
+
+    print("🚀 저장소 연결 및 브랜치 확인 중...")
+    ls_res = run_git(["ls-remote", "--heads", project_url, actual_branch])
+    if f"refs/heads/{actual_branch}" not in ls_res.stdout:
+        if actual_branch == "main":
+            print("ℹ️  'main' 브랜치가 발견되지 않아 'master' 브랜치로 재시도합니다.")
+            actual_branch = "master"
+        else:
+            eprint(f"❌ '{actual_branch}' 브랜치를 찾을 수 없습니다.")
+            return 1
+
+    with tempfile.TemporaryDirectory(prefix="gitctl_getpr_") as tmp_dir:
+        SPINNER.start(f"자원 다운로드 중 ({project_url})")
+        c1 = run_git(["clone", "--filter=blob:none", "--no-checkout", "--depth", "1", "--sparse", project_url, tmp_dir])
+        c2 = run_git(["sparse-checkout", "set", ns.resource], cwd=tmp_dir) if c1.returncode == 0 else c1
+        c3 = run_git(["checkout", actual_branch], cwd=tmp_dir) if c2.returncode == 0 else c2
+        SPINNER.stop("다운로드 완료" if c3.returncode == 0 else "다운로드 실패")
+        if c3.returncode != 0:
+            return 1
+
+        src_item = Path(tmp_dir) / ns.resource
+        if not src_item.exists():
+            eprint(f"❌ 요청한 자원 '{ns.resource}'을(를) 원격 저장소에서 찾을 수 없습니다.")
+            return 1
+        if rtype == "d" and not src_item.is_dir():
+            eprint(f"❌ 대상 유형 불일치: '{ns.resource}'은(는) 디렉토리가 아닙니다.")
+            return 1
+        if rtype == "f" and not src_item.is_file():
+            eprint(f"❌ 대상 유형 불일치: '{ns.resource}'은(는) 파일이 아닙니다.")
+            return 1
+
+        if src_item.is_file():
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_item, output_path)
+        else:
+            shutil.copytree(src_item, output_path, dirs_exist_ok=True)
+
+    print(f"✅ 자원 다운로드 및 처리가 완료되었습니다: {output_path}")
+    return 0
+
+
+# ==============================================================================
+# [Domain: tag]
+# ==============================================================================
+
+def _show_tag_help() -> None:
+    print(
+        """사용법:
+  gitctl tag create [<directory>] --branch <branch> [--message <msg>] [--type <type>] [--prefix <prefix>] [--suffix <suffix>]
+  gitctl tag --help
+
+옵션:
+  --branch <branch>  태그를 생성할 대상 브랜치 (필수)
+  --message <msg>    태그 메시지 (생략 시 대화형 입력 또는 타임스탬프 자동 생성)
+  --type <type>      태그 유형 (기본값: release)
+  --prefix <prefix>  태그 접두사 (기본값: 각 프로젝트 디렉토리명)
+  --suffix <suffix>  태그 접미사
+  --help             도움말 출력"""
+    )
+
+
+def handle_tag_domain(argv: List[str]) -> int:
+    """'tag' 도메인 진입점 (git-tags 기능 통합)."""
+    if not argv or argv[0] == "--help":
+        _show_tag_help()
+        return 0 if argv else 1
+
+    rest = argv[1:] if argv[0] == "create" else argv
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--branch", default="")
+    parser.add_argument("--message", default="")
+    parser.add_argument("--type", dest="tag_type", default="release")
+    parser.add_argument("--prefix", default="")
+    parser.add_argument("--suffix", default="")
+    parser.add_argument("--help", action="store_true")
+    ns, unknown = parser.parse_known_args(rest)
+    if ns.help:
+        _show_tag_help()
+        return 0
+
+    target_dir = "."
+    for tok in unknown:
+        if tok.startswith("-"):
+            eprint(f"{CLR.red}오류: 알 수 없는 옵션입니다: '{tok}'{CLR.reset}")
+            return 1
+        target_dir = tok
+
+    base_path = Path(target_dir).expanduser().resolve()
+    if not base_path.is_dir():
+        eprint(f"{CLR.red}오류: 유효한 디렉토리가 아닙니다: '{target_dir}'{CLR.reset}")
+        return 1
+    if not ns.branch:
+        eprint(f"{CLR.red}오류: '--branch'는 필수입니다.{CLR.reset}")
+        return 1
+
+    msg = ns.message
+    if not msg:
+        try:
+            msg = input("! ! ! Message has not been set. Recommend setting a message for a tag. => ").strip()
+        except (EOFError, KeyboardInterrupt):
+            msg = ""
+
+    today_str = time.strftime("%Y%m%d")
+    for subdir in sorted(p for p in base_path.iterdir() if p.is_dir()):
+        if not (subdir / ".git").exists():
+            continue
+        cwd = str(subdir)
+        cur_branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=cwd).stdout.strip()
+        has_local = run_git(["rev-parse", "--verify", ns.branch], cwd=cwd).returncode == 0
+        has_remote = run_git(["rev-parse", "--verify", f"remotes/origin/{ns.branch}"], cwd=cwd).returncode == 0
+        if not has_local and not has_remote:
+            continue
+
+        modified = False
+        try:
+            if cur_branch != ns.branch:
+                run_git(["checkout", ns.branch], cwd=cwd)
+                modified = True
+
+            prefix = ns.prefix or subdir.name
+            tag_name = f"{prefix}-{ns.tag_type}-{today_str}"
+            if ns.suffix:
+                tag_name = f"{tag_name}-{ns.suffix}"
+
+            existing = run_git(["tag", "--list", tag_name], cwd=cwd).stdout.strip().splitlines()
+            if tag_name in existing:
+                run_git(["tag", "-d", tag_name], cwd=cwd)
+                run_git(["push", "origin", "-d", tag_name], cwd=cwd)
+
+            final_msg = msg or f"tag for {ns.branch}, {time.strftime('%Y-%m-%d %H:%M:%S')}"
+            print(f"\n>>>>> {subdir.name} -> {ns.branch} ({tag_name})")
+            run_git(["tag", "-a", tag_name, "-m", final_msg], cwd=cwd, capture=False)
+            run_git(["push", "origin", tag_name], cwd=cwd, capture=False)
+        finally:
+            if modified and cur_branch:
+                run_git(["checkout", cur_branch], cwd=cwd)
+
+    return 0
+
+
+# ==============================================================================
+# [Domain: repo (init | config | modify | log-abbr)]
+# ==============================================================================
+
+def _show_repo_help() -> None:
+    print(
+        """사용법:
+  gitctl repo <액션> [옵션...]
+  gitctl repo --help
+
+액션:
+  init       기존 폴더를 Git 초기화하고 원격 연결 후 초기 커밋/병합 푸시 (git-init)
+  config     현재 저장소의 로컬 user.name 및 user.email 설정 (git-config)
+  modify     다중 저장소 원격 URL(remote-url) 또는 사용자 정보(userinfo) 일괄 변경 (git-modify)
+  log-abbr   현재 저장소 커밋 히스토리를 축약 해시 한 줄 요약으로 출력 (git-log-abbr)"""
+    )
+
+
+def handle_repo_domain(argv: List[str]) -> int:
+    """'repo' 도메인 진입점."""
+    if not argv or argv[0] == "--help":
+        _show_repo_help()
+        return 0 if argv else 1
+
+    action = argv[0]
+    rest = argv[1:]
+
+    if action == "init":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--repository", default="")
+        parser.add_argument("--branch", default="master")
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest)
+        if ns.help:
+            _show_repo_help()
+            return 0
+        if unknown or not ns.repository or not ns.branch:
+            eprint(f"{CLR.red}오류: '--repository'와 '--branch'를 확인하십시오.{CLR.reset}")
+            return 1
+        if not re.match(r"^(?:http|https|git|ssh)://", ns.repository) and not re.match(r"^[a-zA-Z0-9_.-]+@[a-zA-Z0-9_.-]+:", ns.repository):
+            if not Path(ns.repository).is_dir():
+                eprint(f"{CLR.red}오류: 입력된 로컬 저장소 경로가 존재하지 않습니다: {ns.repository}{CLR.reset}")
+                return 1
+        run_git(["init", "-b", ns.branch], capture=False)
+        if run_git(["remote", "add", "origin", ns.repository]).returncode != 0:
+            run_git(["remote", "set-url", "origin", ns.repository])
+        run_git(["add", "."], capture=False)
+        if run_git(["diff", "--staged", "--quiet"]).returncode != 0:
+            run_git(["commit", "-m", "최초 작성."], capture=False)
+        else:
+            print("[💡 안내] 새롭게 커밋할 로컬 파일이 없습니다.")
+        ls_res = run_git(["ls-remote", "--heads", "origin", ns.branch])
+        if not ls_res.stdout.strip():
+            return run_git(["push", "--set-upstream", "origin", ns.branch], capture=False).returncode
+        run_git(["fetch", "origin", ns.branch], capture=False)
+        m_res = run_git(["merge", f"origin/{ns.branch}", "--allow-unrelated-histories", "-m", "Merge remote branch"])
+        if m_res.returncode == 0:
+            return run_git(["push", "--set-upstream", "origin", ns.branch], capture=False).returncode
+        eprint("⚠️  병합 중 충돌이 발생했습니다. 수동 해결 후 커밋/푸시하십시오.")
+        if m_res.stdout or m_res.stderr:
+            eprint(f"{m_res.stdout}\n{m_res.stderr}")
+        return 1
+
+    if action == "config":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--username", default="")
+        parser.add_argument("--useremail", default="")
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest)
+        if ns.help:
+            _show_repo_help()
+            return 0
+        if unknown or (not ns.username and not ns.useremail):
+            eprint(f"{CLR.red}오류: 최소 하나의 옵션(--username 또는 --useremail)이 필요합니다.{CLR.reset}")
+            return 1
+        check_git_repository()
+        if ns.username:
+            print(f"git config user.name {ns.username}")
+            run_git(["config", "user.name", ns.username], capture=False)
+        if ns.useremail:
+            print(f"git config user.email {ns.useremail}")
+            run_git(["config", "user.email", ns.useremail], capture=False)
+        return 0
+
+    if action == "log-abbr":
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest)
+        if ns.help:
+            _show_repo_help()
+            return 0
+        if unknown:
+            eprint(f"{CLR.red}오류: 알 수 없는 옵션입니다: {' '.join(unknown)}{CLR.reset}")
+            return 1
+        check_git_repository()
+        cmd = ["log", "--abbrev-commit", "--pretty=oneline", "--decorate"]
+        if is_invoked_by_watch():
+            cmd.append("--color=always")
+        return run_git(cmd, capture=False).returncode
+
+    if action == "modify":
+        if not rest or rest[0] == "--help":
+            _show_repo_help()
+            return 0 if rest else 1
+        if rest[0] not in ("remote-url", "userinfo"):
+            eprint(f"{CLR.red}오류: 'repo modify' 서브커맨드(remote-url, userinfo)를 지정하십시오.{CLR.reset}")
+            return 1
+        sub = rest[0]
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--dir", action="append", default=[])
+        parser.add_argument("--prefix", default="")
+        parser.add_argument("--from", dest="from_str", default="")
+        parser.add_argument("--to", dest="to_str", default="")
+        parser.add_argument("--remote", default="origin")
+        parser.add_argument("--name", default="")
+        parser.add_argument("--email", default="")
+        parser.add_argument("--dry-run", action="store_true")
+        parser.add_argument("--verbose", action="store_true")
+        parser.add_argument("--help", action="store_true")
+        ns, unknown = parser.parse_known_args(rest[1:])
+        if ns.help:
+            _show_repo_help()
+            return 0
+        if unknown or not ns.dir:
+            eprint(f"{CLR.red}오류: '--dir' 옵션과 올바른 인자를 지정하십시오.{CLR.reset}")
+            return 1
+        if sub == "remote-url" and (not ns.from_str or not ns.to_str):
+            eprint(f"{CLR.red}오류: 'remote-url'에서는 '--from'과 '--to'가 필수입니다.{CLR.reset}")
+            return 1
+        if sub == "userinfo" and (not ns.name and not ns.email):
+            eprint(f"{CLR.red}오류: 'userinfo'에서는 '--name' 또는 '--email' 중 하나 이상이 필수입니다.{CLR.reset}")
+            return 1
+
+        repos = collect_target_repos(",".join(ns.dir))
+        for repo_path in repos:
+            repo_name = Path(repo_path).name
+            if ns.prefix and not repo_name.startswith(ns.prefix):
+                if ns.verbose:
+                    print(f"[SKIP] {repo_name} (prefix 불일치)")
+                continue
+            if sub == "remote-url":
+                cur_url = run_git(["remote", "get-url", ns.remote], cwd=repo_path).stdout.strip()
+                if not cur_url or ns.from_str not in cur_url:
+                    continue
+                new_url = cur_url.replace(ns.from_str, ns.to_str)
+                print(f"[{repo_name}] {cur_url} -> {new_url}")
+                if not ns.dry_run:
+                    run_git(["remote", "set-url", ns.remote, new_url], cwd=repo_path)
+            else:
+                print(f"[{repo_name}] userinfo 변경 (name={ns.name or '-'}, email={ns.email or '-'})")
+                if not ns.dry_run:
+                    if ns.name:
+                        run_git(["config", "user.name", ns.name], cwd=repo_path)
+                    if ns.email:
+                        run_git(["config", "user.email", ns.email], cwd=repo_path)
+        return 0
+
+    eprint(f"{CLR.red}오류: 알 수 없는 repo 액션입니다: '{action}'{CLR.reset}")
+    _show_repo_help()
+    return 1
+
+
+# ==============================================================================
+# [Domain: batch (status | log | pull | push)]
+# ==============================================================================
+
+def _show_batch_help() -> None:
+    print(
+        """사용법:
+  gitctl batch <status|log|pull|push> [--dir <dir>] [--projects <p1> ...] [옵션...]
+  gitctl batch --help
+
+액션:
+  status     지정 디렉토리 하위 프로젝트들의 git status 일괄 조회 (git-status-all)
+  log        지정 디렉토리 하위 프로젝트들의 git log 일괄 조회 (git-log-all)
+  pull       지정 디렉토리 하위 프로젝트들의 git pull 일괄 동기화 (git-pull-all)
+  push       지정 디렉토리 하위 프로젝트들의 add+commit+push 및 병합 일괄 수행 (git-push-all)
+
+옵션:
+  --dir <dir>        대상 루트 디렉토리 (기본값: 현재 디렉토리)
+  --projects <...>   필터링할 프로젝트 접두사 목록 (1개 이상)
+  --verbose          상세 출력 (status/log)
+  --level <N>        하위 탐색 깊이 (pull)
+  --message <msg>    일괄 커밋 메시지 (push)
+  --source <branch>  일괄 병합 소스 브랜치 (push)
+  --target <branch>  일괄 병합 타겟 브랜치 (push)
+  --help             도움말 출력"""
+    )
+
+
+def handle_batch_domain(argv: List[str]) -> int:
+    """'batch' 도메인 진입점 (git-*-all 4종 통합)."""
+    if not argv or argv[0] == "--help":
+        _show_batch_help()
+        return 0 if argv else 1
+
+    action = argv[0]
+    if action not in ("status", "log", "pull", "push"):
+        eprint(f"{CLR.red}오류: 알 수 없는 batch 액션입니다: '{action}'{CLR.reset}")
+        _show_batch_help()
+        return 1
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--dir", default=".")
+    parser.add_argument("--projects", nargs="+", default=[])
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--level", type=int, default=0)
+    parser.add_argument("--message", default="")
+    parser.add_argument("--source", default="")
+    parser.add_argument("--target", default="")
+    parser.add_argument("--help", action="store_true")
+    ns, unknown = parser.parse_known_args(argv[1:])
+    if ns.help:
+        _show_batch_help()
+        return 0
+
+    dir_arg = ns.dir
+    for tok in unknown:
+        if tok.startswith("-"):
+            eprint(f"{CLR.red}오류: 알 수 없는 옵션입니다: '{tok}'{CLR.reset}")
+            return 1
+        dir_arg = tok
+
+    base_path = Path(dir_arg).expanduser().resolve()
+    if not base_path.is_dir():
+        eprint(f"{CLR.red}오류: 유효한 디렉토리가 아닙니다: '{dir_arg}'{CLR.reset}")
+        return 1
+
+    for subdir in sorted(p for p in base_path.iterdir() if p.is_dir()):
+        if ns.projects and not any(subdir.name.startswith(pref) for pref in ns.projects):
+            continue
+        print("\n-------------------------------------------------------------")
+        print(f"- * * * * * Project: {subdir.name}")
+        print("-------------------------------------------------------------")
+        cwd = str(subdir)
+        if not (subdir / ".git").exists():
+            print(" ! ! ! This does NOT USE git as a SCM.")
+            continue
+
+        if action == "status":
+            cmd = ["status"] if ns.verbose else ["status", "--short", "--branch"]
+            run_git(cmd, cwd=cwd, capture=False)
+        elif action == "log":
+            cmd = ["log"] if ns.verbose else ["log", "--abbrev-commit", "--pretty=oneline"]
+            run_git(cmd, cwd=cwd, capture=False)
+        elif action == "pull":
+            run_git(["pull"], cwd=cwd, capture=False)
+        elif action == "push":
+            if ns.message:
+                print(" * * * add & commit & push")
+                run_git(["add", "."], cwd=cwd, capture=False)
+                run_git(["commit", "-m", ns.message], cwd=cwd, capture=False)
+                run_git(["push"], cwd=cwd, capture=False)
+            if ns.target:
+                old_cwd = os.getcwd()
+                try:
+                    os.chdir(cwd)
+                    m_args = ["--target", ns.target]
+                    if ns.source:
+                        m_args.extend(["--source", ns.source])
+                    handle_merge_domain(m_args)
+                finally:
+                    os.chdir(old_cwd)
+    return 0
+
+
+# ==============================================================================
+# [Main Dispatcher]
+# ==============================================================================
+
+DOMAIN_HANDLERS: Dict[str, Callable[[List[str]], int]] = {
+    "branch": handle_branch_domain,
+    "commit": handle_commit_domain,
+    "sync": handle_sync_domain,
+    "merge": handle_merge_domain,
+    "mrq": handle_mrq_domain,
+    "getpr": handle_getpr_domain,
+    "tag": handle_tag_domain,
+    "repo": handle_repo_domain,
+    "batch": handle_batch_domain,
+}
+
+
+def show_global_help() -> None:
+    print(
+        f"""사용법:
+  gitctl <도메인> [서브커맨드] [옵션...]
+  gitctl --version
+  gitctl --help
+
+설명:
+  Git 브랜치·커밋·병합·동기화·PR/MR·태그 및 다중 저장소 일괄 작업을
+  하나의 일관된 안전 가드레일과 인터페이스로 제어하는 통합 CLI 도구입니다.
+
+도메인:
+  branch                 로컬/원격 브랜치 목록·삭제·생성·복제·검색·보호/기본 브랜치 제어
+  commit                 커밋+푸시(push), 커밋 취소(cancel), 언스테이징(unstaged), 롤백(rollback)
+  sync                   Fast-Forward 동기화(ff), 브랜치 최신화 복귀(pull), 디렉토리 동기화 푸시(dir)
+  merge                  소스->타겟 브랜치 Pull -> Merge -> Push -> 복귀 자동화
+  mrq                    GitHub/GitLab/Git Push Options 기반 PR/MR 생성
+  getpr                  Sparse-Checkout 기반 원격 특정 파일/디렉토리 고속 다운로드
+  tag                    다중 프로젝트 표준 명명 규칙 태그 생성 및 푸시
+  repo                   저장소 초기화(init), 설정(config), 일괄 수정(modify), 축약 로그(log-abbr)
+  batch                  다중 저장소 일괄 status / log / pull / push 제어
+
+전역 옵션:
+  --version              버전 정보 출력
+  --help                 도움말 출력
+
+예시:
+  gitctl branch --all
+  gitctl branch delete --pattern "develop-2026*" --dry-run
+  gitctl commit push --add-all --message "feat: update"
+  gitctl sync ff --source main --dry-run
+  gitctl batch status --dir ~/workspace"""
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    reject_external_sudo()
+    args = list(sys.argv[1:] if argv is None else argv)
+
+    if not args or args[0] == "--help":
+        show_global_help()
+        return 0
+    if args[0] == "--version":
+        print(f"gitctl v{SCRIPT_FILE_VERSION}")
+        return 0
+
+    domain = args[0]
+    handler = DOMAIN_HANDLERS.get(domain)
+    if handler is None:
+        eprint(f"{CLR.red}오류: 알 수 없는 도메인 또는 옵션입니다: '{domain}'{CLR.reset}")
+        show_global_help()
+        return 1
+
+    return handler(args[1:])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

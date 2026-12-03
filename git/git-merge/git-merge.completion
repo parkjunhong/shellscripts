@@ -24,7 +24,7 @@
 # - $2: arg4
 # - $3: arg3
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.10.28.1"
+# readonly SCRIPT_FILE_VERSION="2026.12.03.1"
 
 _git_merge_completion() {
   local cur prev opts branches

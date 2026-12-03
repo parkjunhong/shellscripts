@@ -18,7 +18,7 @@
 #   - $2         : 현재 입력 중인 단어 (cur)
 #   - $3         : 직전에 입력된 단어 (prev)
 #
-# readonly SCRIPT_FILE_VERSION="2026.11.26.1"
+# readonly SCRIPT_FILE_VERSION="2026.12.03.1"
 
 _git_log_abbr_completion() {
   local cur opts available_opts opt word is_used

@@ -20,7 +20,7 @@ INSTALL_PACKAGES=git
 # ==============================================================================
 # 3. CLI Tools (<category>/<canonical-name>, 콤마 구분, default-server 상속 포함)
 # ==============================================================================
-TOOLS=maven/build-mvn-package, maven/update-mvn-config, git/git-commit, git/git-merge, git/git-log-abbr, git/git-getpr, git/git-branch, git/git-init, build/clean-project, utils/diff-file, docker/install-docker-dev-config
+TOOLS=maven/build-mvn-package, maven/update-mvn-config, git/gitctl, git/git-commit, git/git-merge, git/git-log-abbr, git/git-getpr, git/git-branch, git/git-init, build/clean-project, utils/diff-file, docker/install-docker-dev-config
 
 # ==============================================================================
 # 4. Installers (env/installers/ 식별자 또는 <category>/<tool>, 콤마 구분)

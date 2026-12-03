@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/git-branch.completion' into ~/.bashrc or ~/.bash_profile for personal usage.
 #   2. copy to /etc/bash_completion.d/ for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.03.4"
+# readonly SCRIPT_FILE_VERSION="2026.12.03.5"
 
 ##
 # 로컬 및 원격 저장소의 브랜치 목록을 수집하여 중복 제거 후 출력

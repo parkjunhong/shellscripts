@@ -1,271 +1,45 @@
 #!/usr/bin/env bash
+# ==============================================================================
+# @author      : parkjunhong77@gmail.com
+# @title       : git-merge
+# @license     : Apache License 2.0
+# @since       : 2026-06-23
+# @desc        : 소스->타겟 브랜치 Pull/Merge/Push/복귀 자동화 (gitctl merge 래퍼)
+# @depends     : git/gitctl
+# @installation:
+#   1. 개인 환경: sciectl install --tool git/git-merge --target local
+#   2. 시스템 전역: sciectl install --tool git/git-merge --target global
+# ==============================================================================
 
-# =======================================
-# @author   : parkjunhong77@gmail.com
-# @title    : git merge from A to B
-# @license  : Apache License 2.0
-# @since    : 2026-06-23
-# @desc     : support RHEL, Oracle Linux, Ubuntu, RockyOS
-# @installation : 
-#   1. insert 'source <path>/git-merge" into ~/bin/.bashrc or ~/bin/.bash_profile for a personal usage.
-#   2. copy the above file to /etc/bash_completion.d/ or insert 'source <path>/git-merge.completion' into /etc/bashrc for all users.
-# =======================================
+readonly SCRIPT_FILE_VERSION="2026.12.03.1"
 
-readonly SCRIPT_FILE_VERSION="2026.10.28.1"
+set -Eeuo pipefail
 
-FILENAME=$(basename "$0")
-
-##
-# 도움말 및 에러 메시지 출력
-#
-# @param $1 {string} 에러 원인 메시지 (선택)
-# @param $2 {number} 에러 발생 라인 번호 (선택)
-#
-# @return 표준 출력
-##
-help(){
-  if [ ! -z "$1" ];
-  then
-    local indent=10
-    local formatl=" - %-"$indent"s: %s\n"
-    local formatr=" - %"$indent"s: %s\n"
-    echo
-    echo "================================================================================"
-    printf "$formatl" "filename" "$FILENAME"
-    printf "$formatl" "line" "$2"
-    printf "$formatl" "callstack"
-    local idx=1
-    for func in "${FUNCNAME[@]:1}"
-    do  
-      printf "$formatr" "[$idx]" "$func"
-      ((idx++))
-    done
-    printf "$formatl" "cause" "$1"
-    echo "================================================================================"
-  fi  
-  echo  
-  echo "[사용법]"
-  echo "$FILENAME [--source <source>] [--target <target>] [--local-source]"
-  echo
-  echo "[파라미터]"
-  echo "  --source      : 소스 브랜치. 미지정 시 자동으로 검색하여 선택할 수 있습니다."
-  echo "  --target      : 타겟 브랜치. 미지정 시 자동으로 검색하여 선택할 수 있습니다."
-  echo "  --local-source: 소스 브랜치가 로컬에만 존재하는 경우 사용 (Source 브랜치의 git pull 생략)."
-  echo "  --help        : 도움말 및 사용법 출력"
-}
-
-SOURCE=""
-TARGET=""
-LOCAL_SOURCE=0
-
-while [ "$1" != "" ];
-do
-  case "$1" in
-    --source)
-      shift
-      SOURCE="$1"
-      ;;
-    --target)
-      shift
-      TARGET="$1"
-      ;;
-    --local-source)
-      LOCAL_SOURCE=1
-      ;;
-    --help)
-      help
-      exit 0
-      ;;
-    *)
-      ;;
-  esac
-  shift
-done
-
-##
-# 현재 저장소의 브랜치 목록을 읽어옵니다.
-#
-# @return 브랜치 이름들의 배열 (문자열 형태로 띄어쓰기 구분)
-##
-read-branches(){
-  local _branches=()
-  local uuid=$(uuidgen 2>/dev/null || echo "fallback-uuid")
-  while read -r branch
-  do
-    if [[ "$branch" == \** ]];then
-      _branches+=("${branch:2}")
-    elif [ "$branch" = "$uuid" ];then
-      _branches=()
-      break
-    else
-      _branches+=("$branch")
-    fi
-  done <<< "$(git branch 2>/dev/null || echo "$uuid")"
-
-  echo "${_branches[@]}"
-}
-
-##
-# 조회된 브랜치 목록을 화면에 출력합니다.
-#
-# @return 표준 출력
-##
-show-branches(){
-  echo
-  echo "* Current branches"
-  for idx in "${!BRANCHES[@]}";
-  do
-    ((idx=idx+1))
-    printf " [%2s] %s\n" "$idx" "${BRANCHES[$idx-1]}"
-  done
-  echo
-}
-
-##
-# 사용자로부터 브랜치를 선택받습니다.
-#
-# @param $1 {string} 선택할 브랜치의 목적 (예: source 또는 target)
-#
-# @return 선택된 브랜치 이름
-##
-select-branch(){
-  local index
-  read -p "Select '$1' branch [1 ~ ${#BRANCHES[@]}]: " index
-  local re="^[0-9]+$"
-  if [ -z "$index" ] || ! [[ "$index" =~ $re ]] || [ "$index" -gt "${#BRANCHES[@]}" ] || [ "$index" -lt 1 ];
-  then
-    index=$(date +%s)
+resolve_gitctl_bin() {
+  if command -v gitctl >/dev/null 2>&1; then
+    command -v gitctl
+    return 0
   fi
-  echo "${BRANCHES[$index-1]}"
+
+  local script_dir=""
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+  if [[ -x "${script_dir}/../gitctl/gitctl" ]]; then
+    printf "%s\n" "${script_dir}/../gitctl/gitctl"
+    return 0
+  fi
+
+  return 1
 }
 
-##
-# 배열 내에 특정 값이 존재하는지 확인합니다.
-#
-# @param $1 {string} 배열의 이름
-# @param $2 {string} 찾을 값
-#
-# @return 1 (존재함), 0 (존재하지 않음)
-##
-has-value(){
-  local c=0
-  local array_name="$1[@]"
-  local search_val="$2"
-  
-  for v in "${!array_name}";
-  do
-    if [ "$v" == "$search_val" ];then
-      c=1
-      break
-    fi
-  done
-
-  echo "$c"
-}
-
-##
-# 브랜치를 대화형으로 할당합니다.
-#
-# @param $1 {string} 브랜치 타입 (source | target)
-#
-# @return 전역 변수 SOURCE, TARGET 수정
-##
-assign-branch(){
-  show-branches
-  local branch=$(select-branch "$1")
-
-  if [ -z "$branch" ];then
-    help "선택된 '$1' 브랜치가 유효하지 않거나 비어 있습니다." "$LINENO"
+main() {
+  local gitctl_bin=""
+  if ! gitctl_bin="$(resolve_gitctl_bin)"; then
+    echo "❌ 오류: 'gitctl' 도구가 설치되어 있지 않습니다." >&2
+    echo "   먼저 'sciectl install --tool git/gitctl --target local' 명령으로 설치하십시오." >&2
     exit 1
   fi
-  
-  if [ "$1" == "source" ];then
-    SOURCE="$branch"
-  elif [ "$1" == "target" ];then
-    TARGET="$branch"
-  fi
+
+  exec "$gitctl_bin" merge "$@"
 }
 
-# ---------------------------------------------------------
-# Main Logic
-# ---------------------------------------------------------
-git status 1> /dev/null
-
-# 브랜치 목록 초기화
-BRANCHES=($(read-branches))
-if [ "${#BRANCHES[@]}" -lt 1 ];then
-  help "(현재 폴더 또는 상위 폴더)가 Git 저장소가 아닙니다." "$LINENO"
-  exit 1
-fi
-
-# 현재 브랜치 확인
-CUR_BRANCH=$(git branch 2> /dev/null | sed -e '/^[^*]/d' -e 's/* \(.*\)/\1/')
-
-# Source / Target 미입력 시 대화형 모드 처리 또는 현재 브랜치 자동 할당
-if [ -z "$SOURCE" ] && [ -z "$TARGET" ];then
-  assign-branch "source"
-  assign-branch "target"
-elif [ -z "$SOURCE" ];then
-  SOURCE="$CUR_BRANCH"
-elif [ -z "$TARGET" ];then
-  TARGET="$CUR_BRANCH"
-fi
-
-# 지정된 브랜치가 실제 존재하는지 검증
-_branches=( "$SOURCE" "$TARGET" )
-for _branch in "${_branches[@]}";
-do
-  if [ "$(has-value BRANCHES "$_branch")" -lt 1 ];then
-    help "브랜치('$_branch')가 존재하지 않습니다." "$LINENO"
-    exit 1
-  fi 
-done
-
-# Source와 Target이 같은지 검증
-if [ "$SOURCE" == "$TARGET" ];then
-  help "Source 브랜치와 Target 브랜치가 동일합니다." "$LINENO"
-  exit 1
-fi
-
-# Git 상태 확인 (Uncommitted 변경사항 체크)
-if ! git diff-index --quiet HEAD --; then
-  help "커밋되지 않은 변경사항이 존재합니다. 작업 내용을 커밋하거나 스태시(stash) 처리 후 다시 시도하세요." "$LINENO"
-  exit 1
-fi
-
-# Git 명령어 오류 발생 시 즉시 중단 (Fail-fast)
-set -e
-
-# 1. update from 'remote' of 'source' branch (로컬 전용 옵션 체크)
-echo
-echo " > > > git checkout \"${SOURCE}\""
-git checkout "${SOURCE}"
-
-if [ "$LOCAL_SOURCE" -eq 1 ]; then
-  echo " > > > skip 'git pull' (Local-only source branch specified)"
-else
-  git pull
-fi
-
-# 2. update from 'remote' of 'target' branch
-echo
-echo " > > > git checkout \"${TARGET}\""
-git checkout "${TARGET}"
-git pull
-
-# 3. merge from 'source' to 'target'
-echo
-echo " > > > git merge \"${SOURCE}\""
-git merge "${SOURCE}"
-
-# 4. push to 'remote' of 'target'
-echo
-echo " > > > git push"
-git push
-
-# 5. come back to 'current'
-echo 
-echo " > > > git checkout \"${CUR_BRANCH}\""
-git checkout "${CUR_BRANCH}"
-
-exit 0
+main "$@"
