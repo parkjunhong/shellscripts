@@ -10,7 +10,7 @@
 #   2. 시스템 전역: utils/scriptctl/scriptctl install --script ./git-branch --target global
 # ==============================================================================
 
-readonly SCRIPT_FILE_VERSION="2026.12.03.2"
+readonly SCRIPT_FILE_VERSION="2026.12.03.3"
 
 set -Eeuo pipefail
 
@@ -161,6 +161,40 @@ get_default_branch() {
   else
     echo "develop"
   fi
+}
+
+##
+# 삭제 대상 목록에 포함되지 않은 안전한 전환 대상 로컬 브랜치 탐색
+#
+# @param $1 {string} 삭제 예정 로컬 브랜치 배열 변수명
+# @return stdout: 전환할 브랜치명, 0: 성공, 1: 전환 가능한 브랜치 없음
+##
+resolve_switch_branch() {
+  local -n excluded_ref="$1"
+  local -A excluded_map=()
+  local ex
+  for ex in "${excluded_ref[@]}"; do
+    [[ -n "$ex" ]] && excluded_map["$ex"]=1
+  done
+
+  local cand
+  for cand in develop main master; do
+    if [[ -z "${excluded_map[$cand]:-}" ]] && git rev-parse --verify "refs/heads/${cand}" >/dev/null 2>&1; then
+      echo "$cand"
+      return 0
+    fi
+  done
+
+  local lb
+  while IFS= read -r lb; do
+    [[ -n "$lb" ]] || continue
+    if [[ -z "${excluded_map[$lb]:-}" ]]; then
+      echo "$lb"
+      return 0
+    fi
+  done < <(git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null || true)
+
+  return 1
 }
 
 ##
@@ -1100,7 +1134,12 @@ run_delete_command() {
     fi
   fi
   if [[ "$need_switch_branch" == "true" ]]; then
-    echo -e "  - 브랜치 자동 전환: ${CLR_YELLOW}현재 브랜치('${current_branch}') 삭제를 위해 '${default_branch}'(으)로 이동 후 삭제 및 잔류${CLR_RESET}"
+    local switch_preview=""
+    if switch_preview="$(resolve_switch_branch local_del_list)"; then
+      echo -e "  - 브랜치 자동 전환: ${CLR_YELLOW}현재 브랜치('${current_branch}') 선택 시 '${switch_preview}'(으)로 이동 후 삭제 및 잔류${CLR_RESET}"
+    else
+      echo -e "  - 브랜치 자동 전환: ${CLR_RED}전환 가능한 다른 로컬 브랜치가 없어 '${current_branch}' 로컬 삭제는 건너뜁니다${CLR_RESET}"
+    fi
   fi
 
   # 3-1. 번호 기반 세로 선택 목록 출력
@@ -1205,14 +1244,29 @@ run_delete_command() {
     exit 0
   fi
 
-  # 4. 현재 브랜치 삭제가 포함된 경우 기본 브랜치로 자동 이동
+  # 4. 현재 브랜치 삭제가 포함된 경우 삭제 대상에 없는 안전한 브랜치로 자동 이동
   if [[ "$need_switch_branch" == "true" ]]; then
-    echo -e "\n🔄 [브랜치 전환] 현재 브랜치('${current_branch}') 삭제를 위해 기본 브랜치('${default_branch}')(으)로 이동합니다..."
-    if ! git switch "$default_branch"; then
-      echo -e "${CLR_RED}❌ 기본 브랜치 '${default_branch}'(으)로 전환에 실패하여 작업을 중단합니다.${CLR_RESET}" >&2
-      exit 1
+    local switch_target=""
+    if ! switch_target="$(resolve_switch_branch final_local_del_list)"; then
+      echo -e "\n${CLR_YELLOW}⚠️  전환 가능한 다른 로컬 브랜치가 없어 현재 체크아웃된 '${current_branch}'의 로컬 삭제를 건너뜁니다.${CLR_RESET}" >&2
+      local -a filtered_local=()
+      for b in "${final_local_del_list[@]}"; do
+        [[ "$b" != "$current_branch" ]] && filtered_local+=("$b")
+      done
+      final_local_del_list=("${filtered_local[@]}")
+      need_switch_branch=false
+      if (( ${#final_local_del_list[@]} == 0 && ${#final_remote_del_pairs[@]} == 0 )); then
+        echo -e "${CLR_YELLOW}삭제할 대상이 남아있지 않아 작업을 종료합니다.${CLR_RESET}"
+        exit 0
+      fi
+    else
+      echo -e "\n🔄 [브랜치 전환] 현재 브랜치('${current_branch}') 삭제를 위해 '${switch_target}'(으)로 이동합니다..."
+      if ! git switch "$switch_target"; then
+        echo -e "${CLR_RED}❌ '${switch_target}' 브랜치로 전환에 실패하여 작업을 중단합니다.${CLR_RESET}" >&2
+        exit 1
+      fi
+      echo -e "${CLR_GREEN}✅ '${switch_target}' 브랜치로 안전하게 전환되었습니다.${CLR_RESET}"
     fi
-    echo -e "${CLR_GREEN}✅ '${default_branch}' 브랜치로 안전하게 전환되었습니다.${CLR_RESET}"
   fi
 
   # 5. 실제 삭제 수행

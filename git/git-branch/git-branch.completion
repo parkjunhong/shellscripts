@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/git-branch.completion' into ~/.bashrc or ~/.bash_profile for personal usage.
 #   2. copy to /etc/bash_completion.d/ for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.03.2"
+# readonly SCRIPT_FILE_VERSION="2026.12.03.3"
 
 ##
 # 로컬 및 원격 저장소의 브랜치 목록을 수집하여 중복 제거 후 출력
@@ -180,7 +180,12 @@ _git_branch_completion() {
       return 0
       ;;
     --pattern)
-      # 글롭 패턴은 사용자가 직접 입력해야 하므로 다른 옵션이나 브랜치를 추천하지 않음
+      # 글롭 패턴 작성에 참고할 수 있도록 다른 옵션명 없이 브랜치 목록만 제안
+      if [[ "$has_subcommand" == "delete" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        local branches
+        branches="$(_git_branch_get_merged_branches "$remote_val")"
+        COMPREPLY=( $(compgen -W "${branches}" -- "${cur}") )
+      fi
       return 0
       ;;
     --target)
