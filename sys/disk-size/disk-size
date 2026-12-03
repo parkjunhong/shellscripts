@@ -1,143 +1,494 @@
-#!/usr/bin/env bash
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
 
 # ==============================================================================
 # @author       : parkjunhong77@gmail.com
-# @title        : calculate directory and file sizes with high-performance batch processing
-# @description  : 디렉토리/파일 용량 계산, 고속 배치 처리 및 정렬(오름/내림차순), 재귀 탐색 지원
+# @title        : 디렉토리 및 파일 디스크 사용량 고속 분석 도구
+# @description  : os.scandir 단일 패스 순회 기반 디스크 점유 용량 계산, 정밀 바이트 정렬, 깊이 제한, 필터링 및 JSON 출력 지원
 # @license      : Apache License 2.0
 # @since        : 2026-07-14
+# @desc         : support Python 3.8+, Linux, macOS
 # @installation : scriptctl install --script disk-size
 # ==============================================================================
 
-readonly SCRIPT_FILE_VERSION="2026.11.05.1"
+from __future__ import annotations
 
-set -Eeuo pipefail
+import argparse
+from dataclasses import dataclass
+import fnmatch
+import json
+import os
+import re
+import signal
+import sys
+import threading
+import time
+from typing import Dict, List, Optional, Sequence, Tuple
 
-FILENAME=$(basename "$0")
+SCRIPT_FILE_VERSION = "2026.12.03.1"
 
-##
-# 스크립트 사용 방법 및 오류 원인을 출력합니다.
-#
-# @param $1 {string} (오류 발생 시 원인 메시지)
-# @param $2 {string} (오류 발생 라인)
-#
-# @return (도움말 내용 출력)
-##
-help(){
-  if [ ! -z "${1:-}" ];
-  then
-    local indent=10
-    local formatl=" - %-"$indent"s: %s\n"
-    local formatr=" - %"$indent"s: %s\n"
-    echo
-    echo "================================================================================"
-    printf "$formatl" "filename" "$FILENAME"
-    printf "$formatl" "line" "${2:-}"
-    printf "$formatl" "callstack"
-    local idx=1
-    for func in ${FUNCNAME[@]:1}
-    do  
-      printf "$formatr" "["$idx"]" $func
-      idx=$((idx + 1))
-    done
-    printf "$formatl" "cause" "$1"
-    echo "================================================================================"
-  fi  
-  echo  
-  echo "사용법: ./$FILENAME [옵션] [directory]"
-  echo ""
-  echo "[옵션]"
-  echo " --sort-asc  : 파일 크기 기준 오름차순(Ascending) 정렬"
-  echo " --sort-desc : 파일 크기 기준 내림차순(Descending) 정렬"
-  echo " --recursive : 하위 디렉토리 반복 탐색 활성화 (Recursive)"
-  echo " --help      : 이 도움말을 표시하고 종료합니다."
+UNIT_FACTORS: Dict[str, int] = {
+    "B": 1,
+    "K": 1024,
+    "M": 1024 ** 2,
+    "G": 1024 ** 3,
+    "T": 1024 ** 4,
+    "P": 1024 ** 5,
 }
 
-trap 'help "스크립트 실행 중 오류가 발생했습니다." "$LINENO"' ERR
+AUTO_UNITS: Tuple[Tuple[str, int], ...] = (
+    ("P", 1024 ** 5),
+    ("T", 1024 ** 4),
+    ("G", 1024 ** 3),
+    ("M", 1024 ** 2),
+    ("K", 1024),
+)
 
-DIR=""
-RECUR=0
-SORT="N"
 
-while [[ "$#" -gt 0 ]]; do
-  case "$1" in
-    --help)
-      help "" ""
-      exit 0
-      ;;
-    --sort-asc)
-      SORT="A"
-      ;;
-    --sort-desc)
-      SORT="D"
-      ;;
-    --recursive)
-      RECUR=1
-      ;;
-    -*)
-      help "잘못된 옵션입니다. arg=$1" "$LINENO"
-      exit 1
-      ;;
-    *)
-      DIR="$1"
-      ;;
-  esac
-  shift
-done
+@dataclass
+class DiskItem:
+    """개별 파일 또는 디렉토리의 디스크 사용량 측정 결과."""
 
-if [[ -z "${DIR}" ]]; then
-  DIR="."
-fi
+    item_type: str  # "d" 또는 "f"
+    size_bytes: int
+    path: str
+    depth: int
 
-if [[ ! -d "${DIR}" && ! -f "${DIR}" ]]; then
-  help "유효하지 않은 디렉토리 또는 파일입니다. input=${DIR}" "$LINENO"
-  exit 1
-fi
 
-##
-# 디렉토리 경로 마지막의 슬래시(/)를 제거합니다.
-#
-# @param $1 {string} 디렉토리 경로
-#
-# @return (echo: 정제된 디렉토리 경로)
-##
-deltailslash(){
-  if [[ "$1" == "/" ]]; then
-    echo "$1"
-  elif [[ -n "$1" && "$1" == */ ]]; then
-    echo "${1:0:$((${#1}-1))}"
-  else
-    echo "$1"
-  fi  
-}
+@dataclass
+class ScanStats:
+    """탐색 과정에서 발생한 요약 통계."""
 
-DIR=$(deltailslash "${DIR}")
+    total_root_bytes: int = 0
+    skipped_errors: int = 0
 
-find_args=( "-mindepth" "1" )
-# -r 옵션이 없으면 maxdepth를 1로 제한하여 1뎁스만 탐색
-if [[ "$RECUR" -eq 0 ]]; then
-  find_args+=( "-maxdepth" "1" )
-fi
 
-SORT_CMD="cat"
-case ${SORT} in
-  A) SORT_CMD="sort -h -t$'\t' -k1,1" ;;
-  D) SORT_CMD="sort -hr -t$'\t' -k1,1" ;;
-  N) SORT_CMD="cat" ;;
-esac
+class StepSpinner:
+    """대화형 터미널(stderr TTY) 환경에서 탐색 진행 상태를 표시하는 스레드 기반 스피너."""
 
-# 고성능 일괄 처리 파이프라인 (임시 파일 및 루프 내 다중 프로세스 생성 제거)
-has_results=0
-while IFS=$'\t' read -r raw_size path_val; do
-  [[ -z "$raw_size" || -z "$path_val" ]] && continue
-  has_results=1
-  type="f"
-  [[ -d "${path_val}" ]] && type="d"
-  printf "[%s] %6s %s\n" "${type}" "${raw_size}" "${path_val}"
-done < <(find "${DIR}" "${find_args[@]}" -print0 2>/dev/null | xargs -0 -r du -sh -l 2>/dev/null | eval "${SORT_CMD}")
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
-if [[ "$has_results" -eq 0 ]]; then
-  echo "[INFO] 탐색할 대상 파일이나 디렉토리가 없습니다."
-fi
+    def __init__(self, enabled: bool = True) -> None:
+        self.enabled = enabled and sys.stderr.isatty()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._label = ""
+        self._start_ts = 0.0
 
-exit 0
+    def start(self, label: str) -> None:
+        """스피너 애니메이션을 시작합니다."""
+        self.clear()
+        self._label = label
+        self._start_ts = time.monotonic()
+        if not self.enabled:
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._spin, daemon=True)
+        self._thread.start()
+
+    def _spin(self) -> None:
+        idx = 0
+        while not self._stop_event.is_set():
+            elapsed = int(time.monotonic() - self._start_ts)
+            frame = self.FRAMES[idx % len(self.FRAMES)]
+            sys.stderr.write(
+                f"\r\033[K  \033[36m{frame}\033[0m {self._label}: "
+                f"\033[2m진행 중... ({elapsed}s)\033[0m"
+            )
+            sys.stderr.flush()
+            idx += 1
+            self._stop_event.wait(0.15)
+
+    def clear(self) -> None:
+        """스피너 스레드를 중지하고 현재 줄을 지웁니다."""
+        if self._thread is not None:
+            self._stop_event.set()
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if self.enabled:
+            sys.stderr.write("\r\033[K")
+            sys.stderr.flush()
+
+
+def print_help(filename: str) -> None:
+    """도움말을 출력합니다."""
+    help_text = f"""
+사용법: {filename} [옵션] [directory ...]
+
+[옵션]
+  --sort-asc              파일 크기 기준 오름차순(Ascending) 정렬
+  --sort-desc             파일 크기 기준 내림차순(Descending) 정렬
+  --recursive             하위 디렉토리 반복 탐색 활성화 (Recursive)
+  --max-depth <N>         출력 최대 깊이 제한 (0 이상 정수)
+  --top <N>               정렬/필터링된 결과 중 상위 N개만 출력
+  --min-size <SIZE>       최소 크기 필터 (예: 100K, 50M, 1.5G, 1024)
+  --type <all|dir|file>   출력 대상 유형 필터 (기본값: all)
+  --exclude <PATTERN>     제외할 glob 패턴 (다중 지정 가능)
+  --total                 전체 합계 용량 및 출력 항목 수 요약 표시
+  --apparent-size         디스크 할당 블록 대신 논리적 파일 크기(st_size) 기준 계산
+  --one-file-system       시작 경로와 동일한 파일시스템(st_dev) 내부만 탐색
+  --bytes                 크기를 바이트(Byte) 단위 정수로 출력
+  --unit <auto|B|K|M|G|T> 출력 단위 지정 (기본값: auto)
+  --json                  결과를 JSON 형식으로 출력
+  --verbose               접근 불가 경로 등 상세 진단 로그를 stderr에 출력
+  --version               스크립트 버전 정보를 출력하고 종료합니다.
+  --help                  이 도움말을 표시하고 종료합니다.
+"""
+    print(help_text.strip("\n"))
+
+
+def parse_size_spec(spec: str) -> int:
+    """사람이 읽을 수 있는 크기 문자열(예: 100K, 1.5G)을 바이트 정수로 변환합니다."""
+    cleaned = spec.strip().upper()
+    if cleaned.endswith("B") and len(cleaned) >= 2 and cleaned[-2] in UNIT_FACTORS:
+        # 예: 100KB -> 100K, 10MB -> 10M
+        cleaned = cleaned[:-1]
+
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([BKMGTPE]?)", cleaned)
+    if not match:
+        raise ValueError(f"유효하지 않은 크기 형식입니다: {spec}")
+
+    number = float(match.group(1))
+    unit = match.group(2) or "B"
+    if unit not in UNIT_FACTORS:
+        raise ValueError(f"지원하지 않는 크기 단위입니다: {unit}")
+    return int(number * UNIT_FACTORS[unit])
+
+
+def format_size(size_bytes: int, unit_mode: str) -> str:
+    """바이트 정수를 지정된 단위 형식의 문자열로 변환합니다."""
+    if unit_mode == "B":
+        return str(size_bytes)
+
+    if unit_mode in UNIT_FACTORS:
+        factor = UNIT_FACTORS[unit_mode]
+        value = size_bytes / factor
+        return f"{value:.1f}{unit_mode}"
+
+    # auto 모드
+    for suffix, factor in AUTO_UNITS:
+        if size_bytes >= factor:
+            value = size_bytes / factor
+            return f"{value:.1f}{suffix}"
+    return f"{size_bytes}B"
+
+
+def strip_trailing_slash(path: str) -> str:
+    """루트('/')를 제외한 경로 끝의 슬래시를 제거합니다."""
+    if path == "/":
+        return path
+    stripped = path.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def is_excluded(name: str, rel_path: str, patterns: Sequence[str]) -> bool:
+    """파일명 또는 상대 경로가 제외 패턴과 일치하는지 확인합니다."""
+    for pat in patterns:
+        if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(rel_path, pat):
+            return True
+    return False
+
+
+def get_stat_size(stat_res: os.stat_result, apparent_size: bool) -> int:
+    """stat 결과에서 디스크 점유 크기 또는 논리적 크기를 추출합니다."""
+    if apparent_size:
+        return stat_res.st_size
+    blocks = getattr(stat_res, "st_blocks", None)
+    if blocks is not None:
+        return blocks * 512
+    return stat_res.st_size
+
+
+def scan_directory_tree(
+    root_path: str,
+    max_output_depth: Optional[int],
+    apparent_size: bool,
+    one_file_system: bool,
+    exclude_patterns: Sequence[str],
+    verbose: bool,
+    stop_requested: threading.Event,
+) -> Tuple[List[DiskItem], ScanStats]:
+    """단일 패스 os.scandir 재귀 순회로 디스크 사용량을 상향식 계산합니다."""
+    items: List[DiskItem] = []
+    stats = ScanStats()
+
+    try:
+        root_stat = os.lstat(root_path)
+    except OSError as exc:
+        stats.skipped_errors += 1
+        if verbose:
+            print(f"[WARN] 접근 불가: {root_path} ({exc})", file=sys.stderr)
+        return items, stats
+
+    root_dev = root_stat.st_dev
+
+    if not os.path.isdir(root_path) or os.path.islink(root_path):
+        file_size = get_stat_size(root_stat, apparent_size)
+        stats.total_root_bytes = file_size
+        items.append(DiskItem(item_type="f", size_bytes=file_size, path=root_path, depth=0))
+        return items, stats
+
+    def _walk(current_path: str, rel_prefix: str, depth: int, dir_stat: os.stat_result) -> int:
+        if stop_requested.is_set():
+            return 0
+
+        dir_total = 0 if apparent_size else get_stat_size(dir_stat, apparent_size=False)
+        child_items: List[DiskItem] = []
+
+        try:
+            with os.scandir(current_path) as it:
+                for entry in it:
+                    if stop_requested.is_set():
+                        break
+
+                    rel_path = entry.name if not rel_prefix else f"{rel_prefix}/{entry.name}"
+                    if exclude_patterns and is_excluded(entry.name, rel_path, exclude_patterns):
+                        continue
+
+                    try:
+                        entry_stat = entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        stats.skipped_errors += 1
+                        if verbose:
+                            print(f"[WARN] stat 실패: {entry.path} ({exc})", file=sys.stderr)
+                        continue
+
+                    if one_file_system and entry_stat.st_dev != root_dev:
+                        continue
+
+                    is_real_dir = False
+                    try:
+                        is_real_dir = entry.is_dir(follow_symlinks=False)
+                    except OSError as exc:
+                        stats.skipped_errors += 1
+                        if verbose:
+                            print(f"[WARN] 유형 확인 실패: {entry.path} ({exc})", file=sys.stderr)
+                        continue
+
+                    next_depth = depth + 1
+                    if is_real_dir:
+                        sub_total = _walk(entry.path, rel_path, next_depth, entry_stat)
+                        dir_total += sub_total
+                        if max_output_depth is None or next_depth <= max_output_depth:
+                            child_items.append(
+                                DiskItem(
+                                    item_type="d",
+                                    size_bytes=sub_total,
+                                    path=entry.path,
+                                    depth=next_depth,
+                                )
+                            )
+                    else:
+                        file_size = get_stat_size(entry_stat, apparent_size)
+                        dir_total += file_size
+                        if max_output_depth is None or next_depth <= max_output_depth:
+                            child_items.append(
+                                DiskItem(
+                                    item_type="f",
+                                    size_bytes=file_size,
+                                    path=entry.path,
+                                    depth=next_depth,
+                                )
+                            )
+        except OSError as exc:
+            stats.skipped_errors += 1
+            if verbose:
+                print(f"[WARN] 디렉토리 열기 실패: {current_path} ({exc})", file=sys.stderr)
+
+        items.extend(child_items)
+        return dir_total
+
+    total_bytes = _walk(root_path, "", 0, root_stat)
+    stats.total_root_bytes = total_bytes
+
+    if max_output_depth == 0:
+        items.append(DiskItem(item_type="d", size_bytes=total_bytes, path=root_path, depth=0))
+
+    return items, stats
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Long Option 전용 CLI 파서를 구성합니다."""
+    parser = argparse.ArgumentParser(add_help=False)
+
+    sort_group = parser.add_mutually_exclusive_group()
+    sort_group.add_argument("--sort-asc", action="store_true")
+    sort_group.add_argument("--sort-desc", action="store_true")
+
+    parser.add_argument("--recursive", action="store_true")
+    parser.add_argument("--max-depth", type=int, default=None)
+    parser.add_argument("--top", type=int, default=None)
+    parser.add_argument("--min-size", type=str, default=None)
+    parser.add_argument("--type", choices=["all", "dir", "file"], default="all")
+    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--total", action="store_true")
+    parser.add_argument("--apparent-size", action="store_true")
+    parser.add_argument("--one-file-system", action="store_true")
+
+    unit_group = parser.add_mutually_exclusive_group()
+    unit_group.add_argument("--bytes", action="store_true")
+    unit_group.add_argument("--unit", choices=["auto", "B", "K", "M", "G", "T"], default="auto")
+
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--version", action="store_true")
+    parser.add_argument("--help", action="store_true")
+    parser.add_argument("directories", nargs="*")
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """메인 진입점."""
+    filename = os.path.basename(sys.argv[0]) or "disk-size"
+    parser = build_parser()
+
+    try:
+        args, unknown = parser.parse_known_args(argv)
+    except SystemExit as exc:
+        return exc.code if isinstance(exc.code, int) else 1
+
+    if unknown:
+        print(f"[ERROR] 알 수 없는 옵션입니다: {' '.join(unknown)}", file=sys.stderr)
+        print_help(filename)
+        return 1
+
+    if args.help:
+        print_help(filename)
+        return 0
+
+    if args.version:
+        print(f"{filename} {SCRIPT_FILE_VERSION}")
+        return 0
+
+    if args.max_depth is not None and args.max_depth < 0:
+        print("[ERROR] --max-depth 값은 0 이상의 정수여야 합니다.", file=sys.stderr)
+        return 1
+
+    if args.top is not None and args.top < 1:
+        print("[ERROR] --top 값은 1 이상의 정수여야 합니다.", file=sys.stderr)
+        return 1
+
+    min_size_bytes: Optional[int] = None
+    if args.min_size is not None:
+        try:
+            min_size_bytes = parse_size_spec(args.min_size)
+        except ValueError as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+
+    target_paths = [strip_trailing_slash(p) for p in (args.directories or ["."])]
+    for path in target_paths:
+        if not os.path.exists(path) and not os.path.islink(path):
+            print(f"[ERROR] 유효하지 않은 디렉토리 또는 파일입니다: {path}", file=sys.stderr)
+            return 1
+
+    if args.max_depth is not None:
+        max_output_depth: Optional[int] = args.max_depth
+    elif args.recursive:
+        max_output_depth = None
+    else:
+        max_output_depth = 1
+
+    unit_mode = "B" if args.bytes else args.unit
+
+    stop_requested = threading.Event()
+    spinner = StepSpinner(enabled=not args.verbose and not args.json)
+
+    def _handle_signal(signum: int, _frame: object) -> None:
+        stop_requested.set()
+        spinner.clear()
+        sys.exit(128 + signum)
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    all_items: List[DiskItem] = []
+    total_root_bytes = 0
+    total_skipped = 0
+
+    spinner.start("디스크 사용량 계산 중")
+    try:
+        for path in target_paths:
+            if stop_requested.is_set():
+                break
+            scanned_items, scan_stats = scan_directory_tree(
+                root_path=path,
+                max_output_depth=max_output_depth,
+                apparent_size=args.apparent_size,
+                one_file_system=args.one_file_system,
+                exclude_patterns=args.exclude,
+                verbose=args.verbose,
+                stop_requested=stop_requested,
+            )
+            all_items.extend(scanned_items)
+            total_root_bytes += scan_stats.total_root_bytes
+            total_skipped += scan_stats.skipped_errors
+    finally:
+        spinner.clear()
+
+    # 유형 및 최소 크기 필터링 (하위 용량 합산 이후 적용)
+    filtered_items: List[DiskItem] = []
+    for item in all_items:
+        if args.type == "dir" and item.item_type != "d":
+            continue
+        if args.type == "file" and item.item_type != "f":
+            continue
+        if min_size_bytes is not None and item.size_bytes < min_size_bytes:
+            continue
+        filtered_items.append(item)
+
+    # 정렬 (동점 시 경로명 오름차순으로 결정론적 순서 유지)
+    if args.sort_asc:
+        filtered_items.sort(key=lambda x: (x.size_bytes, x.path))
+    elif args.sort_desc:
+        filtered_items.sort(key=lambda x: (-x.size_bytes, x.path))
+
+    if args.top is not None:
+        filtered_items = filtered_items[: args.top]
+
+    if args.json:
+        payload: Dict[str, object] = {
+            "unit": unit_mode,
+            "apparent_size": args.apparent_size,
+            "items": [
+                {
+                    "type": item.item_type,
+                    "size_bytes": item.size_bytes,
+                    "size_formatted": format_size(item.size_bytes, unit_mode),
+                    "path": item.path,
+                }
+                for item in filtered_items
+            ],
+            "displayed_count": len(filtered_items),
+            "skipped_errors": total_skipped,
+        }
+        if args.total:
+            payload["total_root_bytes"] = total_root_bytes
+            payload["total_root_formatted"] = format_size(total_root_bytes, unit_mode)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        if not filtered_items:
+            print("[INFO] 탐색할 대상 파일이나 디렉토리가 없습니다.")
+        else:
+            size_strs = [format_size(item.size_bytes, unit_mode) for item in filtered_items]
+            width = max(6, max(len(s) for s in size_strs))
+            for item, size_str in zip(filtered_items, size_strs):
+                print(f"[{item.item_type}] {size_str:>{width}} {item.path}")
+
+        if args.total:
+            total_str = format_size(total_root_bytes, unit_mode)
+            print(f"[TOTAL] {total_str} (표시 항목: {len(filtered_items)}개)")
+
+    if total_skipped > 0:
+        print(
+            f"[WARN] 권한 부족 등으로 {total_skipped}개 항목을 건너뛰었습니다. "
+            "(--verbose로 상세 내역 확인 가능)",
+            file=sys.stderr,
+        )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
