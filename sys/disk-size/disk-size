@@ -19,13 +19,16 @@ import fnmatch
 import json
 import os
 import re
+import shlex
+import shutil
 import signal
+import subprocess
 import sys
 import threading
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-SCRIPT_FILE_VERSION = "2026.12.03.1"
+SCRIPT_FILE_VERSION = "2026.12.03.2"
 
 UNIT_FACTORS: Dict[str, int] = {
     "B": 1,
@@ -63,6 +66,17 @@ class ScanStats:
     skipped_errors: int = 0
 
 
+def truncate_path_for_width(path: str, max_width: int) -> str:
+    """터미널 한 줄 너비를 넘지 않도록 긴 경로의 앞부분을 '...'로 줄입니다."""
+    if max_width <= 0:
+        return ""
+    if len(path) <= max_width:
+        return path
+    if max_width <= 3:
+        return "." * max_width
+    return "..." + path[-(max_width - 3) :]
+
+
 class StepSpinner:
     """대화형 터미널(stderr TTY) 환경에서 탐색 진행 상태를 표시하는 스레드 기반 스피너."""
 
@@ -73,12 +87,14 @@ class StepSpinner:
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._label = ""
+        self._detail = ""
         self._start_ts = 0.0
 
     def start(self, label: str) -> None:
         """스피너 애니메이션을 시작합니다."""
         self.clear()
         self._label = label
+        self._detail = ""
         self._start_ts = time.monotonic()
         if not self.enabled:
             return
@@ -86,15 +102,31 @@ class StepSpinner:
         self._thread = threading.Thread(target=self._spin, daemon=True)
         self._thread.start()
 
+    def update_detail(self, detail: str) -> None:
+        """현재 처리 중인 경로 등 상세 진행 텍스트를 갱신합니다."""
+        self._detail = detail
+
     def _spin(self) -> None:
         idx = 0
         while not self._stop_event.is_set():
             elapsed = int(time.monotonic() - self._start_ts)
             frame = self.FRAMES[idx % len(self.FRAMES)]
-            sys.stderr.write(
-                f"\r\033[K  \033[36m{frame}\033[0m {self._label}: "
-                f"\033[2m진행 중... ({elapsed}s)\033[0m"
-            )
+            term_cols = shutil.get_terminal_size(fallback=(80, 24)).columns
+            prefix_plain = f"  {frame} {self._label} ({elapsed}s)"
+            detail = self._detail
+            if detail and term_cols > len(prefix_plain) + 6:
+                avail = term_cols - len(prefix_plain) - 4
+                short_detail = truncate_path_for_width(detail, avail)
+                line = (
+                    f"\r\033[K  \033[36m{frame}\033[0m {self._label} "
+                    f"\033[2m({elapsed}s) - {short_detail}\033[0m"
+                )
+            else:
+                line = (
+                    f"\r\033[K  \033[36m{frame}\033[0m {self._label}: "
+                    f"\033[2m진행 중... ({elapsed}s)\033[0m"
+                )
+            sys.stderr.write(line)
             sys.stderr.flush()
             idx += 1
             self._stop_event.wait(0.15)
@@ -130,6 +162,7 @@ def print_help(filename: str) -> None:
   --bytes                 크기를 바이트(Byte) 단위 정수로 출력
   --unit <auto|B|K|M|G|T> 출력 단위 지정 (기본값: auto)
   --json                  결과를 JSON 형식으로 출력
+  --no-pager              출력 결과가 터미널을 초과해도 페이저를 사용하지 않고 한 번에 출력
   --verbose               접근 불가 경로 등 상세 진단 로그를 stderr에 출력
   --version               스크립트 버전 정보를 출력하고 종료합니다.
   --help                  이 도움말을 표시하고 종료합니다.
@@ -207,10 +240,14 @@ def scan_directory_tree(
     exclude_patterns: Sequence[str],
     verbose: bool,
     stop_requested: threading.Event,
+    on_visit: Optional[Callable[[str], None]] = None,
 ) -> Tuple[List[DiskItem], ScanStats]:
     """단일 패스 os.scandir 재귀 순회로 디스크 사용량을 상향식 계산합니다."""
     items: List[DiskItem] = []
     stats = ScanStats()
+
+    if on_visit is not None:
+        on_visit(root_path)
 
     try:
         root_stat = os.lstat(root_path)
@@ -231,6 +268,9 @@ def scan_directory_tree(
     def _walk(current_path: str, rel_prefix: str, depth: int, dir_stat: os.stat_result) -> int:
         if stop_requested.is_set():
             return 0
+
+        if on_visit is not None:
+            on_visit(current_path)
 
         dir_total = 0 if apparent_size else get_stat_size(dir_stat, apparent_size=False)
         child_items: List[DiskItem] = []
@@ -279,6 +319,8 @@ def scan_directory_tree(
                                 )
                             )
                     else:
+                        if on_visit is not None:
+                            on_visit(entry.path)
                         file_size = get_stat_size(entry_stat, apparent_size)
                         dir_total += file_size
                         if max_output_depth is None or next_depth <= max_output_depth:
@@ -330,6 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
     unit_group.add_argument("--unit", choices=["auto", "B", "K", "M", "G", "T"], default="auto")
 
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--no-pager", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--version", action="store_true")
     parser.add_argument("--help", action="store_true")
@@ -338,6 +381,54 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_pager_command() -> Optional[List[str]]:
+    """사용 가능한 시스템 페이저 명령어 리스트를 반환합니다."""
+    pager_env = os.environ.get("PAGER", "").strip()
+    if pager_env:
+        try:
+            parts = shlex.split(pager_env)
+            if parts and shutil.which(parts[0]):
+                return parts
+        except ValueError:
+            pass
+    if shutil.which("less"):
+        return ["less", "-R"]
+    if shutil.which("more"):
+        return ["more"]
+    return None
+
+
+def emit_output(output_text: str, no_pager: bool) -> None:
+    """터미널 영역 초과 여부를 판단해 필요 시 페이저로 출력합니다."""
+    if not no_pager and sys.stdout.isatty():
+        term_size = shutil.get_terminal_size(fallback=(80, 24))
+        cols = max(1, term_size.columns)
+        term_lines = max(1, term_size.lines)
+        lines = output_text.splitlines()
+        visual_lines = sum(max(1, (len(line) + cols - 1) // cols) for line in lines)
+
+        if visual_lines >= term_lines:
+            pager_cmd = resolve_pager_command()
+            if pager_cmd is not None:
+                try:
+                    proc = subprocess.Popen(
+                        pager_cmd,
+                        stdin=subprocess.PIPE,
+                        text=True,
+                        shell=False,
+                    )
+                    try:
+                        proc.communicate(input=output_text)
+                    except BrokenPipeError:
+                        pass
+                    return
+                except OSError:
+                    pass
+
+    sys.stdout.write(output_text)
+    if output_text and not output_text.endswith("\n"):
+        sys.stdout.write("\n")
+    sys.stdout.flush()
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """메인 진입점."""
     filename = os.path.basename(sys.argv[0]) or "disk-size"
@@ -420,6 +511,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 exclude_patterns=args.exclude,
                 verbose=args.verbose,
                 stop_requested=stop_requested,
+                on_visit=spinner.update_detail,
             )
             all_items.extend(scanned_items)
             total_root_bytes += scan_stats.total_root_bytes
@@ -447,6 +539,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.top is not None:
         filtered_items = filtered_items[: args.top]
 
+    output_lines: List[str] = []
     if args.json:
         payload: Dict[str, object] = {
             "unit": unit_mode,
@@ -466,19 +559,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.total:
             payload["total_root_bytes"] = total_root_bytes
             payload["total_root_formatted"] = format_size(total_root_bytes, unit_mode)
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        output_text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     else:
         if not filtered_items:
-            print("[INFO] 탐색할 대상 파일이나 디렉토리가 없습니다.")
+            output_lines.append("[INFO] 탐색할 대상 파일이나 디렉토리가 없습니다.")
         else:
             size_strs = [format_size(item.size_bytes, unit_mode) for item in filtered_items]
             width = max(6, max(len(s) for s in size_strs))
             for item, size_str in zip(filtered_items, size_strs):
-                print(f"[{item.item_type}] {size_str:>{width}} {item.path}")
+                output_lines.append(f"[{item.item_type}] {size_str:>{width}} {item.path}")
 
         if args.total:
             total_str = format_size(total_root_bytes, unit_mode)
-            print(f"[TOTAL] {total_str} (표시 항목: {len(filtered_items)}개)")
+            output_lines.append(f"[TOTAL] {total_str} (표시 항목: {len(filtered_items)}개)")
+
+        output_text = "\n".join(output_lines) + "\n"
+
+    emit_output(output_text, no_pager=args.no_pager)
 
     if total_skipped > 0:
         print(
