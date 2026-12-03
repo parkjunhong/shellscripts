@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.01.12"
+SCRIPT_FILE_VERSION="2026.12.03.1"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -82,6 +82,7 @@ COMMENT_VERSION_LINE_RE = re.compile(
 META_HEADER_RE = re.compile(
     r"(@author[ \t]*:.*parkjunhong77@gmail\.com|SCRIPT_FILE_VERSION(?:[ \t]*:[ \t]*[^=]+)?[ \t]*=)"
 )
+DEPENDS_LINE_RE = re.compile(r"^[ \t]*#[ \t]*@depends[ \t]*:[ \t]*(.+)$", re.MULTILINE)
 
 
 def echo_e(msg: str, file=None) -> None:
@@ -616,6 +617,7 @@ class AppContext:
         self.pkg_manager: Optional[PackageManagerConfig] = None
         self.executed_job_flags: Set[str] = set()
         self.manifest_synced: bool = False
+        self.verified_deps: Set[Tuple[str, str]] = set()
         self._thread_local = threading.local()
         self._ssl_ctx = ssl.create_default_context()
 
@@ -915,6 +917,21 @@ def extract_script_version_from_text(text: str) -> str:
     if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
         val = val[1:-1]
     return val.strip()
+
+
+def extract_script_depends_from_text(text: str) -> List[str]:
+    """스크립트 상단 헤더의 '# @depends: ...' 메타데이터에서 선행 의존 도구 목록을 추출합니다."""
+    head = "\n".join(text.splitlines()[:60])
+    deps: List[str] = []
+    seen: Set[str] = set()
+    for match in DEPENDS_LINE_RE.finditer(head):
+        raw_line = match.group(1).split("#", 1)[0].strip()
+        for item in raw_line.split(","):
+            dep = item.strip()
+            if dep and dep not in seen:
+                seen.add(dep)
+                deps.append(dep)
+    return deps
 
 
 def extract_script_version(file_path: Path) -> str:
@@ -2427,6 +2444,7 @@ def install_tool(
     target_scope: str = "local",
     force_overwrite: bool = False,
     auto_yes: bool = False,
+    _visited_deps: Optional[Set[str]] = None,
 ) -> None:
     """단일 커스텀 도구 및 연관 .completion, man 페이지 파일을 설치합니다."""
     func_name = "_install_tool"
@@ -2445,6 +2463,23 @@ def install_tool(
         echo_e(f" - [❌] '{target_cmd}' 도구 파일을 가져올 수 없어 설치를 생략합니다. ({resolved_ref})")
         _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 다운로드 실패 ({resolved_ref})")
         return
+
+    visited = set(_visited_deps) if _visited_deps is not None else set()
+    visited.add(resolved_ref)
+    for dep in extract_script_depends_from_text(data.decode("utf-8", errors="replace")):
+        dep_ref = resolve_tool_path(dep)
+        if dep_ref in visited or (dep_ref, target_scope) in ctx.verified_deps:
+            continue
+        echo_i(f" - 선행 의존 도구 확인/설치: '{dep}' -> '{Path(dep_ref).name}'")
+        install_tool(
+            ctx,
+            dep,
+            target_scope=target_scope,
+            force_overwrite=force_overwrite,
+            auto_yes=auto_yes,
+            _visited_deps=visited,
+        )
+        ctx.verified_deps.add((dep_ref, target_scope))
 
     with tempfile.NamedTemporaryFile("wb", prefix=f"{target_cmd}.", delete=False) as tf:
         tf.write(data)

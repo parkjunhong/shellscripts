@@ -25,7 +25,7 @@
 # - $2: arg4
 # - $3: arg3
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.10.28.1"
+# readonly SCRIPT_FILE_VERSION="2026.12.03.1"
 
 ##
 # @desc git-getpr 명령어에 대한 순차적 자동완성(Wizard) 기능을 제공합니다.

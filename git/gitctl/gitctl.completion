@@ -1,0 +1,143 @@
+# ==============================================================================
+# @author      : parkjunhong77@gmail.com
+# @title       : gitctl completion
+# @license     : Apache License 2.0
+# @since       : 2026-12-03
+# @desc        : Bash completion for gitctl
+# @installation :
+#   sciectl install --tool git/gitctl --target local
+# ==============================================================================
+# readonly SCRIPT_FILE_VERSION="2026.12.03.1"
+
+# ------------------------------------------------------------------------------
+# Bash Completion Parameter Description:
+#   COMP_WORDS : 현재 명령행의 단어 배열
+#   COMP_CWORD : 커서가 위치한 단어의 인덱스
+#   COMP_LINE  : 현재 명령행 전체 문자열
+#   COMPREPLY  : 자동완성 후보 배열
+#   $1         : 자동완성 대상 명령어 이름
+#   $2         : 현재 입력 중인 단어
+#   $3         : 직전 단어
+# ------------------------------------------------------------------------------
+
+_gitctl_get_branches() {
+  git for-each-ref --format='%(refname:short)' refs/heads/ 2>/dev/null
+}
+
+_gitctl_get_remotes() {
+  git remote 2>/dev/null
+}
+
+_gitctl_completion() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local prev="${COMP_WORDS[COMP_CWORD-1]}"
+  local domains="branch commit sync merge mrq getpr tag repo batch --version --help"
+
+  if (( COMP_CWORD == 1 )); then
+    COMPREPLY=( $(compgen -W "$domains" -- "$cur") )
+    return 0
+  fi
+
+  local domain="${COMP_WORDS[1]}"
+  local sub="${COMP_WORDS[2]:-}"
+
+  case "$prev" in
+    --remote)
+      COMPREPLY=( $(compgen -W "$(_gitctl_get_remotes)" -- "$cur") )
+      return 0
+      ;;
+    --branch|--from|--target|--source)
+      COMPREPLY=( $(compgen -W "$(_gitctl_get_branches)" -- "$cur") )
+      return 0
+      ;;
+    --scope)
+      COMPREPLY=( $(compgen -W "both local remote" -- "$cur") )
+      return 0
+      ;;
+    --resource-type)
+      COMPREPLY=( $(compgen -W "directory file d f" -- "$cur") )
+      return 0
+      ;;
+    --dir)
+      COMPREPLY=( $(compgen -d -- "$cur") )
+      return 0
+      ;;
+  esac
+
+  case "$domain" in
+    branch)
+      if (( COMP_CWORD == 2 )); then
+        COMPREPLY=( $(compgen -W "list delete add clone find protect default --all --help" -- "$cur") )
+      else
+        case "$sub" in
+          delete) COMPREPLY=( $(compgen -W "--branch --pattern --merged --target --scope --remote --dir --force --dry-run --help" -- "$cur") ) ;;
+          add)    COMPREPLY=( $(compgen -W "--branch --from --push --no-push --remote --dry-run --help" -- "$cur") ) ;;
+          clone)  COMPREPLY=( $(compgen -W "--from --branch --delete-source --remote --dir --dry-run --help" -- "$cur") ) ;;
+          find)   COMPREPLY=( $(compgen -W "--branch --remote --dir --help" -- "$cur") ) ;;
+          protect) COMPREPLY=( $(compgen -W "--list --add --remove --remote --dir --dry-run --help" -- "$cur") ) ;;
+          default) COMPREPLY=( $(compgen -W "--get --set --remote --dir --dry-run --help" -- "$cur") ) ;;
+          *)      COMPREPLY=( $(compgen -W "--all --help" -- "$cur") ) ;;
+        esac
+      fi
+      ;;
+    commit)
+      if (( COMP_CWORD == 2 )); then
+        COMPREPLY=( $(compgen -W "push cancel unstaged rollback --help" -- "$cur") )
+      else
+        case "$sub" in
+          push) COMPREPLY=( $(compgen -W "--message --add-all --yes --help" -- "$cur") ) ;;
+          *)    COMPREPLY=( $(compgen -W "--steps --commit --yes --help" -- "$cur") ) ;;
+        esac
+      fi
+      ;;
+    sync)
+      if (( COMP_CWORD == 2 )); then
+        COMPREPLY=( $(compgen -W "ff pull dir --help" -- "$cur") )
+      else
+        case "$sub" in
+          ff)   COMPREPLY=( $(compgen -W "--remote --source --target --dry-run --help" -- "$cur") ) ;;
+          pull) COMPREPLY=( $(compgen -W "$(_gitctl_get_branches) --help" -- "$cur") ) ;;
+          dir)  COMPREPLY=( $(compgen -W "--source --target --message --help" -- "$cur") ) ;;
+        esac
+      fi
+      ;;
+    merge)
+      COMPREPLY=( $(compgen -W "--source --target --local-source --help" -- "$cur") )
+      ;;
+    mrq)
+      COMPREPLY=( $(compgen -W "--source --target --title --desc --description --remote --remove-source-branch --draft --squash --assignee --milestone --label --dry-run --help" -- "$cur") )
+      ;;
+    getpr)
+      COMPREPLY=( $(compgen -W "--git-url --project --branch --resource-type --resource --output-path --help" -- "$cur") )
+      ;;
+    tag)
+      if (( COMP_CWORD == 2 )); then
+        COMPREPLY=( $(compgen -W "create --help" -- "$cur") )
+      else
+        COMPREPLY=( $(compgen -W "--branch --message --type --prefix --suffix --help" -- "$cur") )
+      fi
+      ;;
+    repo)
+      if (( COMP_CWORD == 2 )); then
+        COMPREPLY=( $(compgen -W "init config modify log-abbr --help" -- "$cur") )
+      else
+        case "$sub" in
+          init)     COMPREPLY=( $(compgen -W "--repository --branch --help" -- "$cur") ) ;;
+          config)   COMPREPLY=( $(compgen -W "--username --useremail --help" -- "$cur") ) ;;
+          modify)   COMPREPLY=( $(compgen -W "remote-url userinfo --dir --prefix --from --to --remote --name --email --dry-run --verbose --help" -- "$cur") ) ;;
+          log-abbr) COMPREPLY=( $(compgen -W "--help" -- "$cur") ) ;;
+        esac
+      fi
+      ;;
+    batch)
+      if (( COMP_CWORD == 2 )); then
+        COMPREPLY=( $(compgen -W "status log pull push --help" -- "$cur") )
+      else
+        COMPREPLY=( $(compgen -W "--dir --projects --verbose --level --message --source --target --help" -- "$cur") )
+      fi
+      ;;
+  esac
+  return 0
+}
+
+complete -F _gitctl_completion gitctl

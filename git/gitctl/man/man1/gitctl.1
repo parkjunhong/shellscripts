@@ -1,0 +1,44 @@
+.TH GITCTL 1 "2026-12-03" "gitctl 2026.12.03.1" "User Commands"
+.SH NAME
+gitctl \- Unified Git lifecycle, API, and multi-repository automation controller
+.SH SYNOPSIS
+.B gitctl
+<\fIdomain\fR> [\fIsubcommand\fR] [\fIoptions...\fR]
+.br
+.B gitctl
+[\fB\-\-version\fR | \fB\-\-help\fR]
+.SH DESCRIPTION
+.B gitctl
+is a Python 3 standard-library-only unified CLI tool that consolidates Git branch lifecycle management, commit/reset workflows, Fast-Forward synchronization, Pull/Merge Request creation, sparse-checkout downloads, tagging, repository setup, and multi-repository batch operations behind a consistent Long-Option interface.
+.SH DOMAINS
+.TP
+.B branch
+List, delete, add, clone, find, protect, and manage default branches across single or multiple repositories.
+.TP
+.B commit
+Commit and push (\fBpush\fR), soft reset (\fBcancel\fR), mixed reset (\fBunstaged\fR), and hard reset (\fBrollback\fR).
+.TP
+.B sync
+Fast-Forward remote sync (\fBff\fR), pull-and-return (\fBpull\fR), and directory sync commit/push (\fBdir\fR).
+.TP
+.B merge
+Automated pull, merge, push, and return-to-origin-branch workflow.
+.TP
+.B mrq
+Create GitHub Pull Requests, GitLab Merge Requests, or Git Push Option MRs.
+.TP
+.B getpr
+Download specific remote files or directories via Git sparse-checkout.
+.TP
+.B tag
+Create and push standardized annotated tags across multiple repositories.
+.TP
+.B repo
+Initialize repositories (\fBinit\fR), set user config (\fBconfig\fR), batch modify remotes/userinfo (\fBmodify\fR), and print abbreviated logs (\fBlog-abbr\fR).
+.TP
+.B batch
+Run \fBstatus\fR, \fBlog\fR, \fBpull\fR, or \fBpush\fR across multiple subdirectories.
+.SH OPTIONS
+All domains strictly accept Long Options (\fB\-\-option\fR) and \fB\-\-help\fR.
+.SH AUTHOR
+parkjunhong77@gmail.com
