@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/git-branch.completion' into ~/.bashrc or ~/.bash_profile for personal usage.
 #   2. copy to /etc/bash_completion.d/ for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.03.3"
+# readonly SCRIPT_FILE_VERSION="2026.12.03.4"
 
 ##
 # 로컬 및 원격 저장소의 브랜치 목록을 수집하여 중복 제거 후 출력
@@ -75,9 +75,13 @@ _git_branch_completion() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
   fi
 
-  local subcommands="delete add"
-  local delete_opts="--branch --pattern --merged --target --scope --remote --force --dry-run --help"
+  local subcommands="delete add clone find protect default"
+  local delete_opts="--branch --pattern --merged --target --scope --remote --dir --force --dry-run --help"
   local add_opts="--branch --from --push --no-push --remote --dry-run --help"
+  local clone_opts="--from --branch --delete-source --remote --dir --dry-run --help"
+  local find_opts="--branch --remote --dir --help"
+  local protect_opts="--list --add --remove --remote --dir --dry-run --help"
+  local default_opts="--get --set --remote --dir --dry-run --help"
 
   # 1. 명령줄 사전 스캔: 서브커맨드, --remote 값, 이미 사용된 옵션, --scope 값 등 추출
   local has_subcommand=""
@@ -96,7 +100,7 @@ _git_branch_completion() {
       next_w="${COMP_WORDS[idx+1]}"
     fi
 
-    if [[ -z "$has_subcommand" && ( "$w" == "delete" || "$w" == "add" ) ]]; then
+    if [[ -z "$has_subcommand" && ( "$w" == "delete" || "$w" == "add" || "$w" == "clone" || "$w" == "find" || "$w" == "protect" || "$w" == "default" ) ]]; then
       has_subcommand="$w"
       idx=$((idx + 1))
       continue
@@ -133,15 +137,27 @@ _git_branch_completion() {
         excluded_opts="${excluded_opts} --branch"
         idx=$((idx + 2))
         ;;
-      --target|--from)
+      --target|--from|--dir)
         excluded_opts="${excluded_opts} $w"
         idx=$((idx + 2))
         ;;
-      --push)
-        excluded_opts="${excluded_opts} --push --no-push"
+      --add|--remove)
+        excluded_opts="${excluded_opts} --list --add --remove"
+        idx=$((idx + 2))
+        ;;
+      --list)
+        excluded_opts="${excluded_opts} --list --add --remove"
         idx=$((idx + 1))
         ;;
-      --no-push)
+      --set)
+        excluded_opts="${excluded_opts} --get --set"
+        idx=$((idx + 2))
+        ;;
+      --get)
+        excluded_opts="${excluded_opts} --get --set"
+        idx=$((idx + 1))
+        ;;
+      --push|--no-push)
         excluded_opts="${excluded_opts} --push --no-push"
         idx=$((idx + 1))
         ;;
@@ -150,7 +166,7 @@ _git_branch_completion() {
         idx=$((idx + 1))
         ;;
       *)
-        if [[ "$has_subcommand" == "delete" ]]; then
+        if [[ "$has_subcommand" == "delete" || "$has_subcommand" == "find" ]]; then
           has_target_spec=true
         fi
         idx=$((idx + 1))
@@ -179,8 +195,18 @@ _git_branch_completion() {
       fi
       return 0
       ;;
+    --dir)
+      if [[ "$cur" == *,* ]]; then
+        local prefix="${cur%,*},"
+        local sub_cur="${cur##*,}"
+        local matches=( $(compgen -d -- "${sub_cur}") )
+        COMPREPLY=( "${matches[@]/#/${prefix}}" )
+      else
+        COMPREPLY=( $(compgen -d -- "${cur}") )
+      fi
+      return 0
+      ;;
     --pattern)
-      # 글롭 패턴 작성에 참고할 수 있도록 다른 옵션명 없이 브랜치 목록만 제안
       if [[ "$has_subcommand" == "delete" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         local branches
         branches="$(_git_branch_get_merged_branches "$remote_val")"
@@ -188,8 +214,8 @@ _git_branch_completion() {
       fi
       return 0
       ;;
-    --target)
-      if [[ "$has_subcommand" == "delete" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    --target|--set)
+      if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         local branches
         branches="$(_git_branch_get_merged_branches "$remote_val")"
         COMPREPLY=( $(compgen -W "${branches}" -- "${cur}") )
@@ -197,18 +223,17 @@ _git_branch_completion() {
       return 0
       ;;
     --from)
-      if [[ "$has_subcommand" == "add" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      if [[ "$has_subcommand" == "add" || "$has_subcommand" == "clone" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         local branches
         branches="$(_git_branch_get_merged_branches "$remote_val")"
         COMPREPLY=( $(compgen -W "${branches}" -- "${cur}") )
       fi
       return 0
       ;;
-    --branch)
-      if [[ "$has_subcommand" == "delete" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    --branch|--add|--remove)
+      if [[ "$has_subcommand" == "delete" || "$has_subcommand" == "find" || "$has_subcommand" == "protect" ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         local branches
         branches="$(_git_branch_get_merged_branches "$remote_val")"
-        # 콤마로 구분된 다중 입력 지원 (예: branch1,branch2,...)
         if [[ "$cur" == *,* ]]; then
           local prefix="${cur%,*},"
           local sub_cur="${cur##*,}"
@@ -218,7 +243,6 @@ _git_branch_completion() {
           COMPREPLY=( $(compgen -W "${branches}" -- "${cur}") )
         fi
       fi
-      # add --branch 는 신규 브랜치명 직접 입력 단계이므로 추천하지 않음
       return 0
       ;;
     *)
@@ -238,7 +262,6 @@ _git_branch_completion() {
   # 4. 서브커맨드별 잔여 옵션 및 위치 인자 추천
   case "$has_subcommand" in
     delete)
-      # --scope local 사용 시 원격 옵션(--remote) 제외
       if [[ "$scope_val" == "local" ]]; then
         excluded_opts="${excluded_opts} --remote"
       fi
@@ -246,13 +269,7 @@ _git_branch_completion() {
       local available_opts
       available_opts="$(_git_branch_filter_opts "$delete_opts" "$excluded_opts")"
 
-      if [[ "${cur}" == -* ]]; then
-        COMPREPLY=( $(compgen -W "${available_opts}" -- "${cur}") )
-        return 0
-      fi
-
-      # 이미 --pattern, --branch 또는 위치 인자 브랜치가 지정된 경우 잔여 옵션만 추천
-      if [[ "$has_target_spec" == "true" ]]; then
+      if [[ "${cur}" == -* || "$has_target_spec" == "true" ]]; then
         COMPREPLY=( $(compgen -W "${available_opts}" -- "${cur}") )
         return 0
       fi
@@ -273,9 +290,23 @@ _git_branch_completion() {
       return 0
       ;;
     add)
-      local available_opts
-      available_opts="$(_git_branch_filter_opts "$add_opts" "$excluded_opts")"
-      COMPREPLY=( $(compgen -W "${available_opts}" -- "${cur}") )
+      COMPREPLY=( $(compgen -W "$(_git_branch_filter_opts "$add_opts" "$excluded_opts")" -- "${cur}") )
+      return 0
+      ;;
+    clone)
+      COMPREPLY=( $(compgen -W "$(_git_branch_filter_opts "$clone_opts" "$excluded_opts")" -- "${cur}") )
+      return 0
+      ;;
+    find)
+      COMPREPLY=( $(compgen -W "$(_git_branch_filter_opts "$find_opts" "$excluded_opts")" -- "${cur}") )
+      return 0
+      ;;
+    protect)
+      COMPREPLY=( $(compgen -W "$(_git_branch_filter_opts "$protect_opts" "$excluded_opts")" -- "${cur}") )
+      return 0
+      ;;
+    default)
+      COMPREPLY=( $(compgen -W "$(_git_branch_filter_opts "$default_opts" "$excluded_opts")" -- "${cur}") )
       return 0
       ;;
   esac

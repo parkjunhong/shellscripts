@@ -1,4 +1,4 @@
-.TH GIT-BRANCH 1 "2026-12-03" "git-branch 2026.12.03.3" "User Commands"
+.TH GIT-BRANCH 1 "2026-12-03" "git-branch 2026.12.03.4" "User Commands"
 .SH NAME
 git-branch \- Manage Git branch lifecycles (batch deletion and single addition)
 
@@ -7,7 +7,7 @@ git-branch \- Manage Git branch lifecycles (batch deletion and single addition)
 [\fB\-\-all\fR]
 .br
 .B git-branch
-<\fIdelete\fR|\fIadd\fR>
+<\fIdelete\fR|\fIadd\fR|\fIclone\fR|\fIfind\fR|\fIprotect\fR|\fIdefault\fR>
 [\fIOPTIONS\fR]
 .br
 .B git-branch
@@ -45,6 +45,18 @@ Git 저장소에서 로컬 및 원격(\fIorigin\fR) 브랜치를 일괄 삭제(\
 .TP
 .B add
 단일 신규 브랜치를 안전하게 생성하고 원격 저장소에 자동으로 푸시 및 업스트림 트래킹을 구성합니다. (동시 다중 생성 불가, 1개 브랜치 전용)
+.TP
+.B clone
+기준 브랜치(\fB\-\-from\fR)로 전환 및 원격 최신화(\fIgit pull\fR)를 수행한 뒤 신규 브랜치(\fB\-\-branch\fR)를 복제·푸시합니다. (\fB\-\-delete-source\fR 지정 시 기준 브랜치 삭제, \fB\-\-dir\fR 다중 저장소 지원)
+.TP
+.B find
+지정 브랜치(\fB\-\-branch\fR)의 로컬 및 원격 존재 여부를 검색하여 저장소별 요약 보고를 출력합니다. (\fB\-\-dir\fR 다중 저장소 지원)
+.TP
+.B protect
+GitHub/GitLab API를 통해 원격 저장소의 보호 브랜치 목록을 조회(\fB\-\-list\fR)하거나 보호 설정(\fB\-\-add\fR) 및 해제(\fB\-\-remove\fR)를 수행합니다. (\fB\-\-dir\fR 다중 저장소 지원)
+.TP
+.B default
+GitHub/GitLab API를 통해 원격 저장소의 기본 브랜치를 조회(\fB\-\-get\fR)하거나 변경(\fB\-\-set\fR)합니다. (\fB\-\-dir\fR 다중 저장소 지원)
 
 .SH OPTIONS FOR DELETE
 .TP
