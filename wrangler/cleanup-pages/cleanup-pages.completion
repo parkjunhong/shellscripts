@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# readonly SCRIPT_FILE_VERSION="2026.12.05.1"
+
+# =======================================
+# @author : parkjunhong77@gmail.com
+# @title  : Bash completion for 'cleanup-pages'
+# @license: Apache License 2.0
+# @since  : 2026-12-05
+# @desc   : support macOS 11.2.3, Ubuntu 18.04 or higher, CentOS 7 or higher
+# =======================================
+
+# Bash Completion Parameter Description
+# 1. COMP_WORDS: an array, contains all arguments
+# 2. COMP_CWORD: an index of a cursor
+# 3. COMP_LINE: all command string
+# 4. COMPREPLY: an array, contains suggested words. words are sorted and unique.
+
+_cleanup_pages_completion() {
+    local cur prev opts i word filtered_opts
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    # 전체 지원 옵션 목록 (Long Option 전용)
+    local all_opts="--project-name --account-id --api-token --throttle --keep --dry-run --yes --no-force --timeout --retries --quiet --version --help"
+
+    # 값 입력 컨텍스트 처리
+    case "${prev}" in
+        --project-name|--account-id|--api-token)
+            # 프로젝트명, 계정 ID, 토큰은 사용자 직접 입력
+            return 0
+            ;;
+        --throttle)
+            COMPREPLY=( $(compgen -W "1 3 5 10 20" -- "${cur}") )
+            return 0
+            ;;
+        --keep)
+            COMPREPLY=( $(compgen -W "0 1 3 5 10" -- "${cur}") )
+            return 0
+            ;;
+        --timeout)
+            COMPREPLY=( $(compgen -W "10 30 60 120" -- "${cur}") )
+            return 0
+            ;;
+        --retries)
+            COMPREPLY=( $(compgen -W "0 1 3 5" -- "${cur}") )
+            return 0
+            ;;
+    esac
+
+    # 이미 입력한 옵션은 추천 목록에서 제외 (토큰 단위 정확 매칭)
+    filtered_opts=""
+    for word in ${all_opts}; do
+        local used=0
+        for (( i=1; i < COMP_CWORD; i++ )); do
+            if [[ "${COMP_WORDS[i]}" == "${word}" ]]; then
+                used=1
+                break
+            fi
+        done
+        if [[ ${used} -eq 0 ]]; then
+            filtered_opts="${filtered_opts} ${word}"
+        fi
+    done
+
+    COMPREPLY=( $(compgen -W "${filtered_opts}" -- "${cur}") )
+    return 0
+}
+
+complete -F _cleanup_pages_completion cleanup-pages
