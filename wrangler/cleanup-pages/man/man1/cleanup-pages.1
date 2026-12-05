@@ -1,0 +1,86 @@
+.TH CLEANUP-PAGES 1 "2026-12-05" "cleanup-pages 2026.12.05.1" "User Commands"
+.SH NAME
+cleanup-pages \- Delete old Cloudflare Pages deployments while preserving the active production deployment
+.SH SYNOPSIS
+.B cleanup-pages
+\fB\-\-project\-name\fR \fINAME\fR
+[\fB\-\-account\-id\fR \fIID\fR]
+[\fB\-\-api\-token\fR \fITOKEN\fR]
+[\fB\-\-throttle\fR \fIN\fR]
+[\fB\-\-keep\fR \fIN\fR]
+[\fB\-\-dry\-run\fR]
+[\fB\-\-yes\fR]
+[\fB\-\-no\-force\fR]
+[\fB\-\-timeout\fR \fISEC\fR]
+[\fB\-\-retries\fR \fIN\fR]
+[\fB\-\-quiet\fR]
+.br
+.B cleanup-pages
+[\fB\-\-version\fR | \fB\-\-help\fR]
+.SH DESCRIPTION
+.B cleanup-pages
+is a Python 3 standard-library-only CLI utility that queries a Cloudflare Pages project for its active production deployment (\fBcanonical_deployment\fR), lists all deployments across all pages, and deletes non-preserved deployments in parallel batches using the Cloudflare REST API v4.
+.PP
+All options strictly use Long Options (\fB\-\-option\fR); Short Options are not supported.
+.SH OPTIONS
+.TP
+.BI \-\-project\-name " NAME"
+Cloudflare Pages project name. Falls back to \fBCLOUDFLARE_PAGES_PROJECT\fR.
+.TP
+.BI \-\-account\-id " ID"
+Cloudflare account ID. Falls back to \fBCLOUDFLARE_ACCOUNT_ID\fR.
+.TP
+.BI \-\-api\-token " TOKEN"
+Cloudflare API token. Falls back to \fBCLOUDFLARE_API_TOKEN\fR, or prompts with masked input when attached to a TTY.
+.TP
+.BI \-\-throttle " N"
+Maximum number of concurrent delete workers per batch (default: \fB5\fR, minimum: \fB1\fR).
+.TP
+.BI \-\-keep " N"
+Number of additional newest non-canonical deployments to preserve (default: \fB0\fR).
+.TP
+.B \-\-dry\-run
+List deployments that would be preserved or deleted without sending any DELETE requests.
+.TP
+.B \-\-yes
+Skip interactive confirmation prompt before deleting deployments. Required for non-interactive execution.
+.TP
+.B \-\-no\-force
+Omit \fB?force=true\fR from DELETE requests (default includes \fB?force=true\fR to delete aliased deployments).
+.TP
+.BI \-\-timeout " SEC"
+HTTP request timeout in seconds (default: \fB30\fR).
+.TP
+.BI \-\-retries " N"
+Maximum retry attempts on HTTP 429, 5xx, or transient network errors (default: \fB3\fR).
+.TP
+.B \-\-quiet
+Minimize progress output during execution.
+.TP
+.B \-\-version
+Print version information and exit.
+.TP
+.B \-\-help
+Display usage information and exit.
+.SH ENVIRONMENT
+.TP
+.B CLOUDFLARE_ACCOUNT_ID
+Default Cloudflare account ID when \fB\-\-account\-id\fR is not supplied.
+.TP
+.B CLOUDFLARE_API_TOKEN
+Default Cloudflare API token when \fB\-\-api\-token\fR is not supplied.
+.TP
+.B CLOUDFLARE_PAGES_PROJECT
+Default Cloudflare Pages project name when \fB\-\-project\-name\fR is not supplied.
+.SH EXIT STATUS
+.TP
+.B 0
+Completed successfully, no deployments to delete, dry-run completed, or cancelled by user.
+.TP
+.B 1
+Validation failure, Cloudflare API error, active deployment not found, or one or more deletion failures.
+.TP
+.B 130
+Interrupted by user (SIGINT).
+.SH AUTHOR
+parkjunhong77@gmail.com
