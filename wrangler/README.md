@@ -8,6 +8,7 @@ Cloudflare Workers/Pages 및 D1 데이터베이스 개발, 로컬 서버 구동,
 
 | 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
 | :--- | :--- | :--- | :---: | :---: |
+| **cleanup-pages** | [`cleanup-pages/`](cleanup-pages/cleanup-pages) | Cloudflare Pages 배포판 정리 도구 (활성 프로덕션 배포 유지, 나머지 배포판 병렬 삭제, `--dry-run`, `--keep`, 429 자동 재시도) | ✅ 지원 | [상세보기](cleanup-pages/README.md) |
 | **start-wrangler** | [`start-wrangler/`](start-wrangler/start-wrangler) | Cloudflare Pages 개발 서버(`wrangler pages dev`) 구동 도구 (경로 검증, 바인딩 IP 파라미터화(`--ip`), 로컬 HTTPS 개발 환경 연동) | ✅ 지원 | [상세보기](start-wrangler/README.md) |
 | **init-wrangler-d1** | [`init-wrangler-d1/`](init-wrangler-d1/init-wrangler-d1) | Cloudflare D1 데이터베이스 스키마 초기화 및 데이터 백업 도구 (로컬/원격/전체 D1 스키마 배포, 원격 D1 데이터 로컬 마이그레이션 백업) | ✅ 지원 | [상세보기](init-wrangler-d1/README.md) |
 | **migration-d1-init-scheme** | [`migration-d1-init-scheme/`](migration-d1-init-scheme/migration-d1-init-scheme) | D1 SQL 마이그레이션용 DROP TABLE 자동 주입 전처리 도구 (CREATE TABLE 앞 DROP TABLE 구문 자동 삽입, 안전한 덮어쓰기 제어) | ✅ 지원 | [상세보기](migration-d1-init-scheme/README.md) |
@@ -19,6 +20,13 @@ Cloudflare Workers/Pages 및 D1 데이터베이스 개발, 로컬 서버 구동,
 ```plaintext
 wrangler/
 ├── README.md
+├── cleanup-pages/
+│   ├── README.md
+│   ├── cleanup-pages
+│   ├── cleanup-pages.completion
+│   └── man/
+│       └── man1/
+│           └── cleanup-pages.1
 ├── init-wrangler-d1/
 │   ├── README.md
 │   ├── init-wrangler-d1
@@ -60,11 +68,13 @@ rm -rf "${download_dir}"
 
 ```bash
 # 개인 환경 설치 (~/.local/bin, 사용자 자동완성 등록)
+sciectl install --tool wrangler/cleanup-pages --target local
 sciectl install --tool wrangler/init-wrangler-d1 --target local
 sciectl install --tool wrangler/migration-d1-init-scheme --target local
 sciectl install --tool wrangler/start-wrangler --target local
 
 # 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
+sciectl install --tool wrangler/cleanup-pages --target global
 sciectl install --tool wrangler/init-wrangler-d1 --target global
 sciectl install --tool wrangler/migration-d1-init-scheme --target global
 sciectl install --tool wrangler/start-wrangler --target global

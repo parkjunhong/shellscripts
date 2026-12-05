@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : Cloudflare Pages 배포판 정리 CLI 도구 (cleanup-pages)
+# @description  : Cloudflare Pages 프로젝트의 활성 프로덕션 배포를 유지하고 나머지 배포판을 병렬 삭제
+# @license      : Apache License 2.0
+# @since        : 2026-12-05
+# @desc         : support Python 3.8+, Linux, macOS
+# @installation : sciectl install --tool wrangler/cleanup-pages --target local
+# ==============================================================================
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import getpass
+import json
+import os
+import sys
+import time
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SCRIPT_FILE_VERSION = "2026.12.05.1"
+DEFAULT_API_BASE_URL = "https://api.cloudflare.com/client/v4"
+DEFAULT_THROTTLE = 5
+DEFAULT_KEEP = 0
+DEFAULT_TIMEOUT = 30
+DEFAULT_RETRIES = 3
+PER_PAGE = 25
+RETRYABLE_HTTP_CODES: Set[int] = {429, 500, 502, 503, 504}
+MAX_RETRY_DELAY_SECONDS = 60.0
+
+
+# ==============================================================================
+# [Core: UI / Colors]
+# ==============================================================================
+
+
+class Colors:
+    """터미널 TTY 연결 여부에 따라 ANSI 컬러 코드를 제공합니다."""
+
+    def __init__(self, enabled: Optional[bool] = None) -> None:
+        is_tty = sys.stdout.isatty() if enabled is None else enabled
+        self.reset = "\033[0m" if is_tty else ""
+        self.bold = "\033[1m" if is_tty else ""
+        self.green = "\033[32m" if is_tty else ""
+        self.yellow = "\033[33m" if is_tty else ""
+        self.red = "\033[31m" if is_tty else ""
+        self.blue = "\033[34m" if is_tty else ""
+        self.cyan = "\033[36m" if is_tty else ""
+        self.gray = "\033[90m" if is_tty else ""
+
+
+CLR = Colors()
+
+
+# ==============================================================================
+# [Models & Exceptions]
+# ==============================================================================
+
+
+class CloudflareApiError(RuntimeError):
+    """Cloudflare REST API 호출 실패 시 발생하는 예외."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class DeploymentInfo:
+    """Cloudflare Pages 개별 배포 요약 정보."""
+
+    deployment_id: str
+    environment: str = ""
+    created_on: str = ""
+    url: str = ""
+    branch: str = ""
+
+
+@dataclass(frozen=True)
+class DeleteResult:
+    """개별 배포 삭제 실행 결과."""
+
+    deployment_id: str
+    success: bool
+    error: str = ""
+
+
+# ==============================================================================
+# [HTTP Client: Cloudflare Pages API v4]
+# ==============================================================================
+
+
+def parse_retry_after(header_value: Optional[str]) -> Optional[float]:
+    """HTTP Retry-After 헤더(초 또는 HTTP-date)를 대기 초로 변환합니다."""
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+
+    try:
+        delay = float(raw)
+        if delay >= 0:
+            return min(delay, MAX_RETRY_DELAY_SECONDS)
+    except ValueError:
+        pass
+
+    try:
+        target_dt = parsedate_to_datetime(raw)
+        if target_dt.tzinfo is None:
+            target_dt = target_dt.replace(tzinfo=timezone.utc)
+        delay = (target_dt - datetime.now(timezone.utc)).total_seconds()
+        return min(max(delay, 0.0), MAX_RETRY_DELAY_SECONDS)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def format_cf_errors(payload: Any) -> str:
+    """Cloudflare API 응답의 errors 필드를 간결한 JSON 문자열로 직렬화합니다."""
+    if isinstance(payload, dict):
+        errors = payload.get("errors")
+        if errors:
+            return json.dumps(errors, ensure_ascii=False, separators=(",", ":"))
+        messages = payload.get("messages")
+        if messages:
+            return json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+class CloudflarePagesClient:
+    """Cloudflare Pages REST API v4 클라이언트 (표준 라이브러리 전용)."""
+
+    def __init__(
+        self,
+        account_id: str,
+        api_token: str,
+        project_name: str,
+        api_base_url: str = DEFAULT_API_BASE_URL,
+        timeout: int = DEFAULT_TIMEOUT,
+        retries: int = DEFAULT_RETRIES,
+    ) -> None:
+        encoded_account = urllib.parse.quote(account_id, safe="")
+        encoded_project = urllib.parse.quote(project_name, safe="")
+        normalized_base = api_base_url.rstrip("/")
+
+        self.project_url = (
+            f"{normalized_base}/accounts/{encoded_account}"
+            f"/pages/projects/{encoded_project}"
+        )
+        self.timeout = timeout
+        self.retries = retries
+        self._headers = {
+            "Authorization": f"Bearer {api_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": f"cleanup-pages/{SCRIPT_FILE_VERSION}",
+        }
+
+    def _compute_backoff(self, attempt: int, retry_after: Optional[str] = None) -> float:
+        header_delay = parse_retry_after(retry_after)
+        if header_delay is not None:
+            return header_delay
+        return min(float(2 ** attempt), MAX_RETRY_DELAY_SECONDS)
+
+    def _request_json(self, method: str, url: str) -> Dict[str, Any]:
+        last_error: Optional[CloudflareApiError] = None
+
+        for attempt in range(self.retries + 1):
+            req = urllib.request.Request(url, headers=self._headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    raw_body = resp.read().decode("utf-8", errors="replace").strip()
+                    if not raw_body:
+                        return {"success": True, "result": None, "_http_status": status}
+                    try:
+                        data = json.loads(raw_body)
+                    except json.JSONDecodeError as exc:
+                        raise CloudflareApiError(
+                            f"JSON 응답 파싱 실패 (HTTP {status}): {raw_body[:200]}",
+                            status_code=status,
+                        ) from exc
+                    if not isinstance(data, dict):
+                        raise CloudflareApiError(
+                            f"예상치 못한 응답 형식 (HTTP {status}): {type(data).__name__}",
+                            status_code=status,
+                        )
+                    return data
+
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                raw_body = ""
+                try:
+                    raw_body = exc.read().decode("utf-8", errors="replace").strip()
+                except Exception:
+                    raw_body = ""
+
+                detail = raw_body or exc.reason or f"HTTP {status}"
+                if raw_body:
+                    try:
+                        parsed = json.loads(raw_body)
+                        detail = format_cf_errors(parsed)
+                    except json.JSONDecodeError:
+                        detail = raw_body[:300]
+
+                last_error = CloudflareApiError(
+                    f"HTTP {status}: {detail}",
+                    status_code=status,
+                )
+
+                if status in RETRYABLE_HTTP_CODES and attempt < self.retries:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    time.sleep(self._compute_backoff(attempt, retry_after))
+                    continue
+                raise last_error from exc
+
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                reason = getattr(exc, "reason", exc)
+                last_error = CloudflareApiError(f"네트워크 오류: {reason}")
+                if attempt < self.retries:
+                    time.sleep(self._compute_backoff(attempt))
+                    continue
+                raise last_error from exc
+
+        assert last_error is not None
+        raise last_error
+
+    def get_canonical_deployment(self) -> DeploymentInfo:
+        """프로젝트 정보에서 현재 활성 프로덕션 배포(canonical_deployment)를 조회합니다."""
+        resp = self._request_json("GET", self.project_url)
+        if not resp.get("success"):
+            raise CloudflareApiError(
+                f"프로젝트 정보를 가져오지 못했습니다: {format_cf_errors(resp)}"
+            )
+
+        result = resp.get("result")
+        if not isinstance(result, dict):
+            raise CloudflareApiError("프로젝트 응답의 result 필드가 올바르지 않습니다.")
+
+        canonical = result.get("canonical_deployment")
+        if not isinstance(canonical, dict):
+            raise CloudflareApiError(
+                "활성 프로덕션 배포를 식별할 수 없어 삭제를 중단합니다."
+            )
+
+        prod_id = str(canonical.get("id") or "").strip()
+        if not prod_id:
+            raise CloudflareApiError(
+                "활성 프로덕션 배포를 식별할 수 없어 삭제를 중단합니다."
+            )
+
+        return self._to_deployment_info(canonical)
+
+    def list_all_deployments(self, per_page: int = PER_PAGE) -> List[DeploymentInfo]:
+        """프로젝트의 전체 배포 목록을 페이지네이션으로 순회하여 수집합니다."""
+        deployments: List[DeploymentInfo] = []
+        seen_ids: Set[str] = set()
+        page = 1
+
+        while True:
+            url = f"{self.project_url}/deployments?page={page}&per_page={per_page}"
+            resp = self._request_json("GET", url)
+            if not resp.get("success"):
+                raise CloudflareApiError(
+                    f"배포 목록 조회 실패 (page={page}): {format_cf_errors(resp)}"
+                )
+
+            items = resp.get("result")
+            if not isinstance(items, list) or not items:
+                break
+
+            added_in_page = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                dep = self._to_deployment_info(item)
+                if not dep.deployment_id or dep.deployment_id in seen_ids:
+                    continue
+                seen_ids.add(dep.deployment_id)
+                deployments.append(dep)
+                added_in_page += 1
+
+            result_info = resp.get("result_info")
+            total_pages: Optional[int] = None
+            if isinstance(result_info, dict):
+                raw_total_pages = result_info.get("total_pages")
+                if isinstance(raw_total_pages, int) and raw_total_pages >= 1:
+                    total_pages = raw_total_pages
+
+            if total_pages is not None:
+                if page >= total_pages:
+                    break
+            elif len(items) < per_page:
+                break
+
+            if added_in_page == 0:
+                break
+
+            page += 1
+
+        return deployments
+
+    def delete_deployment(self, deployment_id: str, force: bool = True) -> DeleteResult:
+        """단일 배포판을 삭제하고 결과 객체를 반환합니다."""
+        encoded_id = urllib.parse.quote(deployment_id, safe="")
+        query = "?force=true" if force else ""
+        url = f"{self.project_url}/deployments/{encoded_id}{query}"
+
+        try:
+            resp = self._request_json("DELETE", url)
+            if not resp.get("success"):
+                return DeleteResult(
+                    deployment_id=deployment_id,
+                    success=False,
+                    error=format_cf_errors(resp),
+                )
+            return DeleteResult(deployment_id=deployment_id, success=True)
+        except CloudflareApiError as exc:
+            return DeleteResult(
+                deployment_id=deployment_id,
+                success=False,
+                error=str(exc),
+            )
+
+    @staticmethod
+    def _to_deployment_info(item: Dict[str, Any]) -> DeploymentInfo:
+        trigger = item.get("deployment_trigger")
+        branch = ""
+        if isinstance(trigger, dict):
+            metadata = trigger.get("metadata")
+            if isinstance(metadata, dict):
+                branch = str(metadata.get("branch") or "")
+
+        return DeploymentInfo(
+            deployment_id=str(item.get("id") or "").strip(),
+            environment=str(item.get("environment") or ""),
+            created_on=str(item.get("created_on") or ""),
+            url=str(item.get("url") or ""),
+            branch=branch,
+        )
+
+
+# ==============================================================================
+# [Domain Logic]
+# ==============================================================================
+
+
+def partition_deployments(
+    deployments: Sequence[DeploymentInfo],
+    prod_id: str,
+    keep: int = 0,
+) -> Tuple[List[DeploymentInfo], List[DeploymentInfo]]:
+    """활성 프로덕션 배포와 추가 보존(--keep) 대상을 제외하고 삭제 대상을 분리합니다.
+
+    반환값: (extra_kept, to_delete)
+    """
+    candidates = [dep for dep in deployments if dep.deployment_id != prod_id]
+
+    if keep <= 0:
+        return [], candidates
+
+    # 모든 후보에 ISO 8601 created_on 타임스탬프가 있으면 최신순 내림차순 정렬을 보장합니다.
+    if all(dep.created_on for dep in candidates):
+        ordered = sorted(candidates, key=lambda dep: dep.created_on, reverse=True)
+    else:
+        ordered = list(candidates)
+
+    return ordered[:keep], ordered[keep:]
+
+
+def delete_in_batches(
+    client: CloudflarePagesClient,
+    targets: Sequence[DeploymentInfo],
+    throttle: int,
+    force: bool,
+    quiet: bool = False,
+    batch_size: int = PER_PAGE,
+) -> Tuple[int, List[DeleteResult]]:
+    """삭제 대상을 배치 단위로 나누어 ThreadPoolExecutor로 병렬 삭제합니다.
+
+    배치 내에서 실패가 발생하면 즉시 다음 배치를 중단하고 (삭제완료수, 실패목록)을 반환합니다.
+    """
+    deleted_total = 0
+    total_count = len(targets)
+
+    for start_idx in range(0, total_count, batch_size):
+        batch = targets[start_idx : start_idx + batch_size]
+        if not quiet:
+            print(f"{len(batch)}개의 배포 배치 삭제 중...")
+
+        failures: List[DeleteResult] = []
+        batch_succeeded = 0
+
+        with ThreadPoolExecutor(max_workers=throttle) as executor:
+            future_map = {
+                executor.submit(client.delete_deployment, dep.deployment_id, force): dep
+                for dep in batch
+            }
+            for future in as_completed(future_map):
+                result = future.result()
+                if result.success:
+                    batch_succeeded += 1
+                else:
+                    failures.append(result)
+
+        deleted_total += batch_succeeded
+
+        if failures:
+            failures.sort(key=lambda item: item.deployment_id)
+            return deleted_total, failures
+
+        if not quiet:
+            print(f"누적 삭제 완료: {deleted_total}/{total_count} 개")
+
+    return deleted_total, []
+
+
+# ==============================================================================
+# [CLI Parsing & Help]
+# ==============================================================================
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Long Option 전용 CLI 파서를 구성합니다."""
+    parser = argparse.ArgumentParser(
+        prog="cleanup-pages",
+        add_help=False,
+        allow_abbrev=False,
+    )
+
+    parser.add_argument("--project-name", dest="project_name", type=str, default=None)
+    parser.add_argument("--account-id", dest="account_id", type=str, default=None)
+    parser.add_argument("--api-token", dest="api_token", type=str, default=None)
+    parser.add_argument("--throttle", dest="throttle", type=int, default=DEFAULT_THROTTLE)
+    parser.add_argument("--keep", dest="keep", type=int, default=DEFAULT_KEEP)
+    parser.add_argument("--dry-run", dest="dry_run", action="store_true")
+    parser.add_argument("--yes", dest="yes", action="store_true")
+    parser.add_argument("--no-force", dest="no_force", action="store_true")
+    parser.add_argument("--timeout", dest="timeout", type=int, default=DEFAULT_TIMEOUT)
+    parser.add_argument("--retries", dest="retries", type=int, default=DEFAULT_RETRIES)
+    parser.add_argument("--quiet", dest="quiet", action="store_true")
+    parser.add_argument("--version", dest="version", action="store_true")
+    parser.add_argument("--help", dest="help", action="store_true")
+
+    return parser
+
+
+def print_help(prog_name: str = "cleanup-pages") -> None:
+    """표준 도움말을 출력합니다."""
+    print(f"{CLR.blue}Usage:{CLR.reset} {prog_name} [OPTIONS]")
+    print()
+    print("Cloudflare Pages 프로젝트에서 현재 활성 프로덕션 배포(canonical_deployment)를")
+    print("유지하고 나머지 배포판을 병렬로 정리하는 CLI 도구입니다. (Long Option 전용)")
+    print()
+    print(f"{CLR.yellow}Required Parameters (또는 환경변수 지정):{CLR.reset}")
+    print("      --project-name <name>    Cloudflare Pages 프로젝트 이름 (env: CLOUDFLARE_PAGES_PROJECT)")
+    print("      --account-id <id>        Cloudflare 계정 ID (env: CLOUDFLARE_ACCOUNT_ID)")
+    print("      --api-token <token>      Cloudflare API 토큰 (env: CLOUDFLARE_API_TOKEN, 미지정 시 TTY 마스킹 입력)")
+    print()
+    print(f"{CLR.yellow}Optional Parameters:{CLR.reset}")
+    print(f"      --throttle <n>           병렬 삭제 동시 워커 수 (기본값: {DEFAULT_THROTTLE}, 1 이상)")
+    print(f"      --keep <n>               활성 프로덕션 배포 외 추가 보존할 최신 배포 수 (기본값: {DEFAULT_KEEP})")
+    print("      --dry-run                실제 삭제 없이 유지 및 삭제 대상만 조회·출력")
+    print("      --yes                    삭제 전 확인 프롬프트 생략 (비대화형/CI 자동화용)")
+    print("      --no-force               DELETE 요청 시 ?force=true 파라미터 미사용 (기본: force=true)")
+    print(f"      --timeout <sec>          HTTP 요청 타임아웃 초 (기본값: {DEFAULT_TIMEOUT})")
+    print(f"      --retries <n>            429/5xx 일시 오류 최대 재시도 횟수 (기본값: {DEFAULT_RETRIES})")
+    print("      --quiet                  진행 중 상세 로그 최소화")
+    print("      --version                버전 정보 출력")
+    print("      --help                   도움말 출력")
+    print()
+    print(f"{CLR.yellow}Examples:{CLR.reset}")
+    print("  # 환경변수 인증 + Dry-run 미리보기")
+    print("  export CLOUDFLARE_ACCOUNT_ID='<account-id>'")
+    print("  export CLOUDFLARE_API_TOKEN='<api-token>'")
+    print(f"  {prog_name} --project-name my-pages-app --dry-run")
+    print()
+    print("  # 확인 없이 활성 프로덕션 1개만 남기고 병렬 5개로 정리")
+    print(f"  {prog_name} --project-name my-pages-app --throttle 5 --yes")
+    print()
+    print("  # 활성 프로덕션 + 최근 배포 3개 추가 보존")
+    print(f"  {prog_name} --project-name my-pages-app --keep 3")
+
+
+def error_message(message: str) -> None:
+    """표준 에러로 에러 메시지를 출력합니다."""
+    prefix = f"{CLR.red}Error:{CLR.reset} " if sys.stderr.isatty() else "Error: "
+    print(f"{prefix}{message}", file=sys.stderr)
+
+
+def resolve_credentials(args: argparse.Namespace) -> Tuple[str, str, str]:
+    """CLI 옵션 > 환경변수 > (토큰 한정) TTY 마스킹 입력 순으로 필수 값을 해석합니다."""
+    project_name = (args.project_name or os.environ.get("CLOUDFLARE_PAGES_PROJECT") or "").strip()
+    if not project_name:
+        raise ValueError(
+            "프로젝트 이름이 필요합니다. --project-name 옵션 또는 CLOUDFLARE_PAGES_PROJECT 환경변수를 지정하세요."
+        )
+
+    account_id = (args.account_id or os.environ.get("CLOUDFLARE_ACCOUNT_ID") or "").strip()
+    if not account_id:
+        raise ValueError(
+            "계정 ID가 필요합니다. --account-id 옵션 또는 CLOUDFLARE_ACCOUNT_ID 환경변수를 지정하세요."
+        )
+
+    api_token = (args.api_token or os.environ.get("CLOUDFLARE_API_TOKEN") or "").strip()
+    if not api_token:
+        if sys.stdin.isatty():
+            api_token = getpass.getpass("Cloudflare API Token: ").strip()
+        if not api_token:
+            raise ValueError(
+                "API 토큰이 필요합니다. CLOUDFLARE_API_TOKEN 환경변수 또는 --api-token 옵션을 지정하세요."
+            )
+
+    return project_name, account_id, api_token
+
+
+def validate_numeric_args(args: argparse.Namespace) -> None:
+    """수치형 CLI 옵션의 유효 범위를 검증합니다."""
+    if args.throttle < 1:
+        raise ValueError(f"--throttle 값은 1 이상의 정수여야 합니다. (입력값: {args.throttle})")
+    if args.keep < 0:
+        raise ValueError(f"--keep 값은 0 이상의 정수여야 합니다. (입력값: {args.keep})")
+    if args.timeout < 1:
+        raise ValueError(f"--timeout 값은 1 이상의 정수여야 합니다. (입력값: {args.timeout})")
+    if args.retries < 0:
+        raise ValueError(f"--retries 값은 0 이상의 정수여야 합니다. (입력값: {args.retries})")
+
+
+def format_deployment_line(dep: DeploymentInfo) -> str:
+    """배포 항목을 사람이 읽기 쉬운 한 줄 문자열로 포맷합니다."""
+    env_label = dep.environment or "unknown"
+    created_label = dep.created_on or "-"
+    branch_part = f" | branch={dep.branch}" if dep.branch else ""
+    return f"  - {dep.deployment_id} [{env_label}] ({created_label}{branch_part})"
+
+
+def confirm_deletion(delete_count: int, project_name: str) -> bool:
+    """대화형 터미널에서 삭제 여부를 확인합니다."""
+    if not sys.stdin.isatty():
+        raise ValueError(
+            "비대화형 환경에서는 안전을 위해 자동 삭제를 진행하지 않습니다. "
+            "삭제를 실행하려면 --yes 옵션을 명시하세요."
+        )
+    answer = input(
+        f"{CLR.yellow}[확인]{CLR.reset} '{project_name}' 프로젝트의 배포판 "
+        f"{delete_count}개를 삭제하시겠습니까? (복구 불가) [y/N]: "
+    ).strip().lower()
+    return answer in ("y", "yes")
+
+
+# ==============================================================================
+# [Main Entrypoint]
+# ==============================================================================
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    prog_name = os.path.basename(sys.argv[0]) or "cleanup-pages"
+    parser = build_parser()
+
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
+    if args.help:
+        print_help(prog_name)
+        return 0
+
+    if args.version:
+        print(f"cleanup-pages {SCRIPT_FILE_VERSION}")
+        return 0
+
+    try:
+        validate_numeric_args(args)
+        project_name, account_id, api_token = resolve_credentials(args)
+    except ValueError as exc:
+        error_message(str(exc))
+        return 1
+
+    force = not args.no_force
+    api_base_url = os.environ.get("CLOUDFLARE_API_BASE_URL", DEFAULT_API_BASE_URL)
+    client = CloudflarePagesClient(
+        account_id=account_id,
+        api_token=api_token,
+        project_name=project_name,
+        api_base_url=api_base_url,
+        timeout=args.timeout,
+        retries=args.retries,
+    )
+
+    try:
+        # 1. 현재 활성 프로덕션 배포 조회
+        canonical = client.get_canonical_deployment()
+        prod_id = canonical.deployment_id
+
+        if not args.quiet:
+            print(f"{CLR.blue}프로젝트:{CLR.reset} {project_name}")
+            print(f"{CLR.green}유지할 활성 프로덕션 배포 ID:{CLR.reset} {prod_id}")
+
+        # 2. 전체 배포 목록 조회 및 삭제 대상 분리
+        all_deployments = client.list_all_deployments(per_page=PER_PAGE)
+        extra_kept, to_delete = partition_deployments(
+            all_deployments,
+            prod_id=prod_id,
+            keep=args.keep,
+        )
+
+        if not args.quiet:
+            print(f"전체 조회된 배포 수: {len(all_deployments)} 개")
+            if extra_kept:
+                print(f"추가 보존 배포 수 (--keep {args.keep}): {len(extra_kept)} 개")
+            print(f"삭제 대상 배포 수: {len(to_delete)} 개")
+
+        if not to_delete:
+            print(f"{CLR.green}완료! 삭제할 배포가 없습니다. (유지된 활성 배포: {prod_id}){CLR.reset}")
+            return 0
+
+        # 3. Dry-run 처리
+        if args.dry_run:
+            print(f"{CLR.yellow}[DRY-RUN] 실제 삭제를 수행하지 않습니다.{CLR.reset}")
+            if extra_kept:
+                print(f"{CLR.cyan}추가 보존 예정 ({len(extra_kept)} 개):{CLR.reset}")
+                for dep in extra_kept:
+                    print(format_deployment_line(dep))
+            print(f"{CLR.yellow}삭제 예정 목록 ({len(to_delete)} 개):{CLR.reset}")
+            for dep in to_delete:
+                print(format_deployment_line(dep))
+            return 0
+
+        # 4. 삭제 확인 프롬프트
+        if not args.yes:
+            if not confirm_deletion(len(to_delete), project_name):
+                print("사용자 요청으로 삭제를 취소했습니다.")
+                return 0
+
+        # 5. 배치 단위 병렬 삭제
+        deleted_count, failures = delete_in_batches(
+            client=client,
+            targets=to_delete,
+            throttle=args.throttle,
+            force=force,
+            quiet=args.quiet,
+            batch_size=PER_PAGE,
+        )
+
+        if failures:
+            for fail in failures:
+                print(f"삭제 실패 [{fail.deployment_id}]: {fail.error}", file=sys.stderr)
+            error_message(
+                f"배치 삭제 중 {len(failures)}건 실패하여 중단했습니다. "
+                f"(중단 전 삭제 완료: {deleted_count} 개)"
+            )
+            return 1
+
+        extra_info = f", 추가 보존: {len(extra_kept)} 개" if extra_kept else ""
+        print(
+            f"{CLR.green}완료! 총 {deleted_count} 개의 배포를 삭제했습니다. "
+            f"(유지된 활성 배포: {prod_id}{extra_info}){CLR.reset}"
+        )
+        return 0
+
+    except CloudflareApiError as exc:
+        error_message(str(exc))
+        return 1
+    except ValueError as exc:
+        error_message(str(exc))
+        return 1
+    except KeyboardInterrupt:
+        print("\n사용자 요청으로 작업을 중단했습니다.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
