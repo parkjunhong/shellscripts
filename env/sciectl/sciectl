@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.03.1"
+SCRIPT_FILE_VERSION="2026.12.08.1"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -3220,6 +3220,7 @@ def cmd_list(ctx: AppContext, args: Sequence[str]) -> None:
         else:
             for name, p in (
                 ("install-temurin-25-jdk", "env/installers/install-temurin-25-jdk/install-temurin-25-jdk"),
+                ("install-temurin-27-jdk", "env/installers/install-temurin-27-jdk/install-temurin-27-jdk"),
                 ("install-maven-3.9.15", "env/installers/install-maven-3.9.15/install-maven-3.9.15"),
                 ("install-htop", "env/installers/install-htop/install-htop"),
                 ("docker/install-docker", "docker/install-docker/install-docker"),
