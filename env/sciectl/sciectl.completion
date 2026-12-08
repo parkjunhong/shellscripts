@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/sciectl.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 #   2. copy the completion file to /usr/share/bash-completion/completions/sciectl (1st) or /etc/bash_completion.d/sciectl.completion (2nd) for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.03.1"
+# readonly SCRIPT_FILE_VERSION="2026.12.08.1"
 
 # =======================================
 # [Bash Completion Parameter Description]
@@ -341,7 +341,7 @@ _sciectl_load_candidates() {
   # 1. Fallback 기본값 (네트워크 단절 및 최초 실행 비상용)
   catalog_candidates="setup-env default-server default-devops network docker install-lets-encrypt-certificate git gitlab ai-agent installer security powerdns nginx"
   tool_candidates="ai-agent/asr-cli auth/cert-to-p12 auth/request-letsenc-single-cert auth/request-letsenc-wildcard-cert auth/send-certificate build/clean-project build/deploy-profile build/remove-deploy collection/csv-to-map compress/tar-dirs db/h2-db-migrate db/mariadb-backup db/mariadb-restore defguard/defguard-versions docker/dkcontls docker/dknetcli docker/install-docker docker/install-docker-dev-config docker/pull-gitlab-images docker/setup-compose-service docker/setup-docker-compose env/sciectl es/es-index-usage es/es-search-index fail2ban/fail2ban-unbanip git/git-branch git/git-commit git/git-config git/git-ff-sync git/git-getpr git/git-init git/git-log-abbr git/git-log-all git/git-merge git/git-modify git/git-mrq git/git-pull git/git-pull-all git/git-push-after-sync git/git-push-all git/git-status-all git/git-tags gitlab/clone-gitlab-projects gitlab/gitlab-clone installer/install-albert-with-socket installer/install-antigravity-ide installer/install-antigravity-x64 installer/install-maven io/concat-files io/cplines io/csv-column-required io/validate-csv java/mac-clean-java-config java/mac-update-java-config java/update-java-config maven/build-deploy-all maven/build-mvn-package maven/mvn-deploy maven/update-mvn-config maven/upload-mvn-dependencies net/add-vlan-routes net/fwc-cli net/fwc-docker-policy net/mtr-netstat-conns net/ps-port net/scp-dir net/ssh-proxy net/sshctl nexus/nexus-assets-analyze nexus/nexus-installer nexus/nexus-maven-export nexus/nexus-maven-import nexus/nexus-snapshot-manager nginx/ngxconf-ctl powerdns/pdns-versions redis/redis-search security/authelia-crypto-hash security/ssl-del security/ssl-inst sqlldr/match-error-lnb sudo/sudoers-cli sys/cat-cli sys/copy-suffix sys/disk-size sys/patch-info sys/remove-service sys/ren-files sys/sys-info sys/vim-cli utils/autotail utils/canonical-status utils/check-number-inline utils/csv-count-checker utils/diff-file utils/grep-files utils/gz-ext-latest utils/modify-enc-str utils/replace-codeblock utils/replace-files utils/scp-con-gen utils/scriptctl utils/sna-files utils/ssh-con-gen utils/uuid-list"
-  installer_candidates="docker/install-docker install-htop install-maven-3.9.15 install-temurin-25-jdk"
+  installer_candidates="docker/install-docker install-htop install-maven-3.9.15 install-temurin-25-jdk install-temurin-27-jdk"
   command_candidates="firewall-cmd-set-priority"
   key_candidates="letsencrypt ymtech-internal"
   step_candidates="sudoers remove-packages install-packages default-opts installers tools commands ssh-key"

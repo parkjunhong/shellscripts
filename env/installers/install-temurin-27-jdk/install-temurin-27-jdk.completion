@@ -1,0 +1,53 @@
+# shellcheck shell=bash
+# =======================================
+# @author   : parkjunhong77@gmail.com
+# @title    : install temurin 27 jdk bash completion.
+# @license  : Apache License 2.0
+# @since    : 2026-12-08
+# @desc     : support Ubuntu 24.04+, RockyOS 9+, RHEL 9+, CentOS Stream 9+, macOS (Homebrew)
+# @installation :
+#   1. insert 'source <path>/install-temurin-27-jdk.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
+#   2. copy the completion file to /usr/share/bash-completion/completions/install-temurin-27-jdk or /etc/bash_completion.d/install-temurin-27-jdk.completion for all users.
+# =======================================
+# readonly SCRIPT_FILE_VERSION="2026.12.08.1"
+
+# =======================================
+# [Bash Completion Parameter Description]
+# 1. COMP_WORDS: an array containing all individual words in the current command line
+#    (현재 커맨드 라인에 입력된 단어들의 배열)
+# 2. COMP_CWORD: an index of the word containing the current cursor position
+#    (현재 커서가 위치한 단어의 인덱스)
+# 3. COMP_LINE: the current command line string
+#    (현재까지 커맨드 라인에 입력된 전체 문자열)
+# 4. COMPREPLY: an array variable from which Bash reads the possible completions
+#    (bash completion이 제안할 단어들의 배열)
+#
+# Arguments of completion function:
+# - $1: name of the command whose arguments are being completed (명령의 이름)
+# - $2: word being completed (현재 커서에서 완성하려고 하는 단어)
+# - $3: word preceding the word being completed (현재 완성하려는 단어의 바로 이전 단어)
+# =======================================
+
+##
+# install-temurin-27-jdk 명령어의 Bash 자동완성 후보를 생성합니다.
+#
+# @param $1 {string} 명령어 이름
+# @param $2 {string} 현재 완성 중인 단어
+# @param $3 {string} 직전 단어
+#
+# @return 0: 완료
+##
+_install_temurin_27_jdk() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local opts="--help"
+
+  COMPREPLY=()
+  if [[ "$cur" == -* ]]; then
+    mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
+  else
+    mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
+  fi
+  return 0
+}
+
+complete -F _install_temurin_27_jdk install-temurin-27-jdk

@@ -12,6 +12,7 @@
 | :--- | :--- | :--- | :--- |
 | `install-htop` | [`install-htop`](./install-htop/) | 프로세스 및 리소스 모니터링 유틸리티(htop) 설치 (EPEL/APT/Homebrew) | Ubuntu, RHEL/Rocky, macOS |
 | `install-temurin-25-jdk` | [`install-temurin-25-jdk`](./install-temurin-25-jdk/) | Eclipse Temurin 25 JDK 공식 패키지 자동 설치 | Ubuntu, RHEL/Rocky, macOS |
+| `install-temurin-27-jdk` | [`install-temurin-27-jdk`](./install-temurin-27-jdk/) | Eclipse Temurin 27 JDK 공식 패키지 자동 설치 | Ubuntu, RHEL/Rocky, macOS |
 | `install-maven-3.9.15` | [`install-maven-3.9.15`](./install-maven-3.9.15/) | Apache Maven 3.9.15 바이너리 배포판 다운로드 및 `/opt` 설치 | Linux 전용 |
 
 ---
