@@ -18,6 +18,7 @@
 | **fwc-cli** | [`fwc-cli/`](fwc-cli/fwc-cli) | firewalld Zone별 규칙(IP, 포트, 서비스, 리치룰 등) 조회·추가·삭제·초기화 CLI 래퍼 | ✅ 지원 | [상세보기](fwc-cli/README.md) |
 | **mtr-netstat-conns** | [`mtr-netstat-conns/`](mtr-netstat-conns/mtr-netstat-conns) | netstat 연결 상태 모니터링 및 다중 파이프라인 필터링·정렬 | ✅ 지원 | [상세보기](mtr-netstat-conns/README.md) |
 | **scp-dir** | [`scp-dir/`](scp-dir/scp-dir) | `sshpass` 기반 비밀번호 자동 인증을 통한 원격 디렉토리 생성 및 파일/디렉토리 복사(SCP) | ✅ 지원 | [상세보기](scp-dir/README.md) |
+| **nicctl** | [`nicctl/`](nicctl/nicctl) | Python 3 표준 라이브러리 기반 통합 NIC 조회·실시간 TUI 모니터링 및 IP/DNS 백엔드(`NetworkManager`/`Netplan`/`networkd`) 제어 | ✅ 지원 | [상세보기](nicctl/README.md) |
 
 ---
 
@@ -53,6 +54,7 @@ sciectl install --tool net/add-vlan-routes --target local
 sciectl install --tool net/fwc-cli --target local
 sciectl install --tool net/fwc-docker-policy --target local
 sciectl install --tool net/mtr-netstat-conns --target local
+sciectl install --tool net/nicctl --target local
 sciectl install --tool net/ps-port --target local
 sciectl install --tool net/scp-dir --target local
 sciectl install --tool net/ssh-proxy --target local
@@ -63,6 +65,7 @@ sciectl install --tool net/add-vlan-routes --target global
 sciectl install --tool net/fwc-cli --target global
 sciectl install --tool net/fwc-docker-policy --target global
 sciectl install --tool net/mtr-netstat-conns --target global
+sciectl install --tool net/nicctl --target global
 sciectl install --tool net/ps-port --target global
 sciectl install --tool net/scp-dir --target global
 sciectl install --tool net/ssh-proxy --target global
