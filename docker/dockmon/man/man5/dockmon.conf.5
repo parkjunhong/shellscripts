@@ -1,0 +1,77 @@
+.TH DOCKMON.CONF 5 "2026-12-10" "dockmon 2026.12.10.1" "File Formats"
+.SH NAME
+dockmon.conf \- configuration file format for dockmon
+
+.SH SYNOPSIS
+.B $XDG_CONFIG_HOME/dockmon/config.json
+.br
+.B ~/.config/dockmon/config.json
+
+.SH DESCRIPTION
+.B config.json
+은
+.BR dockmon (1)
+에서 사용하는 일반 동작 옵션 및 컨테이너/이미지 테이블 컬럼 구성을 저장하는 JSON 설정 파일입니다.
+TUI 내에서 \fBF2\fR 또는 \fBs\fR 키로 컬럼 설정 모달을 열어 변경 후 \fBEnter\fR로 저장하면 자동으로 갱신됩니다.
+
+.SH LOCATION
+기본 설정 파일 경로는 XDG Base Directory 규격을 따릅니다:
+.nf
+  Directory: $XDG_CONFIG_HOME/dockmon (미설정 시 ~/.config/dockmon)
+  File     : $XDG_CONFIG_HOME/dockmon/config.json
+.fi
+\fB\-\-config\fR \fIPATH\fR 옵션을 사용하면 사용자 지정 경로의 설정 파일을 읽고 저장할 수 있습니다.
+
+.SH FORMAT
+설정 파일은 UTF\-8 인코딩 JSON 객체이며 주요 속성은 다음과 같습니다.
+
+.TP
+.B version (integer)
+[필수, 기본값: 1] 설정 파일 스키마 버전.
+.TP
+.B general.refresh_interval_sec (number)
+[선택, 기본값: 1.0] 기본 데이터 갱신 주기(초). 허용 범위는 0.5 ~ 60.0 입니다.
+.TP
+.B general.show_all_containers (boolean)
+[선택, 기본값: true] \fBtrue\fR이면 중지된 컨테이너까지 모두 표시하고, \fBfalse\fR이면 실행 중인 컨테이너만 표시합니다.
+.TP
+.B general.show_all_images (boolean)
+[선택, 기본값: true] \fBtrue\fR이면 중간 레이어(\fI<none>\fR) 포함 전체 이미지를 표시합니다.
+.TP
+.B general.split_ratio_vertical (number)
+[선택, 기본값: 0.55] 상단(Containers/Images) 패널과 하단(Bridge Networks) 패널의 수직 분할 비율 (0.30 ~ 0.75).
+.TP
+.B tables.containers.columns / tables.images.columns (array of objects)
+[선택] 각 테이블의 컬럼 정의 목록입니다. 각 원소는 \fBkey\fR(식별자), \fBlabel\fR(표시 헤더),
+\fBvisible\fR(노출 여부), \fBorder\fR(출력 순서), \fBmin_width\fR(최소 폭), \fBweight\fR(가중치)를 가집니다.
+
+.SH EXAMPLE
+.nf
+{
+  "version": 1,
+  "general": {
+    "refresh_interval_sec": 1.0,
+    "show_all_containers": true,
+    "show_all_images": true,
+    "split_ratio_vertical": 0.55
+  },
+  "tables": {
+    "containers": {
+      "columns": [
+        { "key": "NAMES", "label": "NAMES", "visible": true, "order": 1, "min_width": 16, "weight": 2.0 },
+        { "key": "STATUS", "label": "STATUS", "visible": true, "order": 2, "min_width": 14, "weight": 1.0 },
+        { "key": "IMAGE", "label": "IMAGE", "visible": true, "order": 3, "min_width": 20, "weight": 2.5 },
+        { "key": "PORTS", "label": "PORTS", "visible": true, "order": 4, "min_width": 18, "weight": 2.0 },
+        { "key": "ID", "label": "CONTAINER ID", "visible": true, "order": 5, "min_width": 12, "weight": 0.5 }
+      ]
+    }
+  }
+}
+.fi
+.PP
+
+.SH SEE ALSO
+.BR dockmon (1)
+
+.SH AUTHOR
+Written by parkjunhong77 <parkjunhong77@gmail.com>.
