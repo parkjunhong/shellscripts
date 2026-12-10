@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 
-SCRIPT_FILE_VERSION = "2026.12.10.5"
+SCRIPT_FILE_VERSION = "2026.12.10.6"
 DISPLAY_VERSION = "v1.0"
 BACKUP_ROOT_DIR = Path("/tmp/nicctl_backup")
 SYSFS_NET_DIR = Path("/sys/class/net")
@@ -1498,6 +1498,7 @@ def cmd_mon(args: argparse.Namespace) -> int:
                 stdscr.refresh()
             time.sleep(0.05)
 
+    _configure_curses_escdelay()
     try:
         curses.wrapper(_run_curses_mon)
     except KeyboardInterrupt:
@@ -1615,6 +1616,15 @@ def cmd_link_state(args: argparse.Namespace, bring_up: bool) -> int:
 # [Curses Interactive Dashboard (TUI)]
 # ==============================================================================
 
+def _configure_curses_escdelay() -> None:
+    os.environ.setdefault("ESCDELAY", "25")
+    if hasattr(curses, "set_escdelay"):
+        try:
+            curses.set_escdelay(25)
+        except curses.error:
+            pass
+
+
 def _safe_curs_set(visibility: int) -> None:
     try:
         curses.curs_set(visibility)
@@ -1623,6 +1633,7 @@ def _safe_curs_set(visibility: int) -> None:
 
 
 def _init_curses_theme() -> None:
+    _configure_curses_escdelay()
     if curses.has_colors():
         curses.start_color()
         curses.use_default_colors()
@@ -2066,7 +2077,7 @@ def run_tui(verbose: bool = False) -> int:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         log_error("대화형 TUI 대시보드는 TTY 터미널 환경에서만 실행할 수 있습니다. (CLI 조회는 'nicctl info' 사용)")
         return 1
-    os.environ.setdefault("ESCDELAY", "25")
+    _configure_curses_escdelay()
     inspector = NetworkInspector(verbose=verbose)
     adapter = BackendDetector(verbose=verbose).detect()
     tui = NicDashboardTUI(inspector, adapter)
