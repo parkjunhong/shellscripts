@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-10" "dockmon 2026.12.10.1" "User Commands"
+.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.1" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -27,8 +27,8 @@ Rootless 환경에서는 \fBrootlesskit\fR 자식 프로세스 PID를 탐색해 
 UI 입력 블로킹을 방지합니다.
 .IP \(bu 2
 \fB긴 텍스트 잘림(Truncation) 방지 3중 장치\fR:
-컬럼별 최소 폭과 가중치 기반 동적 폭 분배, 가로 스크롤(\fB←/→\fR),
-그리고 선택 행의 전체 필드를 자동 줄바꿈으로 표시하는 \fBEnter\fR Inspect 모달을 제공합니다.
+컬럼별 최소 폭과 가중치 기반 동적 폭 분배, 가로 스크롤(\fB[/]\fR 또는 \fBh/l\fR),
+그리고 선택 행의 전체 필드를 자동 줄바꿈으로 표시하는 \fBi\fR Inspect 모달을 제공합니다.
 .IP \(bu 2
 \fBhtop 스타일 컬럼 설정 및 영속화\fR:
 \fBF2\fR 또는 \fBs\fR 키로 컨테이너/이미지 테이블의 컬럼 표시 여부와 출력 순서를 대화형으로 편집하고
@@ -81,9 +81,19 @@ UI 입력 블로킹을 방지합니다.
 현재 포커스된 패널의 행 선택 또는 상세 패널 스크롤.
 .TP
 .B ← / →
+\fB[1]\fR, \fB[2]\fR 상단 패널 포커스 시 Panel \fB[1]\fR ↔ \fB[2]\fR 전환,
+\fB[3]\fR 하단 브릿지 패널 포커스 시 브릿지 목록 패널 넓이 조절.
+.TP
+.B Shift+↑ / Shift+↓
+상단/하단 패널 높이 비율 조절 (\fIconfig.json\fR 자동 저장).
+.TP
+.B w
+리사이즈 모드 토글 (일반 방향키 \fB↑/↓/←/→\fR로 패널 높이·넓이 조절 및 \fBEsc/w\fR 종료).
+.TP
+.B [ / ] 또는 h / l
 상단 컨테이너/이미지 테이블의 가로 스크롤 이동.
 .TP
-.B Enter
+.B i / I
 선택된 컨테이너, 이미지 또는 브릿지 네트워크의 전체 필드 Inspect 팝업 열기.
 .TP
 .B F2 / s
@@ -99,7 +109,7 @@ UI 입력 블로킹을 방지합니다.
 즉시 수동 새로고침.
 .TP
 .B q
-\fBdockmon\fR 종료.
+종료 확인 팝업 열기 (\fBy\fR/\fBEnter\fR 종료, \fBn\fR/\fBEsc\fR 취소).
 
 .SH FILES
 .TP

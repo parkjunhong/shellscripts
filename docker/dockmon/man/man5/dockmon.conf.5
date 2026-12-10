@@ -1,4 +1,4 @@
-.TH DOCKMON.CONF 5 "2026-12-10" "dockmon 2026.12.10.1" "File Formats"
+.TH DOCKMON.CONF 5 "2026-12-11" "dockmon 2026.12.11.1" "File Formats"
 .SH NAME
 dockmon.conf \- configuration file format for dockmon
 
@@ -39,7 +39,10 @@ TUI 내에서 \fBF2\fR 또는 \fBs\fR 키로 컬럼 설정 모달을 열어 변�
 [선택, 기본값: true] \fBtrue\fR이면 중간 레이어(\fI<none>\fR) 포함 전체 이미지를 표시합니다.
 .TP
 .B general.split_ratio_vertical (number)
-[선택, 기본값: 0.55] 상단(Containers/Images) 패널과 하단(Bridge Networks) 패널의 수직 분할 비율 (0.30 ~ 0.75).
+[선택, 기본값: 0.55] 상단(Containers/Images) 패널과 하단(Bridge Networks) 패널의 수직 분할 비율 (0.25 ~ 0.80).
+.TP
+.B general.split_ratio_horizontal (number)
+[선택, 기본값: 0.44] 하단 좌측(Bridge List) 패널과 우측(Network Detail) 패널의 수평 분할 비율 (0.25 ~ 0.75).
 .TP
 .B tables.containers.columns / tables.images.columns (array of objects)
 [선택] 각 테이블의 컬럼 정의 목록입니다. 각 원소는 \fBkey\fR(식별자), \fBlabel\fR(표시 헤더),
@@ -53,7 +56,8 @@ TUI 내에서 \fBF2\fR 또는 \fBs\fR 키로 컬럼 설정 모달을 열어 변�
     "refresh_interval_sec": 1.0,
     "show_all_containers": true,
     "show_all_images": true,
-    "split_ratio_vertical": 0.55
+    "split_ratio_vertical": 0.55,
+    "split_ratio_horizontal": 0.44
   },
   "tables": {
     "containers": {

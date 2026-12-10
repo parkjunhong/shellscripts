@@ -31,7 +31,7 @@ import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.10.1"
+SCRIPT_FILE_VERSION = "2026.12.11.1"
 DISPLAY_VERSION = "v1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
@@ -223,21 +223,19 @@ def slice_display(text: str, h_offset: int, max_width: int) -> str:
 
 
 def format_rate(bps: float) -> str:
-    """초당 바이트(B/s)를 컴팩트한 인간 친화 단위로 변환합니다."""
+    """바이트 또는 초당 바이트를 B/KB/MB/GB/TB/PB 단위로 자동 변환합니다."""
     val = max(0.0, float(bps))
-    if val < 1024.0:
-        if val == 0.0:
-            return "0B"
-        return f"{val:.0f}B"
-    units = ("K", "M", "G", "T")
-    val /= 1024.0
-    for unit in units:
-        if val < 10.0:
-            return f"{val:.1f}{unit}"
-        if val < 1024.0 or unit == units[-1]:
-            return f"{val:.0f}{unit}"
+    units = ("B", "KB", "MB", "GB", "TB", "PB")
+    unit_idx = 0
+    while val >= 1024.0 and unit_idx < len(units) - 1:
         val /= 1024.0
-    return f"{val:.0f}T"
+        unit_idx += 1
+    unit = units[unit_idx]
+    if unit_idx == 0:
+        return f"{val:.0f} B"
+    if val < 10.0:
+        return f"{val:.1f} {unit}"
+    return f"{val:.0f} {unit}"
 
 
 def run_cmd(cmd: Sequence[str], timeout: float = 8.0) -> subprocess.CompletedProcess:
@@ -273,6 +271,7 @@ class GeneralConfig:
     show_all_containers: bool = True
     show_all_images: bool = True
     split_ratio_vertical: float = 0.55
+    split_ratio_horizontal: float = 0.44
 
 
 @dataclass
@@ -499,7 +498,12 @@ class ColumnManager:
                 self.general.show_all_images = bool(gen["show_all_images"])
             try:
                 ratio = float(gen.get("split_ratio_vertical", 0.55))
-                self.general.split_ratio_vertical = min(0.75, max(0.30, ratio))
+                self.general.split_ratio_vertical = round(min(0.80, max(0.25, ratio)), 2)
+            except (TypeError, ValueError):
+                pass
+            try:
+                h_ratio = float(gen.get("split_ratio_horizontal", 0.44))
+                self.general.split_ratio_horizontal = round(min(0.75, max(0.25, h_ratio)), 2)
             except (TypeError, ValueError):
                 pass
 
@@ -1124,7 +1128,11 @@ class LayoutEngine:
 
     @classmethod
     def compute_dashboard(
-        cls, height: int, width: int, split_ratio_vertical: float = 0.55
+        cls,
+        height: int,
+        width: int,
+        split_ratio_vertical: float = 0.55,
+        split_ratio_horizontal: float = 0.44,
     ) -> DashboardLayout:
         header = PanelRect(0, 0, 1, max(1, width))
         footer = PanelRect(max(0, height - 1), 0, 1, max(1, width))
@@ -1136,7 +1144,7 @@ class LayoutEngine:
         top_h = max(5, min(body_h - 5, int(round(body_h * split_ratio_vertical))))
         bottom_h = body_h - top_h
 
-        left_w = max(32, min(width - 28, int(round(width * 0.44))))
+        left_w = max(32, min(width - 28, int(round(width * split_ratio_horizontal))))
         right_w = width - left_w
 
         top_panel = PanelRect(1, 0, top_h, width)
@@ -1273,13 +1281,21 @@ class PanelRenderer:
         attr = self.c["header_err"] if not snapshot.docker_ok else self.c["header"]
         safe_addstr(stdscr, rect.y, rect.x, pad_display(line, rect.w), attr)
 
-    def render_footer(self, stdscr: Any, rect: PanelRect, status_note: str = "") -> None:
-        if status_note:
+    def render_footer(
+        self, stdscr: Any, rect: PanelRect, status_note: str = "", resize_mode: bool = False
+    ) -> None:
+        if resize_mode:
+            text = (
+                " [RESIZE MODE] [↑/↓] Height  [←/→] Width / Panel [1↔2]  [Enter/Esc/w] Done"
+            )
+            if status_note:
+                text += f" | {status_note}"
+        elif status_note:
             text = f" {status_note}"
         else:
             text = (
-                " [Tab] Panel  [1/2/3] Focus  [F2/s] Columns  [Enter] Inspect"
-                "  [←/→] H-Scroll  [+/-] Rate  [p] Pause  [r] Refresh  [q] Quit"
+                " [Tab] Panel  [←/→] Tab/Width  [Shift+↑/↓|w] Resize  [i] Inspect"
+                "  [F2/s] Cols  [[]/[]] H-Scroll  [+/-] Rate  [p] Pause  [q] Quit"
             )
         safe_addstr(stdscr, rect.y, rect.x, pad_display(text, rect.w), self.c["footer"])
 
@@ -1312,7 +1328,7 @@ class PanelRenderer:
         x_cursor += display_width(tab1) + 3
         safe_addstr(stdscr, rect.y, x_cursor, f" {tab2} ", t2_attr)
 
-        hint = "(Tab: Panel | 1/2: View)"
+        hint = "(←/→: View | Shift+↑/↓|w: Resize)"
         if rect.w - display_width(hint) - 3 > x_cursor + display_width(tab2) + 2:
             safe_addstr(
                 stdscr, rect.y, rect.x + rect.w - display_width(hint) - 2, hint, self.c["dim"]
@@ -1446,9 +1462,9 @@ class PanelRenderer:
         if inner_h < 2:
             return scroll_y
 
-        # 고정 컬럼 배분: prefix(2) + INTERFACE + IPv4 + RX/TX
-        rxtx_w = min(16, max(12, inner_w // 3))
-        ip_w = min(16, max(11, inner_w // 3))
+        # 고정 컬럼 배분: prefix(2) + INTERFACE + IPv4 + RX/TX (아이콘 겹침 방지를 위해 여유 폭 확보)
+        rxtx_w = min(26, max(19, inner_w // 2))
+        ip_w = min(16, max(11, (inner_w - rxtx_w) // 2))
         iface_w = max(8, inner_w - 2 - rxtx_w - ip_w - 2)
 
         hdr = (
@@ -1489,7 +1505,7 @@ class PanelRenderer:
             is_sel = idx == selected_idx
             prefix = "> " if is_sel else "  "
             gw_or_sub = net.gateway if net.gateway and net.gateway != "-" else net.subnet
-            rate_str = f"▼{format_rate(net.rx_bps)}▲{format_rate(net.tx_bps)}"
+            rate_str = f"↓ {format_rate(net.rx_bps)}  ↑ {format_rate(net.tx_bps)}"
             label_name = net.bridge_dev if net.name == "bridge" else net.name
             line = (
                 prefix
@@ -1549,7 +1565,7 @@ class PanelRenderer:
             (f" - Gateway    : {network.gateway}", self.c["normal"]),
             (f" - Bridge Dev : {network.bridge_dev}", self.c["normal"]),
             (
-                f" - Traffic    : ▼ {format_rate(network.rx_bps)}/s  ▲ {format_rate(network.tx_bps)}/s"
+                f" - Traffic    : ↓ {format_rate(network.rx_bps)}/s   ↑ {format_rate(network.tx_bps)}/s"
                 f"  (Total: RX {format_rate(network.rx_total)} / TX {format_rate(network.tx_total)})",
                 self.c["traffic_active"] if (network.rx_bps > 0 or network.tx_bps > 0) else self.c["normal"],
             ),
@@ -1645,7 +1661,7 @@ class InspectModal:
             attr = colors["col_header"] if is_lbl else colors["normal"]
             safe_addstr(stdscr, my + 1 + i, mx + 1, pad_display(text, inner_w), attr)
 
-        footer_text = " [↑/↓/PgUp/PgDn] Scroll   [Enter/Esc/q] Close "
+        footer_text = " [↑/↓/PgUp/PgDn] Scroll   [Esc/i/Enter/q] Close "
         safe_addstr(
             stdscr,
             my + mh - 2,
@@ -1656,7 +1672,7 @@ class InspectModal:
 
     def handle_key(self, ch: int) -> bool:
         """키를 처리하며 모달을 계속 유지하면 True, 닫아야 하면 False를 반환합니다."""
-        if ch in (27, ord("q"), ord("Q"), 10, 13, curses.KEY_ENTER):
+        if ch in (27, ord("q"), ord("Q"), ord("i"), ord("I"), 10, 13, curses.KEY_ENTER):
             return False
         if ch in (curses.KEY_UP, ord("k")):
             self.scroll_y = max(0, self.scroll_y - 1)
@@ -1845,6 +1861,97 @@ class ColumnConfigModal:
         return True, False
 
 
+class ConfirmQuitModal:
+    """종료 전 사용자 확인을 받는 팝업 모달입니다."""
+
+    def __init__(self) -> None:
+        self.selected: int = 1  # 0: 종료(Yes), 1: 취소(No) 기본 안전 선택
+
+    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+        max_y, max_x = stdscr.getmaxyx()
+        mh = 7
+        mw = min(max(44, max_x - 8), 52)
+        my = max(1, (max_y - mh) // 2)
+        mx = max(1, (max_x - mw) // 2)
+        rect = PanelRect(my, mx, mh, mw)
+
+        clear_rect(stdscr, rect, colors["modal_bg"])
+        draw_box_border(
+            stdscr,
+            rect,
+            colors["border_focus"],
+            title="CONFIRM EXIT",
+            title_attr=colors["header_err"],
+        )
+
+        inner_w = mw - 2
+        msg = "dockmon을 종료하시겠습니까?"
+        msg_x = mx + 1 + max(0, (inner_w - display_width(msg)) // 2)
+        safe_addstr(stdscr, my + 2, msg_x, msg, colors["normal"])
+
+        yes_lbl = " [y] 종료 "
+        no_lbl = " [n] 취소 "
+        btn_gap = 6
+        total_btn_w = display_width(yes_lbl) + btn_gap + display_width(no_lbl)
+        btn_x = mx + 1 + max(0, (inner_w - total_btn_w) // 2)
+        yes_attr = colors["row_selected"] if self.selected == 0 else colors["dim"]
+        no_attr = colors["row_selected"] if self.selected == 1 else colors["dim"]
+        safe_addstr(stdscr, my + 4, btn_x, yes_lbl, yes_attr)
+        safe_addstr(stdscr, my + 4, btn_x + display_width(yes_lbl) + btn_gap, no_lbl, no_attr)
+
+        footer = " [y] 종료  [n/Esc] 취소  [←/→ + Enter] 선택 "
+        safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
+
+    def handle_key(self, ch: int) -> Tuple[bool, bool]:
+        """(모달 유지 여부, 종료 확정 여부)를 반환합니다."""
+        if ch in (27, ord("n"), ord("N")):
+            return False, False
+        if ch in (ord("y"), ord("Y")):
+            return False, True
+        if ch in (9, curses.KEY_LEFT, curses.KEY_RIGHT):
+            self.selected = 1 - self.selected
+            return True, False
+        if ch in (10, 13, curses.KEY_ENTER):
+            return False, (self.selected == 0)
+        return True, False
+
+
+def _keyname_str(ch: int) -> str:
+    try:
+        raw = curses.keyname(ch)
+        return raw.decode("ascii", errors="ignore") if isinstance(raw, bytes) else str(raw)
+    except Exception:
+        return ""
+
+
+def _is_shift_up(ch: int) -> bool:
+    if ch == getattr(curses, "KEY_SR", -999):
+        return True
+    name = _keyname_str(ch)
+    return name in ("kUP", "kUP3", "kUP5")
+
+
+def _is_shift_down(ch: int) -> bool:
+    if ch == getattr(curses, "KEY_SF", -999):
+        return True
+    name = _keyname_str(ch)
+    return name in ("kDN", "kDN3", "kDN5")
+
+
+def _is_shift_left(ch: int) -> bool:
+    if ch == getattr(curses, "KEY_SLEFT", -999):
+        return True
+    name = _keyname_str(ch)
+    return name in ("kLFT", "kLFT3", "kLFT5")
+
+
+def _is_shift_right(ch: int) -> bool:
+    if ch == getattr(curses, "KEY_SRIGHT", -999):
+        return True
+    name = _keyname_str(ch)
+    return name in ("kRIT", "kRIT3", "kRIT5")
+
+
 # ==============================================================================
 # [UI: Main Curses TUI Application]
 # ==============================================================================
@@ -1869,6 +1976,8 @@ class TuiApp:
         self._last_max_h_offset: int = 0
         self._inspect_modal: Optional[InspectModal] = None
         self._col_modal: Optional[ColumnConfigModal] = None
+        self._quit_modal: Optional[ConfirmQuitModal] = None
+        self._resize_mode: bool = False
         self._status_note: str = ""
         self._status_note_until: float = 0.0
         self._running: bool = True
@@ -2008,11 +2117,42 @@ class TuiApp:
             self.active_tab, cols, self.col_mgr.config_path
         )
 
+    def _adjust_vertical_ratio(self, delta: float) -> None:
+        cur = self.col_mgr.general.split_ratio_vertical
+        new_ratio = round(min(0.80, max(0.25, cur + delta)), 2)
+        if new_ratio != cur:
+            self.col_mgr.general.split_ratio_vertical = new_ratio
+            self.col_mgr.save()
+        self._set_note(
+            f"패널 높이 비율: 상단 {int(round(new_ratio * 100))}% / 하단 {int(round((1.0 - new_ratio) * 100))}%"
+        )
+
+    def _adjust_horizontal_ratio(self, delta: float) -> None:
+        cur = self.col_mgr.general.split_ratio_horizontal
+        new_ratio = round(min(0.75, max(0.25, cur + delta)), 2)
+        if new_ratio != cur:
+            self.col_mgr.general.split_ratio_horizontal = new_ratio
+            self.col_mgr.save()
+        self._set_note(
+            f"[3] 브릿지 넓이 비율: 좌측 {int(round(new_ratio * 100))}% / 우측 {int(round((1.0 - new_ratio) * 100))}%"
+        )
+
+    def _toggle_top_tab(self) -> None:
+        self.active_tab = "images" if self.active_tab == "containers" else "containers"
+
     def _handle_key(self, ch: int, snapshot: MonitorSnapshot) -> None:
         if ch == -1 or ch == curses.KEY_RESIZE:
             return
 
         # 모달이 열려 있으면 모달로 키 라우팅
+        if self._quit_modal is not None:
+            keep_open, confirmed = self._quit_modal.handle_key(ch)
+            if not keep_open:
+                self._quit_modal = None
+                if confirmed:
+                    self._running = False
+            return
+
         if self._inspect_modal is not None:
             if not self._inspect_modal.handle_key(ch):
                 self._inspect_modal = None
@@ -2043,9 +2183,51 @@ class TuiApp:
                 self._col_modal = None
             return
 
+        # 리사이즈 모드 처리 (w 키로 진입, 일반 방향키로 높이/넓이/탭 조절)
+        if self._resize_mode:
+            if ch in (27, 10, 13, curses.KEY_ENTER, ord("w"), ord("W")):
+                self._resize_mode = False
+                self._set_note("리사이즈 모드 종료")
+                return
+            if ch == 9:
+                self.focus_panel = (self.focus_panel + 1) % 3
+                return
+            if ch == ord("1"):
+                self.active_tab = "containers"
+                self.focus_panel = 0
+                return
+            if ch == ord("2"):
+                self.active_tab = "images"
+                self.focus_panel = 0
+                return
+            if ch == ord("3"):
+                self.focus_panel = 1
+                return
+            if self.focus_panel == 0:
+                if ch in (curses.KEY_UP, ord("k")) or _is_shift_up(ch):
+                    self._adjust_vertical_ratio(-0.05)
+                elif ch in (curses.KEY_DOWN, ord("j")) or _is_shift_down(ch):
+                    self._adjust_vertical_ratio(0.05)
+                elif ch in (curses.KEY_LEFT, curses.KEY_RIGHT) or _is_shift_left(ch) or _is_shift_right(ch):
+                    self._toggle_top_tab()
+            else:
+                if ch in (curses.KEY_UP, ord("k")) or _is_shift_up(ch):
+                    self._adjust_vertical_ratio(-0.05)
+                elif ch in (curses.KEY_DOWN, ord("j")) or _is_shift_down(ch):
+                    self._adjust_vertical_ratio(0.05)
+                elif ch in (curses.KEY_LEFT, ord("h")) or _is_shift_left(ch):
+                    self._adjust_horizontal_ratio(-0.04)
+                elif ch in (curses.KEY_RIGHT, ord("l")) or _is_shift_right(ch):
+                    self._adjust_horizontal_ratio(0.04)
+            return
+
         # 글로벌 단축키
         if ch in (ord("q"), ord("Q")):
-            self._running = False
+            self._quit_modal = ConfirmQuitModal()
+            return
+        if ch in (ord("w"), ord("W")):
+            self._resize_mode = True
+            self._set_note("리사이즈 모드 진입 (↑/↓ 높이, ←/→ 넓이·탭, Esc/w 종료)")
             return
         if ch == 9:  # Tab: 패널 전환 (Top -> Bridge List -> Bridge Detail)
             self.focus_panel = (self.focus_panel + 1) % 3
@@ -2064,7 +2246,7 @@ class TuiApp:
         if ch in (curses.KEY_F2, ord("s"), ord("S")):
             self._open_column_modal()
             return
-        if ch in (10, 13, curses.KEY_ENTER):
+        if ch in (ord("i"), ord("I")):
             self._open_inspect_modal(snapshot)
             return
         if ch in (ord("p"), ord("P"), ord(" ")):
@@ -2091,8 +2273,19 @@ class TuiApp:
             self._set_note(f"갱신 주기: {new_iv:.1f}s")
             return
 
-        # 포커스 패널별 이동/스크롤
+        # Shift+화살표 즉시 크기 조절 (모든 패널 공통 높이 조절)
+        if _is_shift_up(ch):
+            self._adjust_vertical_ratio(-0.05)
+            return
+        if _is_shift_down(ch):
+            self._adjust_vertical_ratio(0.05)
+            return
+
+        # 포커스 패널별 이동/스크롤/전환/넓이 조절
         if self.focus_panel == 0:
+            if ch in (curses.KEY_LEFT, curses.KEY_RIGHT) or _is_shift_left(ch) or _is_shift_right(ch):
+                self._toggle_top_tab()
+                return
             if self.active_tab == "containers":
                 count = len(snapshot.containers)
                 if ch in (curses.KEY_UP, ord("k")):
@@ -2107,9 +2300,9 @@ class TuiApp:
                     self.sel_containers = 0
                 elif ch == curses.KEY_END and count > 0:
                     self.sel_containers = count - 1
-                elif ch in (curses.KEY_LEFT, ord("h")):
+                elif ch in (ord("["), ord("h")):
                     self.h_offset_containers = max(0, self.h_offset_containers - 6)
-                elif ch in (curses.KEY_RIGHT, ord("l")):
+                elif ch in (ord("]"), ord("l")):
                     self.h_offset_containers = min(
                         self._last_max_h_offset, self.h_offset_containers + 6
                     )
@@ -2127,13 +2320,19 @@ class TuiApp:
                     self.sel_images = 0
                 elif ch == curses.KEY_END and count > 0:
                     self.sel_images = count - 1
-                elif ch in (curses.KEY_LEFT, ord("h")):
+                elif ch in (ord("["), ord("h")):
                     self.h_offset_images = max(0, self.h_offset_images - 6)
-                elif ch in (curses.KEY_RIGHT, ord("l")):
+                elif ch in (ord("]"), ord("l")):
                     self.h_offset_images = min(
                         self._last_max_h_offset, self.h_offset_images + 6
                     )
         elif self.focus_panel == 1:
+            if ch == curses.KEY_LEFT or _is_shift_left(ch):
+                self._adjust_horizontal_ratio(-0.04)
+                return
+            if ch == curses.KEY_RIGHT or _is_shift_right(ch):
+                self._adjust_horizontal_ratio(0.04)
+                return
             count = len(snapshot.networks)
             prev = self.sel_bridge
             if ch in (curses.KEY_UP, ord("k")):
@@ -2147,6 +2346,12 @@ class TuiApp:
             if self.sel_bridge != prev:
                 self.detail_scroll = 0
         else:
+            if ch == curses.KEY_LEFT or _is_shift_left(ch):
+                self._adjust_horizontal_ratio(-0.04)
+                return
+            if ch == curses.KEY_RIGHT or _is_shift_right(ch):
+                self._adjust_horizontal_ratio(0.04)
+                return
             if ch in (curses.KEY_UP, ord("k")):
                 self.detail_scroll = max(0, self.detail_scroll - 1)
             elif ch in (curses.KEY_DOWN, ord("j")):
@@ -2159,6 +2364,11 @@ class TuiApp:
                 self.detail_scroll = 0
 
     def run(self, stdscr: Any) -> int:
+        if hasattr(curses, "set_escdelay"):
+            try:
+                curses.set_escdelay(25)
+            except curses.error:
+                pass
         try:
             curses.curs_set(0)
         except curses.error:
@@ -2186,7 +2396,10 @@ class TuiApp:
 
             max_y, max_x = stdscr.getmaxyx()
             layout = LayoutEngine.compute_dashboard(
-                max_y, max_x, self.col_mgr.general.split_ratio_vertical
+                max_y,
+                max_x,
+                self.col_mgr.general.split_ratio_vertical,
+                self.col_mgr.general.split_ratio_horizontal,
             )
             stdscr.erase()
 
@@ -2251,9 +2464,13 @@ class TuiApp:
                 )
 
             note = self._status_note if time.monotonic() < self._status_note_until else ""
-            renderer.render_footer(stdscr, layout.footer, status_note=note)
+            renderer.render_footer(
+                stdscr, layout.footer, status_note=note, resize_mode=self._resize_mode
+            )
 
-            if self._inspect_modal is not None:
+            if self._quit_modal is not None:
+                self._quit_modal.render(stdscr, colors)
+            elif self._inspect_modal is not None:
                 self._inspect_modal.render(stdscr, colors)
             elif self._col_modal is not None:
                 self._col_modal.render(stdscr, colors)
@@ -2330,7 +2547,7 @@ def render_once_output(
         print(
             f"  - {net.name} (ID: {net.id_short}, Dev: {net.bridge_dev}, "
             f"Subnet: {net.subnet}, Gateway: {net.gateway}, "
-            f"Traffic: ▼{format_rate(net.rx_bps)}/s ▲{format_rate(net.tx_bps)}/s)"
+            f"Traffic: ↓ {format_rate(net.rx_bps)}/s  ↑ {format_rate(net.tx_bps)}/s)"
         )
         for ep in net.containers:
             print(
@@ -2368,13 +2585,16 @@ TUI 단축키:
   Tab                      패널 포커스 전환 (상단 테이블 -> 브릿지 목록 -> 브릿지 상세)
   1 / 2 / 3                [1] 컨테이너 / [2] 이미지 / [3] 브릿지 네트워크 바로 이동
   ↑ / ↓ / PgUp / PgDn      행 선택 및 스크롤 이동
-  ← / →                    긴 컬럼 텍스트 가로 스크롤
-  Enter                    선택 항목 전체 필드 Inspect 상세 팝업 열기
+  ← / →                    [1],[2] 포커스 시 Panel [1]<->[2] 전환 / [3] 포커스 시 넓이 조절
+  Shift+↑ / Shift+↓        상단/하단 패널 높이 조절 (config.json 자동 저장)
+  w                        리사이즈 모드 토글 (일반 방향키 ↑/↓/←/→ 로 높이·넓이 조절)
+  [ / ] 또는 h / l         긴 컬럼 텍스트 가로 스크롤
+  i 또는 I                 선택 항목 전체 필드 Inspect 상세 팝업 열기
   F2 또는 s                htop 스타일 컬럼 표시/순서 설정 모달 열기 (config.json 저장)
   + / -                    실시간 갱신 주기 증가 / 감소
   p 또는 Space             모니터링 일시정지 / 재개
   r                        즉시 새로고침
-  q                        종료
+  q                        종료 확인 팝업 열기 (y/Enter 종료, n/Esc 취소)
 
 예시:
   {APP_NAME}
@@ -2485,6 +2705,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     signal.signal(signal.SIGTERM, _tui_sig_handler)
 
+    os.environ.setdefault("ESCDELAY", "25")
     app = TuiApp(store=store, col_mgr=col_mgr)
     try:
         return curses.wrapper(app.run)
