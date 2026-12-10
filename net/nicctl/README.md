@@ -13,8 +13,8 @@ RHEL/Rocky/AlmaLinux, Ubuntu, Arch Linux 등 다양한 Linux 배포판의 네트
 3. **하이브리드 UX (대화형 TUI 대시보드 + Long Option 전용 CLI)**
    * 인자 없이 `nicctl`만 실행하면 터미널 크기 변화(`SIGWINCH`)에 자동 대응하는 `curses` 기반 실시간 대시보드가 열립니다.
    * `info`, `mon`, `set`, `up`, `down` 서브커맨드와 Long Option(`--option`) 전용 인터페이스로 자동화 스크립트 연동이 용이합니다.
-4. **운영 안전장치 내장**
-   * `set`, `up`, `down` 실행 시 루트 권한(`os.geteuid() == 0`) 사전 검증
+4. **최소 권한 원칙 및 운영 안전장치 내장**
+   * 도구 프로세스 전체를 `root`로 실행하지 않고 일반 사용자 권한으로 동작하며, 실제 설정 변경 시 해당 백엔드 파일 기록·명령 실행에만 `sudo`를 통해 최소 권한을 부여합니다.
    * `Netplan`/`systemd-networkd`/`ifcfg` 파일 수정 전 `/tmp/nicctl_backup/` 자동 백업
    * `--dry-run` 미리보기 및 SSH 원격 접속 인터페이스 보호(`SIGHUP` 차단 및 비활성화 경고)
 
@@ -28,12 +28,12 @@ RHEL/Rocky/AlmaLinux, Ubuntu, Arch Linux 등 다양한 Linux 배포판의 네트
 
 | 커맨드 | 설명 | 루트 권한 필요 여부 |
 | :--- | :--- | :---: |
-| `nicctl` *(인자 없음)* | `curses` 기반 대화형 TUI 대시보드 실행 | 조회: 불필요 / 설정 변경: 필요 |
+| `nicctl` *(인자 없음)* | `curses` 기반 대화형 TUI 대시보드 실행 | 일반 실행 (변경 기능 실행 시에만 `sudo` 요청) |
 | `nicctl info` | NIC 상태, IP, MAC, 링크 속도, 게이트웨이, DNS 및 백엔드 조회 | 불필요 |
 | `nicctl mon` | NIC별 실시간 RX/TX 속도, pps, 게이지 바 및 스파크라인 모니터링 | 불필요 |
-| `nicctl set` | IPv4(`static`/`dhcp`), 게이트웨이, DNS 영구 저장 및 즉시 적용 | 필요 (`--dry-run` 제외) |
-| `nicctl up` | 지정한 네트워크 인터페이스 활성화 | 필요 (`--dry-run` 제외) |
-| `nicctl down` | 지정한 네트워크 인터페이스 비활성화 | 필요 (`--dry-run` 제외) |
+| `nicctl set` | IPv4(`static`/`dhcp`), 게이트웨이, DNS 영구 저장 및 즉시 적용 | 변경 실행 시 해당 기능에만 `sudo` 요청 (`--dry-run` 제외) |
+| `nicctl up` | 지정한 네트워크 인터페이스 활성화 | 변경 실행 시 해당 기능에만 `sudo` 요청 (`--dry-run` 제외) |
+| `nicctl down` | 지정한 네트워크 인터페이스 비활성화 | 변경 실행 시 해당 기능에만 `sudo` 요청 (`--dry-run` 제외) |
 
 ### 2. 서브커맨드별 옵션
 
@@ -86,7 +86,7 @@ nicctl mon --nic eth0,eth1 --interval 1.0 --unit mbps
 # 4) 고정 IP/Gateway/DNS 설정 미리보기 (--dry-run)
 nicctl set --nic eth0 --mode static --ip 192.168.10.50/24 --gateway 192.168.10.1 --dns 8.8.8.8,1.1.1.1 --dry-run
 
-# 5) DHCP 전환 적용 (루트 권한 환경)
+# 5) DHCP 전환 적용 (필요한 설정 변경 기능에만 sudo 권한 자동 요청)
 nicctl set --nic eth0 --mode dhcp
 
 # 6) 인터페이스 영구 활성화

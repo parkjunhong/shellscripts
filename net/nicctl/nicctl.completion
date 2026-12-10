@@ -7,7 +7,7 @@
 # @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Arch Linux
 # @installation : sciectl install --tool net/nicctl --target local
 # ==============================================================================
-# readonly SCRIPT_FILE_VERSION="2026.12.10.1"
+# readonly SCRIPT_FILE_VERSION="2026.12.10.2"
 
 # ------------------------------------------------------------------------------
 # Bash Completion Parameter Description:

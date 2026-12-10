@@ -1,4 +1,4 @@
-.TH NICCTL 1 "2026-12-10" "nicctl 2026.12.10.1" "User Commands"
+.TH NICCTL 1 "2026-12-10" "nicctl 2026.12.10.2" "User Commands"
 .SH NAME
 nicctl \- NetworkManager, Netplan, systemd-networkd, ifcfg 통합 NIC 조회·모니터링·제어 CLI/TUI 도구
 
@@ -31,9 +31,9 @@ nicctl \- NetworkManager, Netplan, systemd-networkd, ifcfg 통합 NIC 조회·�
 .br
 터미널 크기 변경(\fBSIGWINCH\fR)에 반응하는 \fBcurses\fR 대시보드와 스크립트 자동화용 Long Option CLI를 동시에 제공합니다.
 .IP \(bu 2
-\fB운영 안전장치\fR
+\fB최소 권한 원칙 및 운영 안전장치\fR
 .br
-설정 변경 시 루트 권한(\fBeuid == 0\fR) 검증, \fI/tmp/nicctl_backup/\fR 자동 백업, \fB\-\-dry\-run\fR 미리보기, SSH 원격 접속 인터페이스 보호(\fBSIGHUP\fR 차단 및 비활성화 경고)를 지원합니다.
+도구 전체를 \fBroot\fR로 실행하지 않고 일반 사용자 권한으로 동작하며, 실제 설정 파일 기록·백엔드 명령 실행 시에만 \fBsudo\fR를 통해 해당 기능에 최소 권한을 위임합니다. 또한 \fI/tmp/nicctl_backup/\fR 자동 백업, \fB\-\-dry\-run\fR 미리보기, SSH 원격 접속 인터페이스 보호(\fBSIGHUP\fR 차단 및 비활성화 경고)를 지원합니다.
 
 .SH SUBCOMMANDS
 .TP
@@ -47,13 +47,13 @@ nicctl \- NetworkManager, Netplan, systemd-networkd, ifcfg 통합 NIC 조회·�
 NIC별 실시간 송수신 속도(RX/TX), 패킷 수(pps), 에러/드롭 수치를 게이지 바와 스파크라인으로 모니터링합니다.
 .TP
 .B set
-감지된 백엔드를 통해 IPv4(\fBstatic\fR/\fBdhcp\fR), 게이트웨이, DNS 설정을 영구 저장하고 즉시 적용합니다. (루트 권한 필요)
+감지된 백엔드를 통해 IPv4(\fBstatic\fR/\fBdhcp\fR), 게이트웨이, DNS 설정을 영구 저장하고 즉시 적용합니다. (변경 실행 시에만 \fBsudo\fR 권한 요청)
 .TP
 .B up
-지정한 네트워크 인터페이스를 활성화합니다. (루트 권한 필요)
+지정한 네트워크 인터페이스를 활성화합니다. (변경 실행 시에만 \fBsudo\fR 권한 요청)
 .TP
 .B down
-지정한 네트워크 인터페이스를 비활성화합니다. (루트 권한 필요)
+지정한 네트워크 인터페이스를 비활성화합니다. (변경 실행 시에만 \fBsudo\fR 권한 요청)
 
 .SH OPTIONS
 모든 서브커맨드 및 옵션은 단축 옵션 없이 Long Option(\fB\-\-option\fR) 전용으로 동작합니다.
