@@ -1,0 +1,107 @@
+# 🐳 dockmon
+
+터미널 분할 환경(Terminator, tmux 등)에서 상시 실행해 두고 **Rootful 및 Rootless Docker** 환경의 컨테이너, 이미지, 브릿지 네트워크 상태와 실시간 `RX / TX` 트래픽을 직관적으로 모니터링할 수 있는 Python 3 표준 라이브러리 전용 경량 TUI 도구입니다.
+
+---
+
+## ✨ 주요 특징
+
+1. **Rootful 및 Rootless Docker 환경 자동 감지**
+   * `docker info`의 `SecurityOptions` 및 `DOCKER_HOST`를 검사하여 실행 모드를 자동 판별합니다.
+   * Rootful 환경에서는 호스트 `/proc/net/dev`를 직접 읽고, Rootless 환경에서는 `rootlesskit` 자식 프로세스 PID를 탐색해 `nsenter`로 네트워크 네임스페이스의 `/proc/net/dev` 통계를 실시간 수집합니다.
+2. **Zero-Dependency 순수 Python 3 표준 라이브러리 구현**
+   * 외부 `pip` 패키지 없이 Python 3.8+ 내장 라이브러리(`curses`, `subprocess`, `threading`, `json` 등)만으로 폐쇄망 및 최소 설치 서버에서 즉시 실행됩니다.
+3. **3-패널 실시간 TUI 대시보드 및 비동기 데이터 수집**
+   * 상단 `[1] CONTAINERS` / `[2] IMAGES` 탭 전환, 하단 좌측 `[3] BRIDGE NETWORKS`(인터페이스·IPv4·실시간 `▼RX▲TX`), 하단 우측 선택 브릿지 상세 및 연결 컨테이너 목록을 한 화면에 제공합니다.
+   * 백그라운드 수집 스레드와 `curses` 렌더링 루프를 분리하여 UI 입력 블로킹을 원천 차단하며, Docker 데몬 중지·재시작 시에도 크래시 없이 오류 상태를 표시하고 자동 재연결합니다.
+4. **긴 텍스트 잘림(Truncation) 방지 3중 장치**
+   * 컬럼별 최소 폭과 가중치 기반 동적 컬럼 폭 분배
+   * 가로 스크롤(`←` / `→`)을 통한 긴 이미지명·다중 포트 바인딩 즉시 열람
+   * `Enter` 키로 선택 항목의 전체 필드를 자동 줄바꿈으로 확인하는 상세 Inspect 모달
+5. **`htop` 스타일 컬럼 설정 모달 및 설정 영속화**
+   * `F2` 또는 `s` 키로 컨테이너/이미지 테이블의 컬럼 표시 여부와 출력 순서를 편집하고 `~/.config/dockmon/config.json`(또는 `$XDG_CONFIG_HOME/dockmon/config.json`)에 영속 저장합니다.
+
+---
+
+## ⚙️ 파라미터 명세
+
+모든 옵션은 **Long Option 전용**으로 동작합니다 (`-h` 등 단축 옵션 미지원).
+
+| 옵션 | 인자 형식 | 기본값 | 설명 |
+| :--- | :--- | :---: | :--- |
+| `--interval` | `<초>` | `1.0` | 화면 및 데이터 갱신 주기 지정 (허용 범위: `0.5` ~ `60.0`) |
+| `--config` | `<경로>` | `~/.config/dockmon/config.json` | 사용자 지정 설정 파일(`config.json`) 경로 지정 |
+| `--running-only` | 없음 | `false` | 실행 중인 컨테이너만 표시 (기본: 중지 포함 전체 표시) |
+| `--no-dangling-images` | 없음 | `false` | `<none>` 중간 레이어 이미지 제외 (기본: 전체 이미지 표시) |
+| `--once` | 없음 | `false` | TUI를 열지 않고 현재 스냅샷을 1회 출력 후 종료 |
+| `--format` | `<table\|json>` | `table` | `--once` 모드 실행 시 출력 형식 지정 |
+| `--verbose` | 없음 | `false` | 진단용 디버그 로그를 표준 에러(`stderr`)로 출력 |
+| `--version` | 없음 | - | 버전 정보 출력 후 종료 |
+| `--help` | 없음 | - | 도움말 메시지 출력 후 종료 |
+
+### TUI 주요 단축키
+
+| 단축키 | 동작 |
+| :--- | :--- |
+| `Tab` | 패널 포커스 순환 전환 (`상단 테이블` → `브릿지 목록` → `브릿지 상세`) |
+| `1` / `2` / `3` | `[1] CONTAINERS` / `[2] IMAGES` / `[3] BRIDGE NETWORKS` 즉시 이동 |
+| `↑` / `↓` / `PgUp` / `PgDn` | 행 선택 및 상세 패널 스크롤 |
+| `←` / `→` | 상단 테이블 가로 스크롤 |
+| `Enter` | 선택된 컨테이너·이미지·브릿지 네트워크 전체 필드 Inspect 팝업 열기 |
+| `F2` 또는 `s` | `htop` 스타일 컬럼 표시/순서 설정 모달 열기 (`config.json` 저장) |
+| `+` / `-` | 실시간 갱신 주기 증가 / 감소 |
+| `p` 또는 `Space` | 백그라운드 갱신 일시정지 / 재개 |
+| `r` | 즉시 수동 새로고침 |
+| `q` | 종료 |
+
+---
+
+## 🚀 사용 예시
+
+```bash
+# 1) 기본 실시간 TUI 대시보드 실행 (갱신 주기 1.0초)
+dockmon
+
+# 2) 2초 주기로 실행 중인 컨테이너만 모니터링
+dockmon --interval 2.0 --running-only
+
+# 3) 사용자 지정 설정 파일로 실행
+dockmon --config ~/my-dockmon.json
+
+# 4) 비대화형 1회 스냅샷 출력 (테이블 / JSON)
+dockmon --once
+dockmon --once --format json
+```
+
+---
+
+## 💻 설치 안내
+
+### 1. `sciectl` 사전 설치 (미설치 환경)
+
+`sciectl`이 설치되어 있지 않은 신규 환경에서는 아래 명령으로 `sciectl`(및 Bash 자동완성, `man` 페이지)을 먼저 시스템에 등록합니다.
+
+```bash
+download_dir="/tmp/sciectl-init"
+mkdir -p "${download_dir}"
+
+# 1) sciectl 다운로드 및 실행 권한 부여
+curl -sfLo "${download_dir}/sciectl" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/sciectl
+chmod +x "${download_dir}/sciectl"
+
+# 2) sciectl 자체 명령으로 본체, Bash 자동완성, man 페이지(man1, man5) 일괄 설치 및 임시 디렉토리 정리
+"${download_dir}/sciectl" install --tool env/sciectl --yes --force --no-update
+rm -rf "${download_dir}"
+```
+
+### 2. 도구 설치
+
+`sciectl` 도구를 사용하여 개인 실행 경로(`~/.local/bin`) 또는 시스템 전역 경로에 간편하게 설치할 수 있습니다. 설치 시 Bash 자동완성 스크립트(`.completion`)와 `man` 매뉴얼 페이지(`man1`, `man5`)도 시스템 표준 경로에 자동으로 등록됩니다.
+
+```bash
+# 개인 환경 설치 (~/.local/bin, 사용자 자동완성 및 man 페이지 등록)
+sciectl install --tool docker/dockmon --target local
+
+# 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 및 man 페이지 등록)
+sciectl install --tool docker/dockmon --target global
+```
