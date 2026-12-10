@@ -3,7 +3,7 @@
 # ==============================================================================
 CATALOG_ID=network
 CATALOG_TITLE=네트워크 관련 도구 설치
-CATALOG_DESC=firewall-cmd 지원 유틸, VLAN 라우팅 경로, netstat 모니터링 및 방화벽 우선순위 설정을 제공합니다.
+CATALOG_DESC=NIC 통합 제어(nicctl), firewall-cmd 지원 유틸, VLAN 라우팅 경로, netstat 모니터링 및 방화벽 우선순위 설정을 제공합니다.
 INCLUDES=
 
 # ==============================================================================
@@ -20,7 +20,7 @@ INSTALL_PACKAGES=net-tools, firewalld
 # ==============================================================================
 # 3. CLI Tools (<category>/<canonical-name>, 콤마 구분)
 # ==============================================================================
-TOOLS=utils/scriptctl, net/fwc-cli, net/fwc-docker-policy, net/add-vlan-routes, net/mtr-netstat-conns
+TOOLS=utils/scriptctl, net/fwc-cli, net/fwc-docker-policy, net/add-vlan-routes, net/mtr-netstat-conns, net/nicctl
 
 # ==============================================================================
 # 4. Installers (env/installers/ 식별자 또는 <category>/<tool>, 콤마 구분)

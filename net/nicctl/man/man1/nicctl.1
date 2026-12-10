@@ -1,0 +1,160 @@
+.TH NICCTL 1 "2026-12-10" "nicctl 2026.12.10.1" "User Commands"
+.SH NAME
+nicctl \- NetworkManager, Netplan, systemd-networkd, ifcfg 통합 NIC 조회·모니터링·제어 CLI/TUI 도구
+
+.SH SYNOPSIS
+.B nicctl
+.br
+.B nicctl
+[\fB\-\-version\fR | \fB\-\-help\fR]
+.br
+.B nicctl
+<\fIsubcommand\fR> [\fIOPTIONS\fR]
+
+.SH DESCRIPTION
+.B nicctl
+은 RHEL/Rocky/AlmaLinux, Ubuntu, Arch Linux 등 다양한 리눅스 배포판에서 활성화된 네트워크 관리 백엔드(\fBNetworkManager\fR, \fBNetplan\fR, \fBsystemd\-networkd\fR, \fBifcfg\fR)를 자동 감지하여 단일 인터페이스로 추상화하는 순수 Python 3 표준 라이브러리 전용 CLI/TUI 도구입니다.
+.PP
+인자 없이 단독 실행하면 \fBcurses\fR 기반 실시간 대화형 대시보드가 열리며, 서브커맨드를 지정하면 자동화에 최적화된 Long Option 전용 CLI 모드로 동작합니다.
+
+.SH KEY FEATURES
+.IP \(bu 2
+\fB활성 백엔드 자동 감지 (Backend Detector)\fR
+.br
+1순위 \fBNetworkManager\fR(\fInmcli\fR), 2순위 \fBNetplan\fR(\fI/etc/netplan/*.yaml\fR), 3순위 \fBsystemd\-networkd\fR(\fInetworkctl\fR), 4순위 \fBifcfg\fR(\fI/etc/sysconfig/network\-scripts/\fR) 순으로 시스템의 실제 활성 데몬 및 설정을 판별해 어댑터를 연결합니다.
+.IP \(bu 2
+\fBZero\-Dependency 순수 Python 3 표준 라이브러리 구현\fR
+.br
+외부 \fIpip\fR 패키지 없이 Python 3.8+ 내장 라이브러리와 커널 인터페이스(\fI/sys/class/net/\fR), \fIip\fR 명령 출력 파싱만으로 동작합니다.
+.IP \(bu 2
+\fB하이브리드 UX (대화형 TUI 대시보드 + 표준 CLI)\fR
+.br
+터미널 크기 변경(\fBSIGWINCH\fR)에 반응하는 \fBcurses\fR 대시보드와 스크립트 자동화용 Long Option CLI를 동시에 제공합니다.
+.IP \(bu 2
+\fB운영 안전장치\fR
+.br
+설정 변경 시 루트 권한(\fBeuid == 0\fR) 검증, \fI/tmp/nicctl_backup/\fR 자동 백업, \fB\-\-dry\-run\fR 미리보기, SSH 원격 접속 인터페이스 보호(\fBSIGHUP\fR 차단 및 비활성화 경고)를 지원합니다.
+
+.SH SUBCOMMANDS
+.TP
+.B (인자 없음)
+\fBcurses\fR 기반 대화형 TUI 대시보드를 실행합니다.
+.TP
+.B info
+시스템에 인식된 NIC의 상태, IP, MAC, 링크 속도, 게이트웨이, DNS 및 활성 백엔드 정보를 조회합니다.
+.TP
+.B mon
+NIC별 실시간 송수신 속도(RX/TX), 패킷 수(pps), 에러/드롭 수치를 게이지 바와 스파크라인으로 모니터링합니다.
+.TP
+.B set
+감지된 백엔드를 통해 IPv4(\fBstatic\fR/\fBdhcp\fR), 게이트웨이, DNS 설정을 영구 저장하고 즉시 적용합니다. (루트 권한 필요)
+.TP
+.B up
+지정한 네트워크 인터페이스를 활성화합니다. (루트 권한 필요)
+.TP
+.B down
+지정한 네트워크 인터페이스를 비활성화합니다. (루트 권한 필요)
+
+.SH OPTIONS
+모든 서브커맨드 및 옵션은 단축 옵션 없이 Long Option(\fB\-\-option\fR) 전용으로 동작합니다.
+.TP
+.B \-\-version
+버전 정보를 출력하고 종료합니다.
+.TP
+.B \-\-help
+전체 또는 서브커맨드별 도움말을 출력하고 종료합니다.
+.TP
+.B \-\-nic \fI<이름[,이름...]>\fR
+대상 네트워크 인터페이스를 지정합니다. \fBmon\fR에서는 콤마(,)로 다중 지정할 수 있으며, \fBset\fR/\fBup\fR/\fBdown\fR에서는 필수입니다.
+.TP
+.B \-\-all
+(\fBinfo\fR, \fBmon\fR) 루프백(\fIlo\fR) 및 가상 인터페이스(\fIdocker0\fR, \fIveth\fR 등)를 포함하여 출력합니다.
+.TP
+.B \-\-format \fI<table|json>\fR
+(\fBinfo\fR) 출력 형식을 지정합니다. 기본값은 \fBtable\fR입니다.
+.TP
+.B \-\-interval \fI<초>\fR
+(\fBmon\fR) 화면 갱신 주기를 초 단위로 지정합니다. 기본값은 \fB1.0\fR입니다.
+.TP
+.B \-\-unit \fI<auto|bps|mbps|pps>\fR
+(\fBmon\fR) 트래픽 표기 단위를 지정합니다. 기본값은 \fBauto\fR입니다.
+.TP
+.B \-\-mode \fI<static|dhcp>\fR
+(\fBset\fR, 필수) IPv4 할당 방식을 지정합니다.
+.TP
+.B \-\-ip \fI<IP/Prefix>\fR
+(\fBset\fR) 고정 IPv4 주소 및 서브넷 프리픽스를 지정합니다. (예: \fI192.168.10.50/24\fR)
+.TP
+.B \-\-gateway \fI<IP>\fR
+(\fBset\fR) 기본 게이트웨이 주소를 지정합니다.
+.TP
+.B \-\-dns \fI<IP1,IP2>\fR
+(\fBset\fR) 콤마(,)로 구분된 DNS 서버 목록을 지정합니다.
+.TP
+.B \-\-persist
+(\fBup\fR, \fBdown\fR) 재부팅 후에도 상태가 유지되도록 영구 설정 프로필에 반영합니다.
+.TP
+.B \-\-dry\-run
+(\fBset\fR, \fBup\fR, \fBdown\fR) 실제 시스템 변경 없이 실행될 백엔드 명령어 및 설정 내용을 미리 출력합니다.
+.TP
+.B \-\-verbose
+외부 명령 실행 내역 등 상세 디버그 로그를 표준 에러로 출력합니다.
+
+.SH INTERACTIVE TUI
+대화형 대시보드 모드에서 다음 단축키를 사용할 수 있습니다.
+.TP
+.B Up / Down (또는 k / j)
+인터페이스 목록에서 대상 NIC를 선택합니다.
+.TP
+.B Enter
+선택된 NIC의 IP/Gateway/DNS 설정 팝업 폼을 엽니다.
+.TP
+.B u / d
+선택된 NIC를 즉시 활성화(\fBu\fR) 또는 비활성화(\fBd\fR)합니다.
+.TP
+.B m
+선택된 NIC의 집중 모니터링(전체화면) 모드를 토글합니다.
+.TP
+.B a
+가상 인터페이스(\fIlo\fR, \fIdocker0\fR 등) 표시 여부를 토글합니다.
+.TP
+.B r / q
+화면을 즉시 새로고침(\fBr\fR)하거나 기존 터미널 버퍼를 복원하며 종료(\fBq\fR)합니다.
+
+.SH EXAMPLES
+.nf
+  # 1) 대화형 TUI 대시보드 실행
+  nicctl
+
+  # 2) NIC 정적 정보 JSON 조회
+  nicctl info \-\-all \-\-format json
+
+  # 3) 특정 NIC 실시간 트래픽 모니터링
+  nicctl mon \-\-nic eth0,eth1 \-\-interval 1.0 \-\-unit mbps
+
+  # 4) 고정 IP 및 DNS 설정 미리보기 (--dry-run)
+  nicctl set \-\-nic eth0 \-\-mode static \-\-ip 192.168.10.50/24 \-\-gateway 192.168.10.1 \-\-dns 8.8.8.8,1.1.1.1 \-\-dry\-run
+
+  # 5) 인터페이스 영구 활성화
+  nicctl up \-\-nic eth0 \-\-persist
+.fi
+.PP
+
+.SH COMPLETION
+.B nicctl
+은 Bash 자동완성 스크립트(\fInicctl.completion\fR)를 지원합니다.
+.BR scriptctl (1)
+또는
+.BR sciectl (1)
+을 통해 설치 시 시스템 표준 completion 경로에 자동으로 등록되어 서브커맨드, Long Option 및 시스템 내 활성 NIC 이름을 자동 완성합니다.
+
+.SH SEE ALSO
+.BR ip (8),
+.BR nmcli (1),
+.BR netplan (5),
+.BR networkctl (1),
+.BR sciectl (1),
+.BR scriptctl (1)
+
+.SH AUTHOR
+Written by parkjunhong77 <parkjunhong77@gmail.com>.
