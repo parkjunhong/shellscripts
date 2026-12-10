@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 
-SCRIPT_FILE_VERSION = "2026.12.10.2"
+SCRIPT_FILE_VERSION = "2026.12.10.3"
 DISPLAY_VERSION = "v1.0"
 BACKUP_ROOT_DIR = Path("/tmp/nicctl_backup")
 SYSFS_NET_DIR = Path("/sys/class/net")
@@ -201,9 +201,7 @@ class NicInfo:
 
     def speed_label(self) -> str:
         if self.speed_mbps is not None and self.speed_mbps > 0:
-            if self.speed_mbps >= 1000 and self.speed_mbps % 1000 == 0:
-                return f"{self.speed_mbps}Mb/s"
-            return f"{self.speed_mbps}Mb/s"
+            return f"{self.speed_mbps:,}Mb/s"
         return "Unknown"
 
     def primary_ipv4(self) -> str:
@@ -307,30 +305,47 @@ def run_cmd(
         return CommandResult(1, "", str(exc))
 
 
+BYTE_UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
+
+
+def format_bytes(num_bytes: int) -> str:
+    """누적 바이트 수치를 크기에 따라 B -> KB -> MB -> GB -> TB -> PB 단위로 동적 포맷합니다."""
+    value = float(max(0, num_bytes))
+    unit_idx = 0
+    while value >= 1024.0 and unit_idx < len(BYTE_UNITS) - 1:
+        value /= 1024.0
+        unit_idx += 1
+    if unit_idx == 0:
+        return f"{int(value):,} B"
+    return f"{value:,.2f} {BYTE_UNITS[unit_idx]}"
+
+
 def format_rate(rate: float, unit: str = "auto", is_rx: bool = True) -> str:
     """트래픽 수치를 지정 단위(auto|bps|mbps|pps) 문자열로 포맷합니다."""
+    value = max(0.0, rate)
     if unit == "pps":
-        return f"{rate:6.1f}p/s" if rate < 10000 else f"{rate / 1000.0:5.1f}Kp/s"
+        return f"{value:6,.1f}p/s" if value < 10000 else f"{value / 1000.0:5,.1f}Kp/s"
     if unit == "bps":
-        bits = rate * 8.0
-        if bits >= 1_000_000_000:
-            return f"{bits / 1_000_000_000:5.1f}Gb/s"
-        if bits >= 1_000_000:
-            return f"{bits / 1_000_000:5.1f}Mb/s"
-        if bits >= 1_000:
-            return f"{bits / 1_000:5.1f}Kb/s"
-        return f"{bits:5.0f}b/s"
+        bits = value * 8.0
+        bit_units = ("b/s", "Kb/s", "Mb/s", "Gb/s", "Tb/s", "Pb/s")
+        idx = 0
+        while bits >= 1000.0 and idx < len(bit_units) - 1:
+            bits /= 1000.0
+            idx += 1
+        if idx == 0:
+            return f"{bits:5,.0f}{bit_units[idx]}"
+        return f"{bits:5,.1f}{bit_units[idx]}"
     if unit == "mbps":
-        mbps = (rate * 8.0) / 1_000_000.0
-        return f"{mbps:6.2f}Mb/s"
-    # auto: bytes/s 기반 직관적 단위 (예: 12.4M, 840.2K, 0.0B)
-    if rate >= 1024 ** 3:
-        return f"{rate / (1024 ** 3):5.1f}G"
-    if rate >= 1024 ** 2:
-        return f"{rate / (1024 ** 2):5.1f}M"
-    if rate >= 1024:
-        return f"{rate / 1024:5.1f}K"
-    return f"{rate:5.1f}B"
+        mbps = (value * 8.0) / 1_000_000.0
+        return f"{mbps:6,.2f}Mb/s"
+    # auto: bytes/s 기반 B -> KB -> MB -> GB -> TB -> PB 동적 단위
+    idx = 0
+    while value >= 1024.0 and idx < len(BYTE_UNITS) - 1:
+        value /= 1024.0
+        idx += 1
+    if idx == 0:
+        return f"{value:5,.1f}B"
+    return f"{value:5,.1f}{BYTE_UNITS[idx]}"
 
 
 def make_sparkline(values: Sequence[float], width: int = 16) -> str:
@@ -1364,8 +1379,8 @@ def cmd_mon(args: argparse.Namespace) -> int:
                 f"{nic.name:<14} STATE={'UP' if nic.is_up else 'DOWN':<4} "
                 f"RX={format_rate(rx_val, args.unit)} ({make_sparkline(rx_hist[nic.name], 10)}) "
                 f"TX={format_rate(tx_val, args.unit)} ({make_sparkline(tx_hist[nic.name], 10)}) "
-                f"ERR={nic.counters.rx_errors + nic.counters.tx_errors} "
-                f"DROP={nic.counters.rx_dropped + nic.counters.tx_dropped}"
+                f"ERR={nic.counters.rx_errors + nic.counters.tx_errors:,} "
+                f"DROP={nic.counters.rx_dropped + nic.counters.tx_dropped:,}"
             )
         return 0
 
@@ -1419,7 +1434,7 @@ def cmd_mon(args: argparse.Namespace) -> int:
 
                     _safe_addstr(stdscr, row, 1, f"{nic.name}", curses.A_BOLD)
                     _safe_addstr(stdscr, row, 16, f"[{'UP' if nic.is_up else 'DOWN'}]", state_attr | curses.A_BOLD)
-                    _safe_addstr(stdscr, row, 25, f"Speed: {nic.speed_label():<9} Err: {errs}  Drop: {drops}")
+                    _safe_addstr(stdscr, row, 25, f"Speed: {nic.speed_label():<11} Err: {errs:,}  Drop: {drops:,}")
                     _safe_addstr(
                         stdscr,
                         row + 1,
@@ -1843,7 +1858,7 @@ class NicDashboardTUI:
         col_nic = max(10, min(16, w // 6))
         col_state = 7
         col_ip = max(16, min(22, w // 4))
-        col_spd = 10
+        col_spd = 11
         _safe_addstr(
             stdscr,
             1,
@@ -1898,7 +1913,7 @@ class NicDashboardTUI:
 
             _safe_addstr(stdscr, detail_top + 1, 1, f"[Selected: {sel.name}]  MAC: {sel.mac} | GW: {sel.gateway}", curses.A_BOLD)
             _safe_addstr(stdscr, detail_top + 2, 2, f"RX Graph: {rx_spark}", curses.color_pair(4))
-            _safe_addstr(stdscr, detail_top + 2, 14 + spark_w + 2, f"Errors: {errs} | Drops: {drops}")
+            _safe_addstr(stdscr, detail_top + 2, 14 + spark_w + 2, f"Errors: {errs:,} | Drops: {drops:,}")
             _safe_addstr(stdscr, detail_top + 3, 2, f"TX Graph: {tx_spark}", curses.color_pair(5))
             _safe_addstr(stdscr, detail_top + 3, 14 + spark_w + 2, f"DNS: {dns_text}")
         else:
@@ -1922,14 +1937,20 @@ class NicDashboardTUI:
         drops = sel.counters.rx_dropped + sel.counters.tx_dropped
         _safe_addstr(stdscr, 2, 2, f"집중 모니터링: {sel.name} ({'UP' if sel.is_up else 'DOWN'})", curses.A_BOLD)
         _safe_addstr(stdscr, 3, 2, f"IPv4: {', '.join(sel.ipv4_addrs) or '-'}  |  MAC: {sel.mac}  |  Speed: {sel.speed_label()}")
-        _safe_addstr(stdscr, 4, 2, f"Gateway: {sel.gateway}  |  DNS: {', '.join(sel.dns_servers) or '-'}  |  MTU: {sel.mtu}")
+        _safe_addstr(stdscr, 4, 2, f"Gateway: {sel.gateway}  |  DNS: {', '.join(sel.dns_servers) or '-'}  |  MTU: {sel.mtu:,}")
         spark_w = max(12, min(48, w - 34))
-        _safe_addstr(stdscr, 6, 2, f"RX ▼ {format_rate(r.rx_bytes_per_sec):>8}/s  ({r.rx_pps:6.1f} pps)", curses.color_pair(4) | curses.A_BOLD)
+        _safe_addstr(stdscr, 6, 2, f"RX ▼ {format_rate(r.rx_bytes_per_sec):>9}/s  ({r.rx_pps:7,.1f} pps)", curses.color_pair(4) | curses.A_BOLD)
         _safe_addstr(stdscr, 7, 2, f"   {make_sparkline(self.rx_hist.get(sel.name, []), spark_w)}", curses.color_pair(4))
-        _safe_addstr(stdscr, 9, 2, f"TX ▲ {format_rate(r.tx_bytes_per_sec):>8}/s  ({r.tx_pps:6.1f} pps)", curses.color_pair(5) | curses.A_BOLD)
+        _safe_addstr(stdscr, 9, 2, f"TX ▲ {format_rate(r.tx_bytes_per_sec):>9}/s  ({r.tx_pps:7,.1f} pps)", curses.color_pair(5) | curses.A_BOLD)
         _safe_addstr(stdscr, 10, 2, f"   {make_sparkline(self.tx_hist.get(sel.name, []), spark_w)}", curses.color_pair(5))
-        _safe_addstr(stdscr, 12, 2, f"Total RX: {sel.counters.rx_bytes} B ({sel.counters.rx_packets} pkts) | TX: {sel.counters.tx_bytes} B ({sel.counters.tx_packets} pkts)")
-        _safe_addstr(stdscr, 13, 2, f"Errors: {errs} | Drops: {drops}")
+        _safe_addstr(
+            stdscr,
+            12,
+            2,
+            f"Total RX: {format_bytes(sel.counters.rx_bytes)} ({sel.counters.rx_packets:,} pkts) | "
+            f"TX: {format_bytes(sel.counters.tx_bytes)} ({sel.counters.tx_packets:,} pkts)",
+        )
+        _safe_addstr(stdscr, 13, 2, f"Errors: {errs:,} | Drops: {drops:,}")
         _safe_addstr(stdscr, h - 1, 2, "[m] 대시보드 복귀  [↑/↓] NIC 전환  [q] 종료", curses.A_DIM)
 
 
