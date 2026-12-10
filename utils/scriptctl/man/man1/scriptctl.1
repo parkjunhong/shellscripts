@@ -1,4 +1,4 @@
-.TH SCRIPTCTL 1 "2026-12-01" "scriptctl 2026.12.01.1" "User Commands"
+.TH SCRIPTCTL 1 "2026-12-10" "scriptctl 2026.12.10.1" "User Commands"
 .SH NAME
 scriptctl \- Custom Script, Bash Completion & Man Page Lifecycle Manager
 
@@ -38,9 +38,9 @@ scriptctl \- Custom Script, Bash Completion & Man Page Lifecycle Manager
 설치 대상 범위 지정 (기본값: \fBlocal\fR).
 .RS
 .IP \(bu 2
-\fBlocal\fR: 스크립트는 \fI$HOME/.local/bin\fR, 매뉴얼은 \fI~/.local/share/man/man<N>/\fR에 설치
+\fBlocal\fR: 스크립트는 \fI$HOME/.local/bin\fR, completion은 \fI~/.local/share/bash-completion/completions/\fR, 매뉴얼은 \fI~/.local/share/man/man<N>/\fR에 설치
 .IP \(bu 2
-\fBglobal\fR: 스크립트는 \fI/usr/local/bin\fR, 매뉴얼은 \fI/usr/local/share/man/man<N>/\fR에 설치
+\fBglobal\fR: 스크립트는 \fI/usr/local/bin\fR, completion은 시스템 경로(\fI/usr/share/bash-completion/completions/\fR 등), 매뉴얼은 \fI/usr/local/share/man/man<N>/\fR에 설치
 .RE
 .TP
 .B \-\-force
@@ -70,11 +70,13 @@ scriptctl \- Custom Script, Bash Completion & Man Page Lifecycle Manager
 
 .SH INSTALLATION PATHS
 .TP
-.B Bash Completion 우선순위
+.B Bash Completion 설치 경로
 .RS
-.IP "1순위:" 8
+.IP "local:" 12
+\fI${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/<script>\fR (확장자 제거, 동적 로딩, 미존재 시 자동 생성)
+.IP "global 1순위:" 12
 \fI/usr/share/bash-completion/completions/<script>\fR (확장자 제거, 동적 로딩)
-.IP "2순위:" 8
+.IP "global 2순위:" 12
 \fI/etc/bash_completion.d/<script>.completion\fR
 .RE
 .TP

@@ -1,0 +1,102 @@
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : nicctl Bash 자동완성 스크립트
+# @description  : NetworkManager, Netplan, systemd-networkd, ifcfg 백엔드를 단일 인터페이스로 추상화한 nicctl 도구의 Bash 자동완성 제공
+# @license      : Apache License 2.0
+# @since        : 2026-12-10
+# @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Arch Linux
+# @installation : sciectl install --tool net/nicctl --target local
+# ==============================================================================
+# readonly SCRIPT_FILE_VERSION="2026.12.10.3"
+
+# ------------------------------------------------------------------------------
+# Bash Completion Parameter Description:
+#   COMP_WORDS : 현재 명령행의 단어 배열
+#   COMP_CWORD : 커서가 위치한 단어의 인덱스
+#   COMP_LINE  : 현재 명령행 전체 문자열
+#   COMPREPLY  : 자동완성 후보 배열
+#   $1         : 자동완성 대상 명령어 이름
+#   $2         : 현재 입력 중인 단어
+#   $3         : 직전 단어
+# ------------------------------------------------------------------------------
+
+_nicctl_get_interfaces() {
+  if [[ -d /sys/class/net ]]; then
+    ls -1 /sys/class/net 2>/dev/null
+  fi
+}
+
+_nicctl_completion() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local prev=""
+  if (( COMP_CWORD > 0 )); then
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+  fi
+
+  local subcommands="info mon set up down --version --help"
+
+  if (( COMP_CWORD == 1 )); then
+    COMPREPLY=( $(compgen -W "${subcommands}" -- "${cur}") )
+    return 0
+  fi
+
+  local sub="${COMP_WORDS[1]}"
+
+  case "${prev}" in
+    --nic)
+      if [[ "${sub}" == "mon" && "${cur}" == *,* ]]; then
+        local prefix="${cur%,*},"
+        local last="${cur##*,}"
+        local ifaces
+        ifaces="$(_nicctl_get_interfaces)"
+        local matches=()
+        local item
+        for item in ${ifaces}; do
+          if [[ "${item}" == "${last}"* ]]; then
+            matches+=( "${prefix}${item}" )
+          fi
+        done
+        COMPREPLY=( "${matches[@]}" )
+      else
+        COMPREPLY=( $(compgen -W "$(_nicctl_get_interfaces)" -- "${cur}") )
+      fi
+      return 0
+      ;;
+    --format)
+      COMPREPLY=( $(compgen -W "table json" -- "${cur}") )
+      return 0
+      ;;
+    --unit)
+      COMPREPLY=( $(compgen -W "auto bps mbps pps" -- "${cur}") )
+      return 0
+      ;;
+    --mode)
+      COMPREPLY=( $(compgen -W "static dhcp" -- "${cur}") )
+      return 0
+      ;;
+    --interval|--ip|--gateway|--dns)
+      return 0
+      ;;
+  esac
+
+  case "${sub}" in
+    info)
+      COMPREPLY=( $(compgen -W "--nic --all --format --verbose --help" -- "${cur}") )
+      ;;
+    mon)
+      COMPREPLY=( $(compgen -W "--nic --interval --unit --all --verbose --help" -- "${cur}") )
+      ;;
+    set)
+      COMPREPLY=( $(compgen -W "--nic --mode --ip --gateway --dns --dry-run --verbose --help" -- "${cur}") )
+      ;;
+    up|down)
+      COMPREPLY=( $(compgen -W "--nic --persist --dry-run --verbose --help" -- "${cur}") )
+      ;;
+    *)
+      COMPREPLY=( $(compgen -W "${subcommands}" -- "${cur}") )
+      ;;
+  esac
+  return 0
+}
+
+complete -F _nicctl_completion nicctl
