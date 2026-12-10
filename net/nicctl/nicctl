@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 
-SCRIPT_FILE_VERSION = "2026.12.10.1"
+SCRIPT_FILE_VERSION = "2026.12.10.2"
 DISPLAY_VERSION = "v1.0"
 BACKUP_ROOT_DIR = Path("/tmp/nicctl_backup")
 SYSFS_NET_DIR = Path("/sys/class/net")
@@ -279,14 +279,20 @@ class ApplyPlan:
 # [Subprocess Helper & Formatting Utilities]
 # ==============================================================================
 
-def run_cmd(cmd: Sequence[str], timeout: int = 15, verbose: bool = False) -> CommandResult:
+def run_cmd(
+    cmd: Sequence[str],
+    timeout: int = 15,
+    verbose: bool = False,
+    stdin_text: Optional[str] = None,
+) -> CommandResult:
     """shell=False로 안전하게 외부 명령을 실행합니다."""
     log_verbose(verbose, f"exec: {' '.join(shlex.quote(c) for c in cmd)}")
     try:
         proc = subprocess.run(
             list(cmd),
             shell=False,
-            stdout=subprocess.PIPE,
+            input=stdin_text,
+            stdout=subprocess.DEVNULL if stdin_text is not None else subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             timeout=timeout,
@@ -605,23 +611,51 @@ class BaseBackendAdapter:
         raise NotImplementedError
 
     def execute_plan(self, plan: ApplyPlan) -> Tuple[bool, str]:
+        use_sudo = _needs_sudo()
         if plan.backup_targets:
-            backup_files(plan.backup_targets, verbose=self.verbose)
+            backup_files(plan.backup_targets, cmd_runner=self.cmd_runner, verbose=self.verbose)
 
         for target_path, content in plan.file_changes:
-            try:
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                target_path.write_text(content, encoding="utf-8")
-                os.chmod(target_path, 0o600)
-            except OSError as exc:
-                return False, f"설정 파일 쓰기 실패 ({target_path}): {exc}"
+            if not use_sudo:
+                try:
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    target_path.write_text(content, encoding="utf-8")
+                    os.chmod(target_path, 0o600)
+                except OSError as exc:
+                    return False, f"설정 파일 쓰기 실패 ({target_path}): {exc}"
+            else:
+                mk_res = self.cmd_runner(["sudo", "mkdir", "-p", str(target_path.parent)], timeout=10, verbose=self.verbose)
+                if mk_res.returncode != 0:
+                    err_detail = (mk_res.stderr or mk_res.stdout).strip() or f"종료 코드 {mk_res.returncode}"
+                    return False, f"설정 디렉토리 생성 실패 ({target_path.parent}): {err_detail}"
+                tee_res = self._write_via_sudo(target_path, content)
+                if tee_res.returncode != 0:
+                    err_detail = (tee_res.stderr or tee_res.stdout).strip() or f"종료 코드 {tee_res.returncode}"
+                    return False, f"설정 파일 쓰기 실패 ({target_path}): {err_detail}"
+                ch_res = self.cmd_runner(["sudo", "chmod", "0600", str(target_path)], timeout=10, verbose=self.verbose)
+                if ch_res.returncode != 0:
+                    err_detail = (ch_res.stderr or ch_res.stdout).strip() or f"종료 코드 {ch_res.returncode}"
+                    return False, f"설정 파일 권한 설정 실패 ({target_path}): {err_detail}"
 
         for cmd in plan.commands:
-            res = self.cmd_runner(cmd, timeout=30, verbose=self.verbose)
+            exec_cmd = ["sudo", *cmd] if use_sudo else list(cmd)
+            res = self.cmd_runner(exec_cmd, timeout=30, verbose=self.verbose)
             if res.returncode != 0:
                 err_detail = (res.stderr or res.stdout).strip() or f"종료 코드 {res.returncode}"
-                return False, f"명령 실패 ({' '.join(cmd)}): {err_detail}"
+                return False, f"명령 실패 ({' '.join(exec_cmd)}): {err_detail}"
         return True, f"[{self.info.name}] {plan.summary} 완료"
+
+    def _write_via_sudo(self, target_path: Path, content: str) -> CommandResult:
+        try:
+            return self.cmd_runner(
+                ["sudo", "tee", str(target_path)],
+                timeout=15,
+                verbose=self.verbose,
+                stdin_text=content,
+            )
+        except TypeError:
+            # 커스텀 테스트 러너가 stdin_text 인자를 받지 않는 경우 폴백
+            return self.cmd_runner(["sudo", "tee", str(target_path)], timeout=15, verbose=self.verbose)
 
 
 class NetworkManagerAdapter(BaseBackendAdapter):
@@ -1028,7 +1062,17 @@ class BackendDetector:
 # [Safety Guard: Root Check, Validation, Backup, SSH Session Protection]
 # ==============================================================================
 
-def backup_files(paths: Sequence[Path], backup_root: Path = BACKUP_ROOT_DIR, verbose: bool = False) -> Optional[Path]:
+def _needs_sudo() -> bool:
+    """현재 프로세스가 root(euid=0)가 아닐 때 기능별 sudo 위임이 필요한지 반환합니다."""
+    return os.geteuid() != 0
+
+
+def backup_files(
+    paths: Sequence[Path],
+    backup_root: Path = BACKUP_ROOT_DIR,
+    cmd_runner: Callable[..., CommandResult] = run_cmd,
+    verbose: bool = False,
+) -> Optional[Path]:
     """수정 전 기존 설정 파일을 /tmp/nicctl_backup/<timestamp>/ 경로에 백업합니다."""
     existing = [p for p in paths if p.exists()]
     if not existing:
@@ -1038,7 +1082,22 @@ def backup_files(paths: Sequence[Path], backup_root: Path = BACKUP_ROOT_DIR, ver
     dest_dir.mkdir(parents=True, exist_ok=True)
     for src in existing:
         dst = dest_dir / src.name
-        shutil.copy2(src, dst)
+        try:
+            shutil.copy2(src, dst)
+        except OSError:
+            if _needs_sudo():
+                cp_res = cmd_runner(["sudo", "cp", "-p", str(src), str(dst)], timeout=10, verbose=verbose)
+                if cp_res.returncode == 0:
+                    cmd_runner(
+                        ["sudo", "chown", f"{os.getuid()}:{os.getgid()}", str(dst)],
+                        timeout=10,
+                        verbose=verbose,
+                    )
+                else:
+                    log_verbose(verbose, f"백업 건너뜀(권한/복사 오류): {src}")
+                    continue
+            else:
+                raise
         log_verbose(verbose, f"백업 완료: {src} -> {dst}")
     return dest_dir
 
@@ -1107,10 +1166,41 @@ def protect_ssh_session() -> Iterator[None]:
         signal.signal(signal.SIGHUP, prev_handler)
 
 
-def ensure_root_privilege(action_desc: str) -> None:
-    if os.geteuid() != 0:
-        log_error(f"'{action_desc}' 작업은 루트(root) 권한이 필요합니다. sudo 권한으로 다시 실행하십시오.")
-        sys.exit(1)
+def has_cached_sudo() -> bool:
+    """비밀번호 입력 없이 sudo 실행이 가능한 상태인지 확인합니다."""
+    if not _needs_sudo():
+        return True
+    if not shutil.which("sudo"):
+        return False
+    res = subprocess.run(
+        ["sudo", "-n", "true"],
+        shell=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    return res.returncode == 0
+
+
+def ensure_sudo_session(action_desc: str) -> Tuple[bool, str]:
+    """변경 기능이 필요한 시점에만 sudo 자격 증명을 대화형으로 확보합니다."""
+    if not _needs_sudo():
+        return True, ""
+    if not shutil.which("sudo"):
+        return False, f"'{action_desc}' 작업에는 권한 상승이 필요하지만 'sudo' 명령을 찾을 수 없습니다."
+    if has_cached_sudo():
+        return True, ""
+    if not sys.stdin.isatty():
+        return (
+            False,
+            f"'{action_desc}' 수행을 위해 sudo 인증이 필요하지만 비대화형 환경입니다. "
+            "대화형 터미널에서 실행하거나 해당 명령에 NOPASSWD sudoers를 설정하십시오.",
+        )
+    print(f"[nicctl] '{action_desc}' 기능 실행을 위해서만 sudo 권한 인증이 필요합니다.", file=sys.stderr)
+    auth = subprocess.run(["sudo", "-v"], shell=False, check=False)
+    if auth.returncode != 0:
+        return False, "sudo 인증이 취소되었거나 실패했습니다."
+    return True, ""
 
 
 # ==============================================================================
@@ -1118,8 +1208,12 @@ def ensure_root_privilege(action_desc: str) -> None:
 # ==============================================================================
 
 def print_dry_run_plan(plan: ApplyPlan) -> None:
+    use_sudo = _needs_sudo()
+    prefix = "sudo " if use_sudo else ""
     print(f"[DRY-RUN] 백엔드: {plan.backend_name}")
     print(f"[DRY-RUN] 작업 요약: {plan.summary}")
+    if use_sudo:
+        print("[DRY-RUN] 권한 방식: 도구 일반 실행, 변경 작업에만 sudo 최소 권한 위임")
     if plan.backup_targets:
         print("[DRY-RUN] 사전 백업 대상 (/tmp/nicctl_backup/):")
         for p in plan.backup_targets:
@@ -1133,7 +1227,7 @@ def print_dry_run_plan(plan: ApplyPlan) -> None:
     if plan.commands:
         print("[DRY-RUN] 실행될 백엔드 명령어:")
         for cmd in plan.commands:
-            print(f"  $ {' '.join(shlex.quote(c) for c in cmd)}")
+            print(f"  $ {prefix}{' '.join(shlex.quote(c) for c in cmd)}")
 
 
 def cmd_info(args: argparse.Namespace) -> int:
@@ -1379,14 +1473,17 @@ def cmd_set(args: argparse.Namespace) -> int:
         print_dry_run_plan(plan)
         return 0
 
-    ensure_root_privilege("set")
-
     ssh_nic = detect_ssh_session_nic()
     if ssh_nic == spec.nic:
         log_warn(
             f"현재 SSH 세션이 '{spec.nic}' 인터페이스를 경유 중입니다. "
             "SIGHUP 차단 및 원자적 적용을 통해 연결 중단을 최소화합니다."
         )
+
+    ok_auth, auth_err = ensure_sudo_session(f"{spec.nic} 네트워크 설정 적용")
+    if not ok_auth:
+        log_error(auth_err)
+        return 1
 
     spinner = StepSpinner(enabled=not args.verbose)
     global ACTIVE_SPINNER
@@ -1426,12 +1523,15 @@ def cmd_link_state(args: argparse.Namespace, bring_up: bool) -> int:
         return 0
 
     action_name = "up" if bring_up else "down"
-    ensure_root_privilege(action_name)
-
     if not bring_up:
         ssh_nic = detect_ssh_session_nic()
         if ssh_nic == nic:
             log_warn(f"경고: 현재 SSH 세션이 '{nic}'을(를) 경유하고 있어 비활성화 시 원격 연결이 끊길 수 있습니다.")
+
+    ok_auth, auth_err = ensure_sudo_session(f"{nic} {action_name}")
+    if not ok_auth:
+        log_error(auth_err)
+        return 1
 
     spinner = StepSpinner(enabled=not args.verbose)
     global ACTIVE_SPINNER
@@ -1580,16 +1680,31 @@ class NicDashboardTUI:
                 self.refresh_data()
                 last_refresh = now
 
+    def _ensure_sudo_in_tui(self, stdscr: "curses._CursesWindow", reason: str) -> Tuple[bool, str]:
+        if has_cached_sudo():
+            return True, ""
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            return ensure_sudo_session(reason)
+        finally:
+            curses.reset_prog_mode()
+            _safe_curs_set(0)
+            stdscr.refresh()
+
     def _toggle_link(self, stdscr: "curses._CursesWindow", nic: NicInfo, bring_up: bool) -> None:
-        if os.geteuid() != 0:
-            self.status_msg = "권한 부족: UP/DOWN 변경은 root(sudo) 권한이 필요합니다."
-            self.status_is_err = True
-            return
         if not bring_up and detect_ssh_session_nic() == nic.name:
             if not self._confirm_modal(stdscr, f"경고: '{nic.name}'은(는) 현재 SSH 접속 인터페이스입니다. 계속 비활성화할까요? (y/N)"):
                 self.status_msg = "SSH 세션 보호를 위해 비활성화를 취소했습니다."
                 self.status_is_err = False
                 return
+        ok_auth, auth_err = self._ensure_sudo_in_tui(
+            stdscr, f"{nic.name} {'활성화' if bring_up else '비활성화'}"
+        )
+        if not ok_auth:
+            self.status_msg = auth_err
+            self.status_is_err = True
+            return
         try:
             plan = self.adapter.build_link_plan(nic.name, bring_up=bring_up, persist=False)
             with protect_ssh_session():
@@ -1637,8 +1752,6 @@ class NicDashboardTUI:
         ]
         focus_idx = 0
         error_hint = ""
-        if os.geteuid() != 0:
-            error_hint = "주의: 비루트 실행 중이므로 실제 저장 시 root 권한이 필요합니다."
 
         while True:
             win.erase()
@@ -1685,8 +1798,9 @@ class NicDashboardTUI:
                 if err:
                     error_hint = err
                     continue
-                if os.geteuid() != 0:
-                    error_hint = "권한 부족: sudo 권한으로 실행해야 적용됩니다."
+                ok_auth, auth_err = self._ensure_sudo_in_tui(stdscr, f"{nic.name} IP/DNS 설정")
+                if not ok_auth:
+                    error_hint = auth_err
                     continue
                 try:
                     plan = self.adapter.build_set_plan(spec)
@@ -1873,7 +1987,7 @@ def print_help(subcommand: Optional[str] = None) -> None:
             "  nicctl set --nic <이름> --mode <static|dhcp> [옵션]\n\n"
             "[설명]\n"
             "  감지된 네트워크 백엔드(NetworkManager, Netplan, systemd-networkd, ifcfg)를 통해\n"
-            "  IPv4 및 DNS 설정을 영구 저장하고 즉시 적용합니다. (루트 권한 필요)\n\n"
+            "  IPv4 및 DNS 설정을 영구 저장하고 즉시 적용합니다. (변경 실행 시에만 sudo 권한 요청)\n\n"
             "[옵션]\n"
             "  --nic <이름>                 (필수) 대상 인터페이스 이름\n"
             "  --mode <static|dhcp>         (필수) IP 할당 방식\n"
@@ -1891,7 +2005,7 @@ def print_help(subcommand: Optional[str] = None) -> None:
             f"[사용법]\n"
             f"  nicctl {subcommand} --nic <이름> [옵션]\n\n"
             f"[설명]\n"
-            f"  지정한 네트워크 인터페이스를 {verb}합니다. (루트 권한 필요)\n\n"
+            f"  지정한 네트워크 인터페이스를 {verb}합니다. (변경 실행 시에만 sudo 권한 요청)\n\n"
             "[옵션]\n"
             "  --nic <이름>                 (필수) 제어할 인터페이스 이름\n"
             "  --persist                    재부팅 후에도 상태가 유지되도록 영구 설정 프로필에 반영\n"
