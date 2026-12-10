@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 
-SCRIPT_FILE_VERSION = "2026.12.10.3"
+SCRIPT_FILE_VERSION = "2026.12.10.4"
 DISPLAY_VERSION = "v1.0"
 BACKUP_ROOT_DIR = Path("/tmp/nicctl_backup")
 SYSFS_NET_DIR = Path("/sys/class/net")
@@ -200,9 +200,18 @@ class NicInfo:
     counters: NicCounters = field(default_factory=NicCounters)
 
     def speed_label(self) -> str:
-        if self.speed_mbps is not None and self.speed_mbps > 0:
-            return f"{self.speed_mbps:,}Mb/s"
-        return "Unknown"
+        if self.speed_mbps is None or self.speed_mbps <= 0:
+            return "Unknown"
+        speed_units = ("Mb/s", "Gb/s", "Tb/s")
+        value = float(self.speed_mbps)
+        unit_idx = 0
+        while value >= 1000.0 and unit_idx < len(speed_units) - 1:
+            value /= 1000.0
+            unit_idx += 1
+        if value.is_integer():
+            return f"{int(value):,} {speed_units[unit_idx]}"
+        text = f"{value:,.2f}".rstrip("0").rstrip(".")
+        return f"{text} {speed_units[unit_idx]}"
 
     def primary_ipv4(self) -> str:
         return self.ipv4_addrs[0] if self.ipv4_addrs else "-"
@@ -306,6 +315,7 @@ def run_cmd(
 
 
 BYTE_UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
+PACKET_UNITS = ("pkts", "Kpkts", "Mpkts", "Gpkts", "Tpkts")
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -318,6 +328,18 @@ def format_bytes(num_bytes: int) -> str:
     if unit_idx == 0:
         return f"{int(value):,} B"
     return f"{value:,.2f} {BYTE_UNITS[unit_idx]}"
+
+
+def format_packets(num_packets: int) -> str:
+    """누적 패킷 수를 크기에 따라 pkts -> Kpkts -> Mpkts -> Gpkts -> Tpkts (소수점 2자리)로 포맷합니다."""
+    value = float(max(0, num_packets))
+    unit_idx = 0
+    while value >= 1000.0 and unit_idx < len(PACKET_UNITS) - 1:
+        value /= 1000.0
+        unit_idx += 1
+    if unit_idx == 0:
+        return f"{int(value):,} pkts"
+    return f"{value:,.2f} {PACKET_UNITS[unit_idx]}"
 
 
 def format_rate(rate: float, unit: str = "auto", is_rx: bool = True) -> str:
@@ -1947,8 +1969,8 @@ class NicDashboardTUI:
             stdscr,
             12,
             2,
-            f"Total RX: {format_bytes(sel.counters.rx_bytes)} ({sel.counters.rx_packets:,} pkts) | "
-            f"TX: {format_bytes(sel.counters.tx_bytes)} ({sel.counters.tx_packets:,} pkts)",
+            f"Total RX: {format_bytes(sel.counters.rx_bytes)} ({format_packets(sel.counters.rx_packets)}) | "
+            f"TX: {format_bytes(sel.counters.tx_bytes)} ({format_packets(sel.counters.tx_packets)})",
         )
         _safe_addstr(stdscr, 13, 2, f"Errors: {errs:,} | Drops: {drops:,}")
         _safe_addstr(stdscr, h - 1, 2, "[m] 대시보드 복귀  [↑/↓] NIC 전환  [q] 종료", curses.A_DIM)
