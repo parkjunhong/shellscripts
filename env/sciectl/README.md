@@ -129,7 +129,7 @@ sciectl install --catalog default-devops --only tools,installers
 # 8. 카탈로그 없이 개별 인스톨러나 커스텀 도구만 단독 설치 (dnf/apt/pacman 스타일)
 sciectl install --installer install-temurin-25-jdk,install-htop --tool git/git-commit,net/fwc-cli
 
-# 9. 설치된 도구 및 SSH 키 대화형 업데이트 / 제거 (번호 또는 * 선택)
+# 9. 설치된 도구 및 SSH 키 대화형 업데이트 / 제거 (번호 또는 all 선택)
 sciectl update
 sciectl remove
 
