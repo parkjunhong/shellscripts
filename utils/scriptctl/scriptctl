@@ -6,14 +6,14 @@
 # @since : 2026-10-26
 # @desc : support RHEL 8+, Oracle Linux 8+, Ubuntu 20.04+, RockyOS 8+, CentOS 7+
 # @installation :
-# 1. insert 'source <path>/scriptctl.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
+# 1. copy the completion file to ${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/scriptctl (or insert 'source <path>/scriptctl.completion' into ~/.bashrc or ~/.bash_profile) for a personal usage.
 # 2. copy the completion file to /usr/share/bash-completion/completions/scriptctl (1st) or /etc/bash_completion.d/scriptctl.completion (2nd) for all users.
 # =======================================
 
 set -Eeuo pipefail
 
 readonly FILENAME="$(basename "$0")"
-readonly SCRIPT_FILE_VERSION="2026.12.01.1"
+readonly SCRIPT_FILE_VERSION="2026.12.10.1"
 readonly REPO_BASE_URL="${SCRIPTCTL_REPO_URL:-https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main}"
 
 # OS 핵심 유틸리티 보호 블랙리스트 (설치 덮어쓰기 및 삭제 양방향 차단)
@@ -93,8 +93,8 @@ help() {
 ⚙️  옵션 (Options):
   --script <PATH>           설치할 스크립트 파일 경로 (필수, 절대/상대 경로 지원)
   --target <local|global>   설치 대상 범위 (기본값: local)
-                            - local  : 개인 사용자 전용 (\$HOME/.local/bin, ~/.local/share/man)
-                            - global : 전체 사용자 공용 (/usr/local/bin, /usr/local/share/man)
+                            - local  : 개인 사용자 전용 (\$HOME/.local/bin, ~/.local/share/bash-completion/completions, ~/.local/share/man)
+                            - global : 전체 사용자 공용 (/usr/local/bin, /usr/share/bash-completion/completions, /usr/local/share/man)
   --force                   동일 이름의 파일이 이미 설치되어 있을 때 확인 없이 덮어쓰기
   --dry-run                 실제 설치를 수행하지 않고 예정된 작업 과정과 필요 권한만 출력
   --no-update               자가 업데이트(Self-Update) 건너뛰기
@@ -102,10 +102,11 @@ help() {
   --help                    install 서브커맨드 도움말 출력
 
 📂 Bash Completion 및 Man Page 설치 경로:
-  - Completion 1순위 : /usr/share/bash-completion/completions/
-  - Completion 2순위 : /etc/bash_completion.d/
-  - Man Page (local) : \${XDG_DATA_HOME:-\$HOME/.local/share}/man/man<N>/
-  - Man Page (global): /usr/local/share/man/man<N>/ (macOS Homebrew 환경은 \$(brew --prefix)/share/man 우선)
+  - Completion (local)     : \${XDG_DATA_HOME:-\$HOME/.local/share}/bash-completion/completions/
+  - Completion (global 1st): /usr/share/bash-completion/completions/
+  - Completion (global 2nd): /etc/bash_completion.d/
+  - Man Page (local)       : \${XDG_DATA_HOME:-\$HOME/.local/share}/man/man<N>/
+  - Man Page (global)      : /usr/local/share/man/man<N>/ (macOS Homebrew 환경은 \$(brew --prefix)/share/man 우선)
 
 💡 예시 (Examples):
   $FILENAME install --script ./ps-port
@@ -611,14 +612,25 @@ find_companion_completion() {
 }
 
 ##
-# 시스템에서 지원하는 bash completion 설치 디렉토리를 우선순위에 따라 결정합니다.
-# - 1순위: /usr/share/bash-completion/completions (설치 시 파일명: <tool>, 확장자 제거)
-# - 2순위: /etc/bash_completion.d (또는 Homebrew etc/bash_completion.d, 설치 시 파일명: <tool>.completion)
-# - 3순위: $HOME/.bash_completion.d (사용자 로컬)
+# 설치 범위(local | global)에 따른 bash completion 설치 디렉토리를 결정합니다.
+# - local : ${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions (설치 시 파일명: <tool>, 확장자 제거)
+# - global:
+#   * macOS Homebrew: $(brew --prefix)/etc/bash_completion.d 또는 share/bash-completion/completions
+#   * 1순위: /usr/share/bash-completion/completions (설치 시 파일명: <tool>, 확장자 제거)
+#   * 2순위: /etc/bash_completion.d (설치 시 파일명: <tool>.completion)
+#
+# @param $1 {string} 설치 범위 (local | global, 기본값: local)
 #
 # @return 선택된 설치 디렉토리 경로 출력
 ##
 resolve_completion_install_dir() {
+  local scope="${1:-local}"
+
+  if [[ "$scope" == "local" ]]; then
+    printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+    return 0
+  fi
+
   local primary_dir="/usr/share/bash-completion/completions"
   local secondary_dir="/etc/bash_completion.d"
 
@@ -642,9 +654,6 @@ resolve_completion_install_dir() {
     return 0
   elif [[ -d "$secondary_dir" ]]; then
     printf '%s\n' "$secondary_dir"
-    return 0
-  elif [[ -d "$HOME/.bash_completion.d" ]]; then
-    printf '%s\n' "$HOME/.bash_completion.d"
     return 0
   fi
 
@@ -780,11 +789,13 @@ find_installed_scripts() {
 # 시스템에 설치된 bash completion 파일을 탐색합니다 (엄격한 1:1 매칭 적용, 확장자 임의 제거 금지).
 #
 # @param $1 {string} 스크립트 이름, 경로 또는 와일드카드 패턴
+# @param $2 {string} 탐색 범위 (local | global | all, 기본값: all)
 #
 # @return 발견된 completion 파일 절대 경로 목록 (개행 구분)
 ##
 find_installed_completions() {
   local raw_name="$1"
+  local target_scope="${2:-all}"
   local base_name
   base_name="$(basename "$raw_name")"
   local is_glob=false
@@ -793,14 +804,41 @@ find_installed_completions() {
     is_glob=true
   fi
 
-  local -a search_dirs=(
-    "/usr/share/bash-completion/completions"
-    "/usr/share/bash-completion/completion"
-    "/etc/bash_completion.d"
-    "/etc/bash-completion.d"
-    "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
-    "$HOME/.bash_completion.d"
-  )
+  local -a search_dirs=()
+  case "$target_scope" in
+    local)
+      search_dirs+=(
+        "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+        "$HOME/.bash_completion.d"
+      )
+      ;;
+    global)
+      search_dirs+=(
+        "/usr/share/bash-completion/completions"
+        "/usr/share/bash-completion/completion"
+        "/etc/bash_completion.d"
+      )
+      if command -v brew >/dev/null 2>&1; then
+        local bp
+        bp="$(brew --prefix 2>/dev/null || true)"
+        [[ -n "$bp" ]] && search_dirs+=("${bp}/etc/bash_completion.d" "${bp}/share/bash-completion/completions")
+      fi
+      ;;
+    all|*)
+      search_dirs+=(
+        "/usr/share/bash-completion/completions"
+        "/usr/share/bash-completion/completion"
+        "/etc/bash_completion.d"
+        "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+        "$HOME/.bash_completion.d"
+      )
+      if command -v brew >/dev/null 2>&1; then
+        local bp
+        bp="$(brew --prefix 2>/dev/null || true)"
+        [[ -n "$bp" ]] && search_dirs+=("${bp}/etc/bash_completion.d" "${bp}/share/bash-completion/completions")
+      fi
+      ;;
+  esac
 
   # 엄격한 1:1 매칭 후보 정의 (.sh 등 확장자를 임의로 제거하지 않음)
   local -a candidate_patterns=(
@@ -1153,17 +1191,34 @@ cmd_install() {
   local comp_install_dir=""
   local comp_dest=""
   local comp_priority_label=""
+  local need_create_comp_dir=false
 
   comp_src="$(find_companion_completion "$script_abs")"
   if [[ -n "$comp_src" ]]; then
-    if comp_install_dir="$(resolve_completion_install_dir)"; then
+    if comp_install_dir="$(resolve_completion_install_dir "$target_scope")"; then
+      if [[ -e "$comp_install_dir" || -L "$comp_install_dir" ]]; then
+        if [[ ! -d "$comp_install_dir" ]]; then
+          echo >&2
+          echo "❌ [오류] Bash Completion 설치 경로('$comp_install_dir')가 디렉토리가 아닌 파일로 존재합니다!" >&2
+          echo "📊 [현재 파일 상태]:" >&2
+          ls -ld "$comp_install_dir" >&2 || true
+          help "'$comp_install_dir' 경로가 디렉토리가 아니므로 설치를 진행할 수 없습니다. 해당 파일을 이동하거나 삭제한 후 다시 시도하세요." "$LINENO" "install"
+          exit 1
+        fi
+      else
+        need_create_comp_dir=true
+      fi
+
       local comp_dest_name=""
       if [[ "$comp_install_dir" == *"/etc/bash_completion.d"* ]]; then
-        comp_priority_label="2순위 (대체 경로: /etc/bash_completion.d/)"
+        comp_priority_label="2순위 (대체 경로: ${comp_install_dir}/)"
         comp_dest_name="${script_name}.completion"
+      elif [[ "$target_scope" == "local" ]]; then
+        comp_priority_label="로컬 표준 경로 (${comp_install_dir}/)"
+        comp_dest_name="$script_name"
       else
         # /usr/share/bash-completion/completions/ 등 표준 동적 로딩 경로: 명령어 이름과 정확히 일치 (.completion 확장자 제거)
-        comp_priority_label="1순위 (최신 경로: /usr/share/bash-completion/completions/)"
+        comp_priority_label="1순위 (최신 경로: ${comp_install_dir}/)"
         comp_dest_name="$script_name"
       fi
       comp_dest="${comp_install_dir}/${comp_dest_name}"
@@ -1252,6 +1307,13 @@ cmd_install() {
   fi
 
   if [[ -n "$comp_dest" ]]; then
+    if [[ "$need_create_comp_dir" == true ]]; then
+      if [[ "$need_sudo_for_comp" == true ]]; then
+        printf " 📁 Completion 디렉토리 : %s [생성 예정 / 🔐 sudo 권한 필요]\n" "$comp_install_dir"
+      else
+        printf " 📁 Completion 디렉토리 : %s [생성 예정 / 👤 일반 권한]\n" "$comp_install_dir"
+      fi
+    fi
     if [[ "$need_sudo_for_comp" == true ]]; then
       printf " 🧩 Completion 설치      : %s -> %s (권한: 0644) [🔐 sudo 권한 필요]\n" "$comp_src" "$comp_dest"
     else
@@ -1344,6 +1406,15 @@ cmd_install() {
   fi
 
   if [[ -n "$comp_dest" ]]; then
+    if [[ "$need_create_comp_dir" == true ]]; then
+      if [[ "$need_sudo_for_comp" == true ]]; then
+        sudo mkdir -p "$comp_install_dir"
+        echo "  📁 Completion 디렉토리 생성 완료 (sudo 적용): $comp_install_dir"
+      else
+        mkdir -p "$comp_install_dir"
+        echo "  📁 Completion 디렉토리 생성 완료 (일반 권한): $comp_install_dir"
+      fi
+    fi
     if [[ "$need_sudo_for_comp" == true ]]; then
       sudo install -m 0644 "$comp_src" "$comp_dest"
       echo "  ✅ Bash Completion 설치 완료 (sudo 적용): $comp_dest"
@@ -1529,11 +1600,11 @@ cmd_remove() {
   for file in "${script_targets[@]}"; do
     while IFS= read -r line; do
       [[ -n "$line" ]] && raw_completions+=("$line")
-    done < <(find_installed_completions "$(basename "$file")")
+    done < <(find_installed_completions "$(basename "$file")" "$target_scope")
   done
   while IFS= read -r line; do
     [[ -n "$line" ]] && raw_completions+=("$line")
-  done < <(find_installed_completions "$target_name")
+  done < <(find_installed_completions "$target_name" "$target_scope")
 
   local -a completion_targets=()
   if (( ${#raw_completions[@]} > 0 )); then
@@ -1739,7 +1810,7 @@ cmd_list() {
         continue
       fi
       bname="$(basename "$entry")"
-      comp_list="$(find_installed_completions "$bname" | tr '\n' ' ')"
+      comp_list="$(find_installed_completions "$bname" "$target_scope" | tr '\n' ' ')"
       man_list="$(find_installed_manpages "$bname" "$target_scope" | tr '\n' ' ')"
       comp_str="${comp_list% }"
       man_str="${man_list% }"
