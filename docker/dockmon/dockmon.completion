@@ -1,0 +1,50 @@
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : dockmon Bash 자동완성 스크립트
+# @description  : Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구(dockmon)의 Bash 자동완성 제공
+# @license      : Apache License 2.0
+# @since        : 2026-12-10
+# @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Linux (Rootful & Rootless Docker)
+# @installation : sciectl install --tool docker/dockmon --target local
+# ==============================================================================
+# readonly SCRIPT_FILE_VERSION="2026.12.10.1"
+
+# ------------------------------------------------------------------------------
+# Bash Completion Parameter Description:
+#   COMP_WORDS : 현재 명령행의 단어 배열
+#   COMP_CWORD : 커서가 위치한 단어의 인덱스
+#   COMP_LINE  : 현재 명령행 전체 문자열
+#   COMPREPLY  : 자동완성 후보 배열
+#   $1         : 자동완성 대상 명령어 이름
+#   $2         : 현재 입력 중인 단어
+#   $3         : 직전 단어
+# ------------------------------------------------------------------------------
+
+_dockmon_completion() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local prev=""
+  if (( COMP_CWORD > 0 )); then
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+  fi
+
+  case "${prev}" in
+    --format)
+      COMPREPLY=( $(compgen -W "table json" -- "${cur}") )
+      return 0
+      ;;
+    --config)
+      COMPREPLY=( $(compgen -f -- "${cur}") )
+      return 0
+      ;;
+    --interval)
+      COMPREPLY=( $(compgen -W "0.5 1.0 2.0 3.0 5.0 10.0" -- "${cur}") )
+      return 0
+      ;;
+  esac
+
+  local opts="--interval --config --running-only --no-dangling-images --once --format --verbose --version --help"
+  COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+  return 0
+}
+
+complete -F _dockmon_completion dockmon

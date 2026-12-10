@@ -1,6 +1,6 @@
 # 🐳 Docker & Container Management Shell Scripts
 
-리눅스 환경에서 Docker CE 엔진 자동 설치(`install-docker`), 컨테이너 맞춤형 컬럼 및 필터 조회(`dkcontls`), 서브넷 충돌 사전 검증 기반 브릿지 네트워크 제어(`dknetcli`), GitLab 공식 이미지 일괄 다운로드 및 오프라인 아카이빙(`pull-gitlab-images`), 그리고 Docker Compose 프로젝트 초기 스캐폴딩(`setup-docker-compose`) 및 Systemd OS 서비스 등록 자동화(`setup-compose-service`)를 지원하는 표준 CLI 컨테이너 관리 도구 모음입니다.
+리눅스 환경에서 Docker CE 엔진 자동 설치(`install-docker`), 컨테이너 맞춤형 컬럼 및 필터 조회(`dkcontls`), 서브넷 충돌 사전 검증 기반 브릿지 네트워크 제어(`dknetcli`), Rootful/Rootless Docker 컨테이너·이미지·브릿지 RX/TX 실시간 TUI 모니터링(`dockmon`), GitLab 공식 이미지 일괄 다운로드 및 오프라인 아카이빙(`pull-gitlab-images`), 그리고 Docker Compose 프로젝트 초기 스캐폴딩(`setup-docker-compose`) 및 Systemd OS 서비스 등록 자동화(`setup-compose-service`)를 지원하는 표준 CLI/TUI 컨테이너 관리 도구 모음입니다.
 
 모든 도구는 독립 실행형 Canonical 디렉토리 구조(`docker/<tool>/<tool>`), 최신 표준 Bash 자동완성(`.completion`), 그리고 상세한 개별 `README.md`를 갖추고 있습니다.
 
@@ -12,6 +12,7 @@
 | :--- | :--- | :--- | :---: | :---: |
 | **dkcontls** | [`dkcontls/`](dkcontls/dkcontls) | `docker container ls` 래퍼, 콤마 구분 다중 출력 컬럼(`--format`) 선택 및 15종 필터(`--filter`) 동적 자동완성 | ✅ 지원 | [상세보기](dkcontls/README.md) |
 | **dknetcli** | [`dknetcli/`](dknetcli/dknetcli) | 커널 브릿지 바인딩 및 서브넷 대역 중첩(Overlap) 5단계 사전 검증 기반 Docker 브릿지 네트워크 생성·삭제·조회 | ✅ 지원 | [상세보기](dknetcli/README.md) |
+| **dockmon** | [`dockmon/`](dockmon/dockmon) | Rootful/Rootless Docker 컨테이너·이미지·브릿지 네트워크 실시간 `RX/TX` 트래픽 감시 및 `htop` 스타일 컬럼 설정 지원 순수 Python 3 TUI 도구 | ✅ 지원 | [상세보기](dockmon/README.md) |
 | **install-docker** | [`install-docker/`](install-docker/install-docker) | 리눅스 배포판(`apt`, `dnf`, `yum`) 자동 감지, 외부 PPA 장애 격리 및 `docker` 그룹 권한 구성 일괄 설치 | ✅ 지원 | [상세보기](install-docker/README.md) |
 | **install-docker-dev-config** | [`install-docker-dev-config/`](install-docker-dev-config/install-docker-dev-config) | Spring/Maven 프로젝트의 Docker 및 Docker Compose 표준 배포 구성 리소스(`maven-deploy-config`) 다운로드 | ✅ 지원 | [상세보기](install-docker-dev-config/README.md) |
 | **pull-gitlab-images** | [`pull-gitlab-images/`](pull-gitlab-images/pull-gitlab-images) | 다중 GitLab 버전 공식 이미지(`gitlab-ee`/`ce`) 일괄 다운로드(`pull`) 및 오프라인 배포용 `.tar` 아카이브 저장(`save`) | ✅ 지원 | [상세보기](pull-gitlab-images/README.md) |
@@ -32,6 +33,13 @@ docker/
 ├── dknetcli/
 │   ├── dknetcli                                # 브릿지 네트워크 라이프사이클 및 서브넷 충돌 검증 도구
 │   ├── dknetcli.completion                     # Bash 자동완성 스크립트
+│   └── README.md                               # 개별 도구 상세 설명서
+├── dockmon/
+│   ├── dockmon                                 # Docker 컨테이너·이미지·브릿지 RX/TX 실시간 TUI 모니터링 도구
+│   ├── dockmon.completion                      # Bash 자동완성 스크립트
+│   ├── man/
+│   │   ├── man1/dockmon.1                      # CLI/TUI 매뉴얼 페이지
+│   │   └── man5/dockmon.conf.5                 # config.json 설정 포맷 매뉴얼 페이지
 │   └── README.md                               # 개별 도구 상세 설명서
 ├── install-docker/
 │   ├── install-docker                          # 다중 배포판 지원 Docker CE 및 플러그인 설치 도구
@@ -87,6 +95,7 @@ sciectl install --catalog docker --target local
 # 2. 개별 도구 설치 (개인 환경 ~/.local/bin, 사용자 자동완성 등록)
 sciectl install --tool docker/dkcontls --target local
 sciectl install --tool docker/dknetcli --target local
+sciectl install --tool docker/dockmon --target local
 sciectl install --tool docker/install-docker --target local
 sciectl install --tool docker/install-docker-dev-config --target local
 sciectl install --tool docker/pull-gitlab-images --target local
@@ -96,6 +105,7 @@ sciectl install --tool docker/setup-docker-compose --target local
 # 3. 개별 도구 설치 (시스템 전역 /usr/local/bin, /usr/share/bash-completion/completions/ 등록)
 sciectl install --tool docker/dkcontls --target global
 sciectl install --tool docker/dknetcli --target global
+sciectl install --tool docker/dockmon --target global
 sciectl install --tool docker/install-docker --target global
 sciectl install --tool docker/install-docker-dev-config --target global
 sciectl install --tool docker/pull-gitlab-images --target global
