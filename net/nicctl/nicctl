@@ -33,7 +33,7 @@ import threading
 import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 
-SCRIPT_FILE_VERSION = "2026.12.10.3"
+SCRIPT_FILE_VERSION = "2026.12.10.6"
 DISPLAY_VERSION = "v1.0"
 BACKUP_ROOT_DIR = Path("/tmp/nicctl_backup")
 SYSFS_NET_DIR = Path("/sys/class/net")
@@ -200,9 +200,18 @@ class NicInfo:
     counters: NicCounters = field(default_factory=NicCounters)
 
     def speed_label(self) -> str:
-        if self.speed_mbps is not None and self.speed_mbps > 0:
-            return f"{self.speed_mbps:,}Mb/s"
-        return "Unknown"
+        if self.speed_mbps is None or self.speed_mbps <= 0:
+            return "Unknown"
+        speed_units = ("Mb/s", "Gb/s", "Tb/s")
+        value = float(self.speed_mbps)
+        unit_idx = 0
+        while value >= 1000.0 and unit_idx < len(speed_units) - 1:
+            value /= 1000.0
+            unit_idx += 1
+        if value.is_integer():
+            return f"{int(value):,} {speed_units[unit_idx]}"
+        text = f"{value:,.2f}".rstrip("0").rstrip(".")
+        return f"{text} {speed_units[unit_idx]}"
 
     def primary_ipv4(self) -> str:
         return self.ipv4_addrs[0] if self.ipv4_addrs else "-"
@@ -306,6 +315,7 @@ def run_cmd(
 
 
 BYTE_UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
+PACKET_UNITS = ("pkts", "Kpkts", "Mpkts", "Gpkts", "Tpkts")
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -318,6 +328,18 @@ def format_bytes(num_bytes: int) -> str:
     if unit_idx == 0:
         return f"{int(value):,} B"
     return f"{value:,.2f} {BYTE_UNITS[unit_idx]}"
+
+
+def format_packets(num_packets: int) -> str:
+    """누적 패킷 수를 크기에 따라 pkts -> Kpkts -> Mpkts -> Gpkts -> Tpkts (소수점 2자리)로 포맷합니다."""
+    value = float(max(0, num_packets))
+    unit_idx = 0
+    while value >= 1000.0 and unit_idx < len(PACKET_UNITS) - 1:
+        value /= 1000.0
+        unit_idx += 1
+    if unit_idx == 0:
+        return f"{int(value):,} pkts"
+    return f"{value:,.2f} {PACKET_UNITS[unit_idx]}"
 
 
 def format_rate(rate: float, unit: str = "auto", is_rx: bool = True) -> str:
@@ -1197,6 +1219,29 @@ def has_cached_sudo() -> bool:
     return res.returncode == 0
 
 
+def authenticate_sudo_with_password(
+    password: str,
+    cmd_runner: Callable[..., CommandResult] = run_cmd,
+) -> Tuple[bool, str]:
+    """TUI 내부에서 입력받은 비밀번호를 stdin으로만 전달해 sudo 세션을 인증합니다."""
+    if not _needs_sudo():
+        return True, ""
+    if not shutil.which("sudo"):
+        return False, "'sudo' 명령을 찾을 수 없습니다."
+    try:
+        res = cmd_runner(
+            ["sudo", "-S", "-p", "", "-v"],
+            timeout=15,
+            verbose=False,
+            stdin_text=f"{password}\n",
+        )
+    except TypeError:
+        res = cmd_runner(["sudo", "-S", "-p", "", "-v"], timeout=15, verbose=False)
+    if res.returncode == 0:
+        return True, ""
+    return False, "인증에 실패했습니다. 비밀번호를 확인하고 다시 입력하십시오."
+
+
 def ensure_sudo_session(action_desc: str) -> Tuple[bool, str]:
     """변경 기능이 필요한 시점에만 sudo 자격 증명을 대화형으로 확보합니다."""
     if not _needs_sudo():
@@ -1453,6 +1498,7 @@ def cmd_mon(args: argparse.Namespace) -> int:
                 stdscr.refresh()
             time.sleep(0.05)
 
+    _configure_curses_escdelay()
     try:
         curses.wrapper(_run_curses_mon)
     except KeyboardInterrupt:
@@ -1570,6 +1616,15 @@ def cmd_link_state(args: argparse.Namespace, bring_up: bool) -> int:
 # [Curses Interactive Dashboard (TUI)]
 # ==============================================================================
 
+def _configure_curses_escdelay() -> None:
+    os.environ.setdefault("ESCDELAY", "25")
+    if hasattr(curses, "set_escdelay"):
+        try:
+            curses.set_escdelay(25)
+        except curses.error:
+            pass
+
+
 def _safe_curs_set(visibility: int) -> None:
     try:
         curses.curs_set(visibility)
@@ -1578,6 +1633,7 @@ def _safe_curs_set(visibility: int) -> None:
 
 
 def _init_curses_theme() -> None:
+    _configure_curses_escdelay()
     if curses.has_colors():
         curses.start_color()
         curses.use_default_colors()
@@ -1698,13 +1754,76 @@ class NicDashboardTUI:
     def _ensure_sudo_in_tui(self, stdscr: "curses._CursesWindow", reason: str) -> Tuple[bool, str]:
         if has_cached_sudo():
             return True, ""
-        curses.def_prog_mode()
-        curses.endwin()
+        if not shutil.which("sudo"):
+            return False, f"'{reason}' 작업에는 권한 상승이 필요하지만 'sudo' 명령을 찾을 수 없습니다."
+
+        h, w = stdscr.getmaxyx()
+        mh, mw = 9, min(64, w - 4)
+        if h < mh + 2 or w < 42:
+            curses.def_prog_mode()
+            curses.endwin()
+            try:
+                return ensure_sudo_session(reason)
+            finally:
+                curses.reset_prog_mode()
+                _safe_curs_set(0)
+                stdscr.refresh()
+
+        win = curses.newwin(mh, mw, (h - mh) // 2, (w - mw) // 2)
+        win.keypad(True)
+        password = ""
+        err_msg = ""
+        field_w = max(10, mw - 16)
+
         try:
-            return ensure_sudo_session(reason)
+            while True:
+                win.erase()
+                win.box()
+                _safe_addstr(win, 0, 2, " sudo 권한 인증 ", curses.color_pair(1) | curses.A_BOLD)
+                _safe_addstr(win, 2, 2, f"작업: {reason}", curses.A_BOLD)
+                masked = "*" * len(password)
+                if len(masked) > field_w:
+                    masked = masked[-field_w:]
+                _safe_addstr(win, 4, 2, "비밀번호: ", curses.A_BOLD)
+                _safe_addstr(win, 4, 12, masked.ljust(field_w), curses.color_pair(6) | curses.A_BOLD)
+                if err_msg:
+                    _safe_addstr(win, 6, 2, err_msg, curses.color_pair(3))
+                _safe_addstr(win, mh - 2, 2, "[Enter] 인증  [Esc] 취소", curses.A_DIM)
+                _safe_curs_set(1)
+                win.move(4, min(mw - 3, 12 + len(masked)))
+                win.refresh()
+
+                ch = win.getch()
+                if ch == 27:
+                    password = ""
+                    return False, "sudo 인증이 취소되었습니다."
+                if ch in (10, 13, curses.KEY_ENTER):
+                    candidate = password
+                    password = ""
+                    ok, msg = authenticate_sudo_with_password(candidate)
+                    candidate = ""
+                    if not ok:
+                        err_msg = msg
+                        continue
+                    if has_cached_sudo():
+                        return True, ""
+                    # timestamp_timeout=0 등으로 캐시가 남지 않는 특수 sudoers 환경 폴백
+                    curses.def_prog_mode()
+                    curses.endwin()
+                    try:
+                        return ensure_sudo_session(reason)
+                    finally:
+                        curses.reset_prog_mode()
+                        _safe_curs_set(0)
+                        stdscr.refresh()
+                elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                    password = password[:-1]
+                elif 32 <= ch <= 126:
+                    password += chr(ch)
         finally:
-            curses.reset_prog_mode()
+            password = ""
             _safe_curs_set(0)
+            stdscr.touchwin()
             stdscr.refresh()
 
     def _toggle_link(self, stdscr: "curses._CursesWindow", nic: NicInfo, bring_up: bool) -> None:
@@ -1947,8 +2066,8 @@ class NicDashboardTUI:
             stdscr,
             12,
             2,
-            f"Total RX: {format_bytes(sel.counters.rx_bytes)} ({sel.counters.rx_packets:,} pkts) | "
-            f"TX: {format_bytes(sel.counters.tx_bytes)} ({sel.counters.tx_packets:,} pkts)",
+            f"Total RX: {format_bytes(sel.counters.rx_bytes)} ({format_packets(sel.counters.rx_packets)}) | "
+            f"TX: {format_bytes(sel.counters.tx_bytes)} ({format_packets(sel.counters.tx_packets)})",
         )
         _safe_addstr(stdscr, 13, 2, f"Errors: {errs:,} | Drops: {drops:,}")
         _safe_addstr(stdscr, h - 1, 2, "[m] 대시보드 복귀  [↑/↓] NIC 전환  [q] 종료", curses.A_DIM)
@@ -1958,6 +2077,7 @@ def run_tui(verbose: bool = False) -> int:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         log_error("대화형 TUI 대시보드는 TTY 터미널 환경에서만 실행할 수 있습니다. (CLI 조회는 'nicctl info' 사용)")
         return 1
+    _configure_curses_escdelay()
     inspector = NetworkInspector(verbose=verbose)
     adapter = BackendDetector(verbose=verbose).detect()
     tui = NicDashboardTUI(inspector, adapter)
