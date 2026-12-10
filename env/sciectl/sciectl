@@ -40,7 +40,7 @@ import urllib.parse
 import urllib.request
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.08.1"
+SCRIPT_FILE_VERSION="2026.12.10.1"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -401,7 +401,7 @@ def print_help(cause: str = "", line: str = "unknown", subcmd: str = "") -> None
   현재 시스템에 설치된 CLI 도구(--tool) 및 등록된 SSH 공개키(--ssh-key)를 최신 버전으로 업데이트합니다.
   (1회성 구축 항목인 --installer, --command, sudoers, OS 패키지는 대상에서 제외됩니다.)
   - 옵션 없이 '{FILENAME} update'만 실행하면 현재 설치된 항목 목록을 번호와 함께 표시하며,
-    번호(예: 1,3 또는 1-4) 또는 전체(*)를 선택하여 업데이트할 수 있습니다.
+    번호(예: 1,3 또는 1-4) 또는 전체(all)를 선택하여 업데이트할 수 있습니다.
   - '--catalog', '--tool', '--ssh-key' 지정 시 해당 대상 중 현재 설치된 항목만 업데이트합니다.
 
 ⚙️  주요 옵션 (Options - Long Option 전용):
@@ -435,7 +435,7 @@ def print_help(cause: str = "", line: str = "unknown", subcmd: str = "") -> None
   등록된 SSH 공개키(--ssh-key)를 안전하게 제거합니다.
   (1회성 구축 항목인 --installer, --command, sudoers, OS 패키지는 대상에서 제외됩니다.)
   - 옵션 없이 '{FILENAME} remove'만 실행하면 현재 설치된 항목 목록을 번호와 함께 표시하며,
-    번호(예: 1,3 또는 1-4) 또는 전체(*)를 선택하여 제거할 수 있습니다.
+    번호(예: 1,3 또는 1-4) 또는 전체(all)를 선택하여 제거할 수 있습니다.
   - '--catalog', '--tool', '--ssh-key' 지정 시 해당 대상 중 현재 설치된 항목만 제거합니다.
 
 ⚙️  주요 옵션 (Options - Long Option 전용):
@@ -3467,7 +3467,7 @@ def _interactive_select_installed_items(ctx: AppContext, mode: str, scope_filter
     while True:
         print_dynamic_installed_table(table_title, display_rows, stream=sys.stderr)
         try:
-            sys.stderr.write(f"> 🛠️  {action_label}할 번호를 입력하세요 (예: 1 3, 1-4, 전체: *) [취소: Enter 또는 q]: ")
+            sys.stderr.write(f"> 🛠️  {action_label}할 번호를 입력하세요 (예: 1 3, 1-4, 전체: all) [취소: Enter 또는 q]: ")
             sys.stderr.flush()
             choice_line = input().strip()
         except (EOFError, KeyboardInterrupt):
@@ -3477,7 +3477,7 @@ def _interactive_select_installed_items(ctx: AppContext, mode: str, scope_filter
         if not choice_line or choice_line.lower() == "q":
             echo_w(f" - [🛑] {action_label} 선택을 취소했습니다.", file=sys.stderr)
             return []
-        if choice_line in ("*", "all", "ALL"):
+        if choice_line.lower() == "all":
             return selectable
 
         tokens = choice_line.replace(",", " ").split()
@@ -3506,7 +3506,7 @@ def _interactive_select_installed_items(ctx: AppContext, mode: str, scope_filter
                     seen_idx.add(n)
                     picked_indices.append(n)
             else:
-                echo_w(f"⚠️  - 잘못된 입력입니다: '{tok}' (숫자, 범위 예: 1-3, 또는 * 만 입력 가능)", file=sys.stderr)
+                echo_w(f"⚠️  - 잘못된 입력입니다: '{tok}' (숫자, 범위 예: 1-3, 또는 all 만 입력 가능)", file=sys.stderr)
                 valid = False
                 break
         if valid and picked_indices:
