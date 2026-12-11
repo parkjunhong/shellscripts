@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.4" "User Commands"
+.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.5" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -39,8 +39,10 @@ UI 입력 블로킹을 방지합니다.
 \fBcompose\fR/\fBsystemd\fR 제어 정보를 \fI~/.config/dockmon/containers.json\fR에 영속 관리하여,
 \fBdown\fR 또는 \fBsystemctl stop\fR으로 컨테이너가 제거되어도 \fBSTATUS=down\fR으로 유지하고
 \fB[S/s]\fR로 즉시 재기동(\fBcompose up \-d\fR / \fBsystemctl start\fR)할 수 있습니다.
-\fB[L/l]\fR로 \fBdocker logs \-f\fR 실시간 스트리밍 로그를 조회하며, 마우스 좌클릭으로 패널 이동 및
-최상단 \fBdockmon v1.0\fR 도움말 링크 열기를 지원합니다.
+\fB[L/l]\fR로 \fBdocker logs \-f\fR ANSI 컬러 실시간 스트리밍 로그를 조회하며,
+\fB[2] IMAGES\fR에서 동일 Repository 다중 태그 트리 시각화(\fBt\fR 토글, \fBEnter/Space\fR 접기/펼치기),
+\fB[G/g]\fR 이미지 다운로드(로컬 중복 검증 + 실시간 Pull), \fB[D/d]\fR 미사용 이미지 삭제를 지원합니다.
+마우스 좌클릭으로 패널 이동 및 최상단 \fBdockmon v1.0\fR 도움말 링크 열기를 지원합니다.
 .IP \(bu 2
 \fBZero\-Dependency 순수 Python 3 표준 라이브러리 구현\fR:
 외부 패키지 설치 없이 Python 3.8+ 표준 라이브러리(\fBcurses\fR, \fBsubprocess\fR, \fBthreading\fR 등)만으로
@@ -115,7 +117,11 @@ UI 입력 블로킹을 방지합니다.
 .TP
 .B [1] S/s, D/d, X/x, L/l
 선택된 컨테이너의 실행 방식(\fBcompose\fR / \fBsystemd\fR / \fBdocker\fR)에 따른 Start(\fBdown\fR 재기동 포함),
-Down(\fBcompose\fR 전용, \fBdown\fR 항목은 관리 목록 제거), Stop 제어 및 실시간 로그(\fBtail \-f\fR) 모달 열기.
+Down(\fBcompose\fR 전용, \fBdown\fR 항목은 관리 목록 제거), Stop 제어 및 ANSI 컬러 실시간 로그(\fBtail \-f\fR) 모달 열기.
+.TP
+.B [2] G/g, D/d, t, Enter/Space
+이미지 Get(\fBdocker pull\fR, 로컬 중복 검증 및 실시간 스트리밍), 미사용 이미지(\fBEXTRA!=U\fR) 삭제 확인,
+트리/플랫 뷰 전환(\fBt\fR), 다중 태그 Repository 그룹 접기/펼치기(\fBEnter/Space\fR).
 .TP
 .B [3] N/n, E/e, D/d
 브릿지 네트워크 Create(생성), Modify(수정, 확인 팝업), Delete(삭제, 확인 팝업 및 연결 컨테이너 존재 시 2단계 최종 재확인 후 안전 분리·삭제) 수행 (IPv4/CIDR/Gateway/중첩 충돌 검증 포함).

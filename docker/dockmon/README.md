@@ -21,7 +21,8 @@
 5. **`htop` 스타일 컬럼 설정 모달 및 영속화 (`[1]`, `[2]`, `[3]` 전 패널)**
    * `F2` 또는 `c` 키로 컨테이너, 이미지(`DISK USAGE`, `EXTRA(U)` 기본 포함), 브릿지 네트워크 테이블의 컬럼 표시 여부와 출력 순서를 편집하고 `~/.config/dockmon/config.json`(또는 `$XDG_CONFIG_HOME/dockmon/config.json`)에 영속 저장합니다.
 6. **실시간 리소스 제어, `down` 상태 영속 관리 및 컬럼 정렬 (`Alt+1..9`)**
-   * **`[1] CONTAINERS` 제어 및 실시간 로그**: `docker compose` / `systemd` / `docker` 실행 방식을 자동 감지하고 `compose`/`systemd` 제어 정보를 `~/.config/dockmon/containers.json`에 영속 관리합니다. `down` 또는 `systemctl stop`으로 컨테이너가 제거되어도 `STATUS=down`으로 유지되며 `[S/s]`로 즉시 재기동(`compose up -d` / `systemctl start`)하고, 재실행 시 실제 파일·유닛 존재 여부로 자동 현행화합니다. `[L/l]`로 `docker logs -f` 실시간 스트리밍 로그를 조회합니다.
+   * **`[1] CONTAINERS` 제어 및 ANSI 컬러 로그**: `docker compose` / `systemd` / `docker` 실행 방식을 자동 감지하고 `compose`/`systemd` 제어 정보를 `~/.config/dockmon/containers.json`에 영속 관리합니다. `down` 또는 `systemctl stop`으로 컨테이너가 제거되어도 `STATUS=down`으로 유지되며 `[S/s]`로 즉시 재기동(`compose up -d` / `systemctl start`)하고, 재실행 시 실제 파일·유닛 존재 여부로 자동 현행화합니다. `[L/l]`로 ANSI 컬러가 렌더링되는 `docker logs -f` 실시간 스트리밍 로그를 조회합니다.
+   * **`[2] IMAGES` 트리 시각화 및 관리**: 동일 Repository에 2개 이상 태그가 존재하는 이미지를 계층형 트리로 시각화(`t` 토글, `Enter`/`Space` 접기/펼치기)하며, `[G/g]` 이미지 Pull(로컬 중복 검증 + 실시간 진행 모달)과 `[D/d]` 미사용 이미지(`EXTRA!=U`) 삭제를 지원합니다.
    * **`[3] BRIDGE NETWORKS` CRUD**: `[N/n] New`, `[E/e] Edit`, `[D/d] Delete` 명령으로 브릿지 네트워크를 관리하며, IPv4/CIDR/Gateway 유효성·기존 Docker 네트워크 및 시스템 라우팅 대역 중첩(Overlap)을 사전 검증합니다.
    * **마우스·단축키 및 전 패널 정렬**: 마우스 좌클릭 패널·탭·행 이동, 최상단 `dockmon v1.0` 클릭 시 GitHub README 도움말 열기, `[4]` 상세 패널 이동, `Shift+Tab` 역방향 순환, `[1]`·`[2]`·`[3]` `Alt+1`~`Alt+9` 정렬 토글을 지원합니다.
 
@@ -58,7 +59,8 @@
 | `[` / `]` 또는 `h` / `l` | 현재 포커스 테이블(`[1]`, `[2]`, `[3]`) 가로 스크롤 |
 | `i` 또는 `I` | 선택된 컨테이너·이미지·브릿지 네트워크 전체 필드 Inspect 팝업 열기 |
 | `F2` 또는 `c` | `htop` 스타일 컬럼 표시/순서 설정 모달 열기 (`[1]`, `[2]`, `[3]` 공통, `config.json` 저장) |
-| `[1] S/s`, `D/d`, `X/x`, `L/l` | 선택된 컨테이너 Start(`down` 재기동 포함) / Down(`down` 항목은 관리 목록 제거) / Stop / 실시간 로그(`tail -f`) |
+| `[1] S/s`, `D/d`, `X/x`, `L/l` | 선택된 컨테이너 Start(`down` 재기동 포함) / Down(`down` 항목은 관리 목록 제거) / Stop / ANSI 컬러 실시간 로그(`tail -f`) |
+| `[2] G/g`, `D/d`, `t`, `Enter` | 이미지 Get(Pull·중복 검증) / 미사용 이미지(`EXTRA!=U`) 삭제 / 트리·플랫 뷰 전환 / 그룹 접기·펼치기 |
 | `[3] N/n`, `E/e`, `D/d` | 브릿지 네트워크 Create / Modify(확인 팝업) / Delete(삭제 확인 + 연결 컨테이너 존재 시 2단계 재확인 후 분리·삭제) 및 IPv4·Subnet 중첩 검증 |
 | `+` / `-` | 실시간 갱신 주기 증가 / 감소 |
 | `p` 또는 `Space` | 백그라운드 갱신 일시정지 / 재개 |

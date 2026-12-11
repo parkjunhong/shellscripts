@@ -35,7 +35,7 @@ import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.11.4"
+SCRIPT_FILE_VERSION = "2026.12.11.5"
 DISPLAY_VERSION = "v1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
@@ -2011,6 +2011,392 @@ class DataStore:
 
 
 # ==============================================================================
+# [Core: ANSI Escape Code Parser & Image Tree / Pull / Delete Helpers]
+# ==============================================================================
+
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_CSI_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])")
+_ANSI_OTHER_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+
+_ANSI_COLOR_KEYS = (
+    "ansi_black",
+    "ansi_red",
+    "ansi_green",
+    "ansi_yellow",
+    "ansi_blue",
+    "ansi_magenta",
+    "ansi_cyan",
+    "ansi_white",
+)
+
+
+def _rgb_to_ansi8(r: int, g: int, b: int) -> int:
+    """RGB 값을 표준 8색 인덱스(0~7)로 근사 매핑합니다."""
+    if max(r, g, b) < 60:
+        return 0
+    if min(r, g, b) > 190:
+        return 7
+    r_on = r >= 128
+    g_on = g >= 128
+    b_on = b >= 128
+    return (1 if r_on else 0) | (2 if g_on else 0) | (4 if b_on else 0)
+
+
+def _ansi256_to_ansi8(code: int) -> Tuple[int, bool]:
+    """256색 코드를 (표준 8색 인덱스 0~7, bold 여부)로 근사 매핑합니다."""
+    if code < 8:
+        return code, False
+    if code < 16:
+        return code - 8, True
+    if 16 <= code <= 231:
+        idx = code - 16
+        r = (idx // 36) * 51
+        g = ((idx % 36) // 6) * 51
+        b = (idx % 6) * 51
+        return _rgb_to_ansi8(r, g, b), max(r, g, b) >= 180
+    # 232~255 grayscale
+    gray = (code - 232) * 10 + 8
+    if gray < 80:
+        return 0, False
+    if gray < 180:
+        return 7, False
+    return 7, True
+
+
+def parse_ansi_segments(
+    line: str, colors: Optional[Dict[str, int]] = None
+) -> List[Tuple[str, int]]:
+    """ANSI 이스케이프 시퀀스를 파싱해 [(텍스트, curses_attr), ...] 세그먼트로 변환합니다."""
+    if not line:
+        return []
+    cleaned = _ANSI_OSC_RE.sub("", line)
+    col_map = colors or {}
+    default_attr = col_map.get("normal", 0)
+
+    fg_key: Optional[str] = None
+    fg_bright = False
+    bold = False
+    dim = False
+    underline = False
+    reverse = False
+
+    def current_attr() -> int:
+        attr = col_map.get(fg_key, default_attr) if fg_key else default_attr
+        if bold or fg_bright:
+            attr |= getattr(curses, "A_BOLD", 0)
+        if dim:
+            attr |= getattr(curses, "A_DIM", 0)
+        if underline:
+            attr |= getattr(curses, "A_UNDERLINE", 0)
+        if reverse:
+            attr |= getattr(curses, "A_REVERSE", 0)
+        return attr
+
+    segments: List[Tuple[str, int]] = []
+    pos = 0
+    for match in _ANSI_CSI_RE.finditer(cleaned):
+        start, end = match.span()
+        if start > pos:
+            chunk = _ANSI_OTHER_ESC_RE.sub("", cleaned[pos:start])
+            if chunk:
+                segments.append((chunk, current_attr()))
+        params_str, final_ch = match.group(1), match.group(2)
+        if final_ch == "m":
+            raw_parts = params_str.split(";") if params_str else ["0"]
+            nums: List[int] = []
+            for p in raw_parts:
+                if p == "":
+                    nums.append(0)
+                elif p.isdigit():
+                    nums.append(int(p))
+            i = 0
+            while i < len(nums):
+                code = nums[i]
+                if code == 0:
+                    fg_key = None
+                    fg_bright = False
+                    bold = dim = underline = reverse = False
+                elif code == 1:
+                    bold = True
+                    dim = False
+                elif code == 2:
+                    dim = True
+                elif code == 4:
+                    underline = True
+                elif code == 7:
+                    reverse = True
+                elif code == 22:
+                    bold = False
+                    dim = False
+                elif code == 24:
+                    underline = False
+                elif code == 27:
+                    reverse = False
+                elif 30 <= code <= 37:
+                    fg_key = _ANSI_COLOR_KEYS[code - 30]
+                    fg_bright = False
+                elif code == 39:
+                    fg_key = None
+                    fg_bright = False
+                elif 90 <= code <= 97:
+                    if code == 90:
+                        fg_key = "ansi_white"
+                        fg_bright = False
+                        dim = True
+                    else:
+                        fg_key = _ANSI_COLOR_KEYS[code - 90]
+                        fg_bright = True
+                elif code == 38:
+                    if i + 2 < len(nums) and nums[i + 1] == 5:
+                        c8, is_b = _ansi256_to_ansi8(nums[i + 2])
+                        fg_key = _ANSI_COLOR_KEYS[c8]
+                        fg_bright = is_b
+                        i += 2
+                    elif i + 4 < len(nums) and nums[i + 1] == 2:
+                        c8 = _rgb_to_ansi8(nums[i + 2], nums[i + 3], nums[i + 4])
+                        fg_key = _ANSI_COLOR_KEYS[c8]
+                        fg_bright = False
+                        i += 4
+                elif code == 48:
+                    if i + 2 < len(nums) and nums[i + 1] == 5:
+                        i += 2
+                    elif i + 4 < len(nums) and nums[i + 1] == 2:
+                        i += 4
+                i += 1
+        pos = end
+
+    if pos < len(cleaned):
+        tail = _ANSI_OTHER_ESC_RE.sub("", cleaned[pos:])
+        if tail:
+            segments.append((tail, current_attr()))
+    return segments
+
+
+def render_ansi_line(
+    stdscr: Any,
+    y: int,
+    x: int,
+    line: str,
+    h_offset: int,
+    max_width: int,
+    colors: Dict[str, int],
+) -> None:
+    """ANSI 컬러 세그먼트에 가로 스크롤을 적용하여 curses 화면에 안전하게 렌더링합니다."""
+    if max_width <= 0:
+        return
+    default_attr = colors.get("normal", 0)
+    safe_addstr(stdscr, y, x, " " * max_width, default_attr)
+    segments = parse_ansi_segments(line, colors)
+    if not segments:
+        return
+
+    offset = max(0, h_offset)
+    cur_col = 0
+    written_w = 0
+
+    for text, attr in segments:
+        if written_w >= max_width:
+            break
+        out_chars: List[str] = []
+        seg_w = 0
+        for ch in text:
+            cw = char_width(ch)
+            next_col = cur_col + cw
+            if next_col <= offset:
+                cur_col = next_col
+                continue
+            if cur_col < offset < next_col:
+                if written_w + seg_w + 1 <= max_width:
+                    out_chars.append(" ")
+                    seg_w += 1
+                cur_col = next_col
+                continue
+            if written_w + seg_w + cw > max_width:
+                cur_col = next_col
+                written_w = max_width
+                break
+            out_chars.append(ch)
+            seg_w += cw
+            cur_col = next_col
+        if out_chars:
+            safe_addstr(stdscr, y, x + written_w, "".join(out_chars), attr)
+            written_w += seg_w
+
+
+@dataclass
+class ImageDisplayRow:
+    """[2] IMAGES 테이블 표시 행 (단일 이미지, 트리 그룹 헤더, 트리 자식 태그 공용)."""
+
+    is_group_header: bool = False
+    group_repo: str = ""
+    tag_count: int = 1
+    collapsed: bool = False
+    tree_prefix: str = ""
+    image: Optional[ImageRecord] = None
+    summary_size: str = ""
+    summary_extra: str = ""
+    summary_created: str = ""
+
+    def get_field(self, key: str) -> str:
+        if self.is_group_header:
+            icon = "▸" if self.collapsed else "▾"
+            mapping = {
+                "REPOSITORY": f"{icon} {self.group_repo}",
+                "TAG": f"({self.tag_count} tags)",
+                "ID": "-",
+                "CREATED": self.summary_created or "-",
+                "DISK_USAGE": self.summary_size,
+                "SIZE": self.summary_size,
+                "EXTRA": self.summary_extra,
+            }
+            return mapping.get(key, "")
+        if self.image is None:
+            return ""
+        if key == "REPOSITORY" and self.tree_prefix:
+            return f"{self.tree_prefix}{self.image.tag}"
+        return self.image.get_field(key)
+
+
+def build_image_display_rows(
+    images: Sequence[ImageRecord],
+    tree_mode: bool,
+    collapsed_repos: Set[str],
+    sort_key: Optional[str],
+    sort_asc: bool,
+) -> List[ImageDisplayRow]:
+    """이미지 목록을 트리 모드(동일 Repository 다중 태그 그룹화) 또는 플랫 모드로 구성합니다."""
+    sorted_imgs = sort_records("images", images, sort_key, sort_asc)
+    if not tree_mode:
+        return [ImageDisplayRow(is_group_header=False, image=img) for img in sorted_imgs]
+
+    # Repository별 그룹화 (<none>은 묶지 않고 개별 표시)
+    grouped: Dict[str, List[ImageRecord]] = {}
+    order_keys: List[Tuple[bool, str, Optional[ImageRecord]]] = []
+    seen_repos: Set[str] = set()
+
+    for img in sorted_imgs:
+        repo = img.repository
+        if not repo or repo == "<none>":
+            order_keys.append((False, "", img))
+            continue
+        grouped.setdefault(repo, []).append(img)
+        if repo not in seen_repos:
+            seen_repos.add(repo)
+            order_keys.append((True, repo, None))
+
+    rows: List[ImageDisplayRow] = []
+    for is_repo, repo, single_img in order_keys:
+        if not is_repo and single_img is not None:
+            rows.append(ImageDisplayRow(is_group_header=False, image=single_img))
+            continue
+        members = grouped.get(repo, [])
+        if len(members) <= 1:
+            if members:
+                rows.append(ImageDisplayRow(is_group_header=False, image=members[0]))
+            continue
+        # 고유 Image ID 기준 합산 크기 계산 (동일 레이어 ID 공유 중복 합산 방지)
+        uniq_sizes: Dict[str, float] = {}
+        for m in members:
+            uid = m.id_short or m.id_full or m.tag
+            if uid not in uniq_sizes:
+                uniq_sizes[uid] = parse_size_to_bytes(m.disk_usage or m.size)
+        total_bytes = sum(uniq_sizes.values())
+        any_in_use = "U" if any(m.extra == "U" for m in members) else ""
+        is_collapsed = repo in collapsed_repos
+        rows.append(
+            ImageDisplayRow(
+                is_group_header=True,
+                group_repo=repo,
+                tag_count=len(members),
+                collapsed=is_collapsed,
+                summary_size=format_rate(total_bytes),
+                summary_extra=any_in_use,
+                summary_created=members[0].created if members else "-",
+            )
+        )
+        if not is_collapsed:
+            for idx, m in enumerate(members):
+                branch = "  └─ " if idx == len(members) - 1 else "  ├─ "
+                rows.append(
+                    ImageDisplayRow(
+                        is_group_header=False,
+                        group_repo=repo,
+                        tree_prefix=branch,
+                        image=m,
+                    )
+                )
+    return rows
+
+
+_IMAGE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
+
+
+def normalize_image_ref(raw_ref: str) -> Tuple[str, str, str]:
+    """이미지 참조 문자열을 (정규화 전체 ref, repo, tag)로 분리·정규화합니다."""
+    ref = raw_ref.strip()
+    if "@" in ref:
+        repo_part, digest_part = ref.split("@", 1)
+        return ref, repo_part, f"@{digest_part}"
+    # 레지스트리 포트(:)와 태그(:) 구분: 마지막 '/' 이후에 ':'가 있으면 태그
+    last_slash = ref.rfind("/")
+    last_colon = ref.rfind(":")
+    if last_colon > last_slash:
+        repo = ref[:last_colon]
+        tag = ref[last_colon + 1 :]
+        return ref, repo, tag
+    return f"{ref}:latest", ref, "latest"
+
+
+def validate_image_pull_ref(raw_ref: str) -> Tuple[Optional[str], Optional[str], Optional[str], str]:
+    """docker pull 대상 이미지 참조 유효성을 검증하고 (full_ref, repo, tag, error)를 반환합니다."""
+    ref = raw_ref.strip()
+    if not ref:
+        return None, None, None, "다운로드할 이미지 이름(예: nginx:latest)을 입력해 주세요."
+    if any(ch.isspace() for ch in ref):
+        return None, None, None, "이미지 이름에 공백을 포함할 수 없습니다."
+    if not _IMAGE_REF_RE.match(ref):
+        return None, None, None, "유효하지 않은 이미지 참조 형식입니다."
+    full_ref, repo, tag = normalize_image_ref(ref)
+    if not repo or not tag or tag == "@":
+        return None, None, None, "Repository 또는 Tag/Digest 형식이 올바르지 않습니다."
+    return full_ref, repo, tag, ""
+
+
+def _strip_docker_hub_prefix(repo: str) -> str:
+    r = repo.strip()
+    for prefix in ("docker.io/library/", "index.docker.io/library/", "library/"):
+        if r.startswith(prefix):
+            return r[len(prefix) :]
+    for prefix in ("docker.io/", "index.docker.io/"):
+        if r.startswith(prefix):
+            return r[len(prefix) :]
+    return r
+
+
+def find_existing_image(
+    images: Sequence[ImageRecord], repo: str, tag: str
+) -> Optional[ImageRecord]:
+    """로컬 이미지 목록에서 동일한 repository:tag가 이미 존재하는지 확인합니다."""
+    norm_repo = _strip_docker_hub_prefix(repo)
+    for img in images:
+        if _strip_docker_hub_prefix(img.repository) == norm_repo and img.tag == tag:
+            return img
+    return None
+
+
+def build_image_delete_cmd(img: ImageRecord) -> Tuple[Optional[List[str]], str]:
+    """미사용 이미지 삭제 명령을 생성합니다 (사용 중 이미지는 차단)."""
+    if img.extra == "U" or (img.containers.isdigit() and int(img.containers) > 0):
+        return None, f"사용 중인 이미지(EXTRA=U)는 삭제할 수 없습니다: {img.repository}:{img.tag}"
+    if img.repository and img.repository != "<none>" and img.tag and img.tag != "<none>":
+        return ["docker", "image", "rm", f"{img.repository}:{img.tag}"], ""
+    target_id = img.id_short or img.id_full
+    if not target_id:
+        return None, "삭제할 이미지 식별자가 유효하지 않습니다."
+    return ["docker", "image", "rm", target_id], ""
+
+
+# ==============================================================================
 # [Core: Table Sorting (Alt + Digit)]
 # ==============================================================================
 
@@ -2310,8 +2696,8 @@ class PanelRenderer:
         if inner_h < 2:
             return scroll_y, 0
 
-        # [1] CONTAINERS 선택 시 하단 명령어 바 1줄 예약
-        has_action_bar = (active_tab == "containers") and (inner_h >= 3)
+        # [1] CONTAINERS / [2] IMAGES 하단 명령어 바 1줄 예약
+        has_action_bar = inner_h >= 3
         rows_area_h = max(1, inner_h - 1 - (1 if has_action_bar else 0))
 
         table_avail = max(1, inner_w - 2)
@@ -2393,31 +2779,67 @@ class PanelRenderer:
                         attr = self.c["status_exited"]
                     else:
                         attr = self.c["status_other"]
+                elif isinstance(rec, ImageDisplayRow) and rec.is_group_header:
+                    attr = self.c["col_header"]
+                elif isinstance(rec, ImageDisplayRow) and rec.image is not None and rec.image.extra == "U":
+                    attr = self.c["status_up"]
                 else:
                     attr = self.c["normal"]
 
                 safe_addstr(stdscr, rect.y + 2 + offset, rect.x + 1, row_padded, attr)
 
-        # [1] CONTAINERS 하단 명령어 바 렌더링
+        # [1] CONTAINERS / [2] IMAGES 하단 명령어 바 렌더링
         if has_action_bar:
             bar_y = rect.y + rect.h - 2
-            if isinstance(selected_rec, ContainerRecord):
-                can_start = not selected_rec.is_running
-                can_stop = selected_rec.is_running
-                can_down = (selected_rec.launch.mode == "compose") or selected_rec.is_virtual_down
-                can_logs = not selected_rec.is_virtual_down
-                down_lbl = " [D/d] Forget " if selected_rec.is_virtual_down else " [D/d] Down "
-                mode_tag = selected_rec.launch.summary()
+            if active_tab == "containers":
+                if isinstance(selected_rec, ContainerRecord):
+                    can_start = not selected_rec.is_running
+                    can_stop = selected_rec.is_running
+                    can_down = (selected_rec.launch.mode == "compose") or selected_rec.is_virtual_down
+                    can_logs = not selected_rec.is_virtual_down
+                    down_lbl = " [D/d] Forget " if selected_rec.is_virtual_down else " [D/d] Down "
+                    mode_tag = selected_rec.launch.summary()
+                    parts = [
+                        (" [S/s] Start ", self.c["action_ok"] if can_start else self.c["dim"]),
+                        ("  ", self.c["dim"]),
+                        (down_lbl, self.c["action_warn"] if can_down else self.c["dim"]),
+                        ("  ", self.c["dim"]),
+                        (" [X/x] Stop ", self.c["action_err"] if can_stop else self.c["dim"]),
+                        ("  ", self.c["dim"]),
+                        (" [L/l] Logs ", self.c["col_header"] if can_logs else self.c["dim"]),
+                        (f"   | Launch: {mode_tag}", self.c["dim"]),
+                    ]
+                    safe_addstr(stdscr, bar_y, rect.x + 1, " " * inner_w, self.c["action_bar"])
+                    cx = rect.x + 1
+                    for text_seg, seg_attr in parts:
+                        if cx >= rect.x + rect.w - 1:
+                            break
+                        avail_seg = (rect.x + rect.w - 1) - cx
+                        safe_addstr(stdscr, bar_y, cx, truncate_display(text_seg, avail_seg), seg_attr)
+                        cx += display_width(text_seg)
+                else:
+                    safe_addstr(
+                        stdscr,
+                        bar_y,
+                        rect.x + 1,
+                        pad_display(" [S/s] Start   [D/d] Down   [X/x] Stop   [L/l] Logs   (컨테이너 선택 필요)", inner_w),
+                        self.c["dim"],
+                    )
+            else:
+                sel_img = selected_rec.image if isinstance(selected_rec, ImageDisplayRow) else (selected_rec if isinstance(selected_rec, ImageRecord) else None)
+                is_hdr = isinstance(selected_rec, ImageDisplayRow) and selected_rec.is_group_header
+                can_del = (sel_img is not None) and (sel_img.extra != "U")
                 parts = [
-                    (" [S/s] Start ", self.c["action_ok"] if can_start else self.c["dim"]),
+                    (" [G/g] Get ", self.c["action_ok"]),
                     ("  ", self.c["dim"]),
-                    (down_lbl, self.c["action_warn"] if can_down else self.c["dim"]),
+                    (" [D/d] Delete ", self.c["action_err"] if can_del else self.c["dim"]),
                     ("  ", self.c["dim"]),
-                    (" [X/x] Stop ", self.c["action_err"] if can_stop else self.c["dim"]),
-                    ("  ", self.c["dim"]),
-                    (" [L/l] Logs ", self.c["col_header"] if can_logs else self.c["dim"]),
-                    (f"   | Launch: {mode_tag}", self.c["dim"]),
+                    (" [t] Tree/Flat ", self.c["col_header"]),
                 ]
+                if is_hdr:
+                    parts.extend([("  ", self.c["dim"]), (" [Enter/Space] Fold ", self.c["action_warn"])])
+                elif sel_img is not None and sel_img.extra == "U":
+                    parts.append(("   | 사용 중(U) 이미지는 삭제 불가", self.c["dim"]))
                 safe_addstr(stdscr, bar_y, rect.x + 1, " " * inner_w, self.c["action_bar"])
                 cx = rect.x + 1
                 for text_seg, seg_attr in parts:
@@ -2426,14 +2848,6 @@ class PanelRenderer:
                     avail_seg = (rect.x + rect.w - 1) - cx
                     safe_addstr(stdscr, bar_y, cx, truncate_display(text_seg, avail_seg), seg_attr)
                     cx += display_width(text_seg)
-            else:
-                safe_addstr(
-                    stdscr,
-                    bar_y,
-                    rect.x + 1,
-                    pad_display(" [S/s] Start   [D/d] Down   [X/x] Stop   [L/l] Logs   (컨테이너 선택 필요)", inner_w),
-                    self.c["dim"],
-                )
 
         if max_h_offset > 0:
             ind = f" H:{eff_h_offset}/{max_h_offset} "
@@ -3116,14 +3530,22 @@ class BridgeFormModal:
         return True, None
 
 
-class ContainerLogModal:
-    """실시간 'docker logs -f --tail 200' 스트리밍 로그 모달입니다."""
+class CommandStreamModal:
+    """외부 명령어(docker logs -f / docker pull 등) 출력을 ANSI 컬러 지원으로 실시간 스트리밍하는 모달입니다."""
 
-    def __init__(self, container_name: str, tail_lines: int = 200) -> None:
-        self.container_name = container_name
-        self.tail_lines = tail_lines
+    def __init__(
+        self,
+        title_prefix: str,
+        cmd: List[str],
+        close_keys: Tuple[int, ...] = (27, ord("q"), ord("Q")),
+        on_done: Optional[Callable[[bool], None]] = None,
+    ) -> None:
+        self.title_prefix = title_prefix
+        self.cmd = list(cmd)
+        self.close_keys = close_keys
+        self.on_done = on_done
         self._lock = threading.Lock()
-        self._lines: Deque[str] = deque(maxlen=2000)
+        self._lines: Deque[str] = deque(maxlen=2500)
         self._stop_event = threading.Event()
         self._proc: Optional[subprocess.Popen] = None
         self._thread: Optional[threading.Thread] = None
@@ -3131,13 +3553,13 @@ class ContainerLogModal:
         self.scroll_y: int = 0
         self.h_offset: int = 0
         self._ended: bool = False
+        self._returncode: Optional[int] = None
         self.start()
 
     def start(self) -> None:
-        cmd = ["docker", "logs", "-f", "--tail", str(self.tail_lines), self.container_name]
         try:
             self._proc = subprocess.Popen(
-                cmd,
+                self.cmd,
                 shell=False,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
@@ -3147,8 +3569,9 @@ class ContainerLogModal:
             )
         except Exception as exc:
             with self._lock:
-                self._lines.append(f"[ERROR] 로그 실행 실패: {exc}")
+                self._lines.append(f"[ERROR] 명령 실행 실패: {exc}")
                 self._ended = True
+                self._returncode = 1
             return
 
         def _reader() -> None:
@@ -3159,15 +3582,24 @@ class ContainerLogModal:
                 for line in proc.stdout:
                     if self._stop_event.is_set():
                         break
-                    clean = line.rstrip("\r\n").replace("\t", "    ")
+                    # CR 진행 덮어쓰기 시 마지막 세그먼트 사용
+                    raw_seg = line.rstrip("\r\n").split("\r")[-1]
+                    clean = raw_seg.replace("\t", "    ")
                     with self._lock:
                         self._lines.append(clean)
             except Exception as exc:
                 with self._lock:
-                    self._lines.append(f"[ERROR] 로그 읽기 중단: {exc}")
+                    self._lines.append(f"[ERROR] 스트림 읽기 중단: {exc}")
             finally:
+                rc = proc.wait() if proc.poll() is None else proc.returncode
                 with self._lock:
                     self._ended = True
+                    self._returncode = rc
+                if self.on_done is not None and not self._stop_event.is_set():
+                    try:
+                        self.on_done(rc == 0)
+                    except Exception:
+                        pass
 
         self._thread = threading.Thread(target=_reader, daemon=True)
         self._thread.start()
@@ -3203,11 +3635,18 @@ class ContainerLogModal:
         with self._lock:
             snapshot_lines = list(self._lines)
             ended = self._ended
+            rc = self._returncode
 
         follow_tag = "FOLLOW: ON" if self.follow else "FOLLOW: OFF"
-        stream_tag = "ENDED" if ended else "LIVE"
-        title = f"LOGS (tail -f): {self.container_name} [{stream_tag} | {follow_tag} | {len(snapshot_lines)} lines]"
-        draw_box_border(stdscr, rect, colors["border_focus"], title=title, title_attr=colors["tab_active"])
+        if not ended:
+            stream_tag = "LIVE"
+        elif rc == 0:
+            stream_tag = "DONE"
+        else:
+            stream_tag = f"FAILED (exit={rc})"
+        title = f"{self.title_prefix} [{stream_tag} | {follow_tag} | {len(snapshot_lines)} lines]"
+        title_attr = colors["header_err"] if (ended and rc not in (None, 0)) else colors["tab_active"]
+        draw_box_border(stdscr, rect, colors["border_focus"], title=title, title_attr=title_attr)
 
         inner_w = mw - 2
         content_h = mh - 3
@@ -3218,22 +3657,27 @@ class ContainerLogModal:
             self.scroll_y = max(0, min(self.scroll_y, max_scroll))
 
         if not snapshot_lines:
-            safe_addstr(
-                stdscr, my + 1, mx + 2, "(로그 대기 중...)", colors["dim"]
-            )
+            safe_addstr(stdscr, my + 1, mx + 2, "(출력 대기 중...)", colors["dim"])
         else:
             for row_i in range(content_h):
                 idx = self.scroll_y + row_i
                 if idx >= len(snapshot_lines):
                     break
-                line_vis = slice_display(snapshot_lines[idx], self.h_offset, inner_w)
-                safe_addstr(stdscr, my + 1 + row_i, mx + 1, pad_display(line_vis, inner_w), colors["normal"])
+                render_ansi_line(
+                    stdscr,
+                    my + 1 + row_i,
+                    mx + 1,
+                    snapshot_lines[idx],
+                    self.h_offset,
+                    inner_w,
+                    colors,
+                )
 
-        footer = " [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow  [Esc/q/l] Close "
+        footer = " [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow  [Esc/q] Close "
         safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
 
     def handle_key(self, ch: int) -> bool:
-        if ch in (27, ord("q"), ord("Q"), ord("l"), ord("L")):
+        if ch in self.close_keys:
             self.close()
             return False
         if ch in (curses.KEY_UP, ord("k")):
@@ -3258,6 +3702,83 @@ class ContainerLogModal:
         elif ch == curses.KEY_RIGHT:
             self.h_offset += 8
         return True
+
+
+class ContainerLogModal(CommandStreamModal):
+    """실시간 'docker logs -f --tail 200' ANSI 컬러 스트리밍 로그 모달입니다."""
+
+    def __init__(self, container_name: str, tail_lines: int = 200) -> None:
+        self.container_name = container_name
+        super().__init__(
+            title_prefix=f"LOGS (tail -f): {container_name}",
+            cmd=["docker", "logs", "-f", "--tail", str(tail_lines), container_name],
+            close_keys=(27, ord("q"), ord("Q"), ord("l"), ord("L")),
+        )
+
+
+class ImagePullModal:
+    """[2] IMAGES 이미지 다운로드([G/g] Get) 입력 및 중복 검증 모달입니다."""
+
+    def __init__(self, existing_images: Sequence[ImageRecord]) -> None:
+        self.existing_images = list(existing_images)
+        self.value: str = ""
+        self.error: str = ""
+
+    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+        max_y, max_x = stdscr.getmaxyx()
+        mw = min(max(62, max_x - 8), 80)
+        mh = 10
+        my = max(1, (max_y - mh) // 2)
+        mx = max(1, (max_x - mw) // 2)
+        rect = PanelRect(my, mx, mh, mw)
+
+        clear_rect(stdscr, rect, colors["modal_bg"])
+        draw_box_border(
+            stdscr, rect, colors["border_focus"], title="GET (PULL) DOCKER IMAGE", title_attr=colors["tab_active"]
+        )
+
+        inner_w = mw - 2
+        safe_addstr(
+            stdscr,
+            my + 1,
+            mx + 2,
+            truncate_display("예시: nginx:latest, mariadb:11.4, registry.io/org/app:1.0", inner_w - 2),
+            colors["dim"],
+        )
+        safe_addstr(stdscr, my + 3, mx + 2, "Image Ref: ", colors["col_header"])
+        field_w = max(20, inner_w - 15)
+        safe_addstr(
+            stdscr, my + 3, mx + 13, pad_display(self.value + "_", field_w), colors["row_selected"]
+        )
+        if self.error:
+            safe_addstr(
+                stdscr, my + 5, mx + 2, pad_display(f"! {self.error}", inner_w - 2), colors["status_exited"]
+            )
+        footer = " [Enter] 검증 및 다운로드   [Esc] 취소 "
+        safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
+
+    def handle_key(self, ch: int) -> Tuple[bool, Optional[Tuple[str, Optional[ImageRecord]]]]:
+        """(모달 유지 여부, (정규화 ref, 기존 중복 ImageRecord 또는 None))을 반환합니다."""
+        if ch == 27:
+            return False, None
+        if ch in (10, 13, curses.KEY_ENTER):
+            full_ref, repo, tag, err = validate_image_pull_ref(self.value)
+            if err or not full_ref or not repo or not tag:
+                self.error = err or "입력값이 올바르지 않습니다."
+                return True, None
+            dup = find_existing_image(self.existing_images, repo, tag)
+            return False, (full_ref, dup)
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            self.value = self.value[:-1]
+            self.error = ""
+            return True, None
+        if 32 <= ch <= 126:
+            c = chr(ch)
+            if c != " ":
+                self.value += c
+                self.error = ""
+            return True, None
+        return True, None
 
 
 # ==============================================================================
@@ -3325,7 +3846,10 @@ class TuiApp:
         self._col_modal: Optional[ColumnConfigModal] = None
         self._action_modal: Optional[ConfirmActionModal] = None
         self._bridge_modal: Optional[BridgeFormModal] = None
-        self._log_modal: Optional[ContainerLogModal] = None
+        self._image_pull_modal: Optional[ImagePullModal] = None
+        self._log_modal: Optional[CommandStreamModal] = None
+        self.image_tree_mode: bool = True
+        self.collapsed_image_repos: Set[str] = set()
         self._resize_mode: bool = False
         self._status_note: str = ""
         self._status_note_until: float = 0.0
@@ -3355,6 +3879,15 @@ class TuiApp:
             curses.init_pair(8, curses.COLOR_YELLOW, bg)                  # status_other / traffic / action_warn
             curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_GREEN)   # tab_active
             curses.init_pair(10, curses.COLOR_WHITE, curses.COLOR_BLUE)   # footer
+            # ANSI 로그 전용 8색 쌍 (11~18)
+            curses.init_pair(11, curses.COLOR_BLACK, bg)
+            curses.init_pair(12, curses.COLOR_RED, bg)
+            curses.init_pair(13, curses.COLOR_GREEN, bg)
+            curses.init_pair(14, curses.COLOR_YELLOW, bg)
+            curses.init_pair(15, curses.COLOR_BLUE, bg)
+            curses.init_pair(16, curses.COLOR_MAGENTA, bg)
+            curses.init_pair(17, curses.COLOR_CYAN, bg)
+            curses.init_pair(18, curses.COLOR_WHITE, bg)
             return {
                 "header": curses.color_pair(1) | curses.A_BOLD,
                 "header_err": curses.color_pair(2) | curses.A_BOLD,
@@ -3378,6 +3911,14 @@ class TuiApp:
                 "action_ok": curses.color_pair(6) | curses.A_BOLD,
                 "action_warn": curses.color_pair(8) | curses.A_BOLD,
                 "action_err": curses.color_pair(7) | curses.A_BOLD,
+                "ansi_black": curses.color_pair(11),
+                "ansi_red": curses.color_pair(12),
+                "ansi_green": curses.color_pair(13),
+                "ansi_yellow": curses.color_pair(14),
+                "ansi_blue": curses.color_pair(15),
+                "ansi_magenta": curses.color_pair(16),
+                "ansi_cyan": curses.color_pair(17),
+                "ansi_white": curses.color_pair(18),
             }
 
         return {
@@ -3403,17 +3944,31 @@ class TuiApp:
             "action_ok": curses.A_BOLD,
             "action_warn": curses.A_BOLD,
             "action_err": curses.A_BOLD,
+            "ansi_black": curses.A_DIM,
+            "ansi_red": curses.A_NORMAL,
+            "ansi_green": curses.A_NORMAL,
+            "ansi_yellow": curses.A_NORMAL,
+            "ansi_blue": curses.A_NORMAL,
+            "ansi_magenta": curses.A_NORMAL,
+            "ansi_cyan": curses.A_NORMAL,
+            "ansi_white": curses.A_NORMAL,
         }
 
     def _get_sorted_views(
         self, snapshot: MonitorSnapshot
-    ) -> Tuple[List[ContainerRecord], List[ImageRecord], List[BridgeNetworkRecord]]:
+    ) -> Tuple[List[ContainerRecord], List[ImageDisplayRow], List[BridgeNetworkRecord]]:
         ck, ca = self.sort_state["containers"]
         ik, ia = self.sort_state["images"]
         bk, ba = self.sort_state["bridges"]
         return (
             sort_records("containers", snapshot.containers, ck, ca),
-            sort_records("images", snapshot.images, ik, ia),
+            build_image_display_rows(
+                snapshot.images,
+                self.image_tree_mode,
+                self.collapsed_image_repos,
+                ik,
+                ia,
+            ),
             sort_records("bridges", snapshot.networks, bk, ba),
         )
 
@@ -3752,10 +4307,70 @@ class TuiApp:
             self._set_note(f"브릿지 네트워크 수정 완료: {form['name']}")
         self.store.trigger_refresh()
 
+    def _start_image_pull(self, full_ref: str) -> None:
+        def _on_pull_done(ok: bool) -> None:
+            if ok:
+                self._set_note(f"이미지 다운로드 완료: {full_ref}")
+            else:
+                self._set_note(f"이미지 다운로드 실패: {full_ref}", duration=6.0)
+            self.store.trigger_refresh()
+
+        self._log_modal = CommandStreamModal(
+            title_prefix=f"PULL IMAGE: {full_ref}",
+            cmd=["docker", "pull", full_ref],
+            close_keys=(27, ord("q"), ord("Q")),
+            on_done=_on_pull_done,
+        )
+
+    def _open_image_pull(self, snapshot: MonitorSnapshot) -> None:
+        self._image_pull_modal = ImagePullModal(snapshot.images)
+
+    def _trigger_image_delete(self, image_rows: Sequence[ImageDisplayRow]) -> None:
+        if not image_rows:
+            self._set_note("삭제할 이미지가 없습니다.")
+            return
+        idx = min(self.sel_images, len(image_rows) - 1)
+        row = image_rows[idx]
+        if row.is_group_header or row.image is None:
+            self._set_note("그룹 헤더가 아닌 개별 이미지(태그) 행을 선택하여 삭제해 주세요.")
+            return
+        img = row.image
+        cmd, err = build_image_delete_cmd(img)
+        if cmd is None:
+            self._set_note(err)
+            return
+
+        lines = [
+            f"Repository : {img.repository}",
+            f"Tag        : {img.tag}",
+            f"Image ID   : {img.id_short}",
+            f"Disk Usage : {img.disk_usage or img.size}",
+            f"실행 명령  : {shlex.join(cmd)}",
+            "",
+            "정말로 이 미사용 이미지를 삭제하시겠습니까?",
+        ]
+
+        def _do_delete_img() -> None:
+            ok, msg = self._run_external_action(cmd)
+            if ok:
+                self._set_note(f"이미지 삭제 완료: {img.repository}:{img.tag}")
+            else:
+                self._set_note(f"이미지 삭제 실패: {msg}", duration=6.0)
+            self.store.trigger_refresh()
+
+        self._action_modal = ConfirmActionModal(
+            title="CONFIRM DELETE IMAGE",
+            lines=lines,
+            confirm_label="삭제",
+            cancel_label="취소",
+            danger=True,
+            on_confirm=_do_delete_img,
+        )
+
     def _open_inspect_modal(
         self,
         containers: Sequence[ContainerRecord],
-        images: Sequence[ImageRecord],
+        images: Sequence[ImageDisplayRow],
         bridges: Sequence[BridgeNetworkRecord],
     ) -> None:
         if self.focus_panel == 0:
@@ -3787,7 +4402,20 @@ class TuiApp:
                 if not images:
                     return
                 idx = min(self.sel_images, len(images) - 1)
-                img = images[idx]
+                row = images[idx]
+                if row.is_group_header or row.image is None:
+                    fields = [
+                        ("REPOSITORY GROUP", row.group_repo),
+                        ("TAG COUNT", str(row.tag_count)),
+                        ("TOTAL DISK USAGE (UNIQUE ID)", row.summary_size),
+                        ("IN USE (EXTRA)", "U (하위 태그 중 사용 중 존재)" if row.summary_extra == "U" else "-"),
+                        ("안내", "Enter 또는 Space 키로 이 Repository 그룹을 접거나 펼칠 수 있습니다."),
+                    ]
+                    self._inspect_modal = InspectModal(
+                        f"INSPECT IMAGE GROUP: {row.group_repo}", fields
+                    )
+                    return
+                img = row.image
                 fields = [
                     ("REPOSITORY", img.repository),
                     ("TAG", img.tag),
@@ -3865,14 +4493,14 @@ class TuiApp:
         layout: DashboardLayout,
         renderer: PanelRenderer,
         containers: Sequence[ContainerRecord],
-        images: Sequence[ImageRecord],
+        images: Sequence[ImageDisplayRow],
         bridges: Sequence[BridgeNetworkRecord],
     ) -> None:
         """마우스 좌클릭으로 타이틀 링크, 패널 포커스, 탭 및 행 선택을 처리합니다."""
-        # 모달이 열려 있을 때는 배경 패널 전환 방지
         if (
             self._action_modal is not None
             or self._bridge_modal is not None
+            or self._image_pull_modal is not None
             or self._inspect_modal is not None
             or self._col_modal is not None
             or self._log_modal is not None
@@ -3903,7 +4531,7 @@ class TuiApp:
             else:
                 # 데이터 행 직접 클릭 시 선택 이동
                 row_offset = my - (tp.y + 2)
-                has_bar = (self.active_tab == "containers") and (tp.h - 2 >= 3)
+                has_bar = (tp.h - 2) >= 3
                 max_rows = max(1, tp.h - 3 - (1 if has_bar else 0))
                 if 0 <= row_offset < max_rows:
                     if self.active_tab == "containers":
@@ -3941,7 +4569,7 @@ class TuiApp:
         ch: int,
         snapshot: MonitorSnapshot,
         containers: Sequence[ContainerRecord],
-        images: Sequence[ImageRecord],
+        images: Sequence[ImageDisplayRow],
         bridges: Sequence[BridgeNetworkRecord],
         alt_digit: Optional[int] = None,
     ) -> None:
@@ -3951,6 +4579,7 @@ class TuiApp:
                 and self._inspect_modal is None
                 and self._col_modal is None
                 and self._bridge_modal is None
+                and self._image_pull_modal is None
                 and self._log_modal is None
             ):
                 self._toggle_sort_by_digit(alt_digit)
@@ -3959,7 +4588,7 @@ class TuiApp:
         if ch == -1 or ch == curses.KEY_RESIZE:
             return
 
-        # 모달 키 라우팅 (우선순위: Log -> Action/Quit -> BridgeForm -> Inspect -> ColumnConfig)
+        # 모달 키 라우팅 (우선순위: Log/Stream -> Action/Quit -> ImagePull -> BridgeForm -> Inspect -> ColumnConfig)
         if self._log_modal is not None:
             if not self._log_modal.handle_key(ch):
                 self._log_modal = None
@@ -3975,6 +4604,31 @@ class TuiApp:
                         self._running = False
                     elif modal.on_confirm is not None:
                         modal.on_confirm()
+            return
+
+        if self._image_pull_modal is not None:
+            keep_open, pull_res = self._image_pull_modal.handle_key(ch)
+            if not keep_open:
+                self._image_pull_modal = None
+                if pull_res is not None:
+                    full_ref, dup_img = pull_res
+                    if dup_img is not None:
+                        self._action_modal = ConfirmActionModal(
+                            title="IMAGE ALREADY EXISTS",
+                            lines=[
+                                f"요청 이미지 : {full_ref}",
+                                f"로컬 기존   : {dup_img.repository}:{dup_img.tag} (ID: {dup_img.id_short}, {dup_img.disk_usage or dup_img.size})",
+                                "",
+                                "이미 로컬에 존재하는 이미지입니다.",
+                                "원격 저장소에서 최신 버전으로 다시 다운로드(docker pull)하시겠습니까?",
+                            ],
+                            confirm_label="재다운로드",
+                            cancel_label="취소",
+                            danger=False,
+                            on_confirm=lambda r=full_ref: self._start_image_pull(r),
+                        )
+                    else:
+                        self._start_image_pull(full_ref)
             return
 
         if self._bridge_modal is not None:
@@ -4119,6 +4773,22 @@ class TuiApp:
         if ch in (ord("i"), ord("I")):
             self._open_inspect_modal(containers, images, bridges)
             return
+        # [2] IMAGES 트리 그룹 헤더 선택 시 Enter/Space로 접기/펼치기 우선 처리
+        if (
+            self.focus_panel == 0
+            and self.active_tab == "images"
+            and ch in (10, 13, curses.KEY_ENTER, ord(" "))
+            and images
+        ):
+            idx = min(self.sel_images, len(images) - 1)
+            row = images[idx]
+            if row.is_group_header:
+                if row.group_repo in self.collapsed_image_repos:
+                    self.collapsed_image_repos.remove(row.group_repo)
+                else:
+                    self.collapsed_image_repos.add(row.group_repo)
+                return
+
         if ch in (ord("p"), ord("P"), ord(" ")):
             paused = not self.store.is_paused()
             self.store.set_paused(paused)
@@ -4188,6 +4858,22 @@ class TuiApp:
                         self._last_max_h_top, self.h_offset_containers + 6
                     )
             else:
+                if ch in (ord("g"), ord("G")):
+                    self._open_image_pull(snapshot)
+                    return
+                if ch in (ord("d"), ord("D")):
+                    self._trigger_image_delete(images)
+                    return
+                if ch in (ord("t"), ord("T")):
+                    self.image_tree_mode = not self.image_tree_mode
+                    self.sel_images = 0
+                    self.scroll_images = 0
+                    self._set_note(
+                        "[IMAGES] 트리 뷰(Repository 그룹) 활성화"
+                        if self.image_tree_mode
+                        else "[IMAGES] 플랫 뷰 활성화"
+                    )
+                    return
                 count = len(images)
                 if ch in (curses.KEY_UP, ord("k")):
                     self.sel_images = max(0, self.sel_images - 1)
@@ -4392,6 +5078,8 @@ class TuiApp:
                 self._log_modal.render(stdscr, colors)
             elif self._action_modal is not None:
                 self._action_modal.render(stdscr, colors)
+            elif self._image_pull_modal is not None:
+                self._image_pull_modal.render(stdscr, colors)
             elif self._bridge_modal is not None:
                 self._bridge_modal.render(stdscr, colors)
             elif self._inspect_modal is not None:
@@ -4538,7 +5226,8 @@ TUI 단축키:
   [ / ]                    긴 컬럼 텍스트 가로 스크롤 ([1], [2], [3] 공통)
   i 또는 I                 선택 항목 전체 필드 Inspect 상세 팝업 열기
   F2 또는 c                htop 스타일 컬럼 표시/순서 설정 모달 열기 ([1], [2], [3] 공통)
-  [1] S/s, D/d, X/x, L/l   컨테이너 Start(down 재기동 포함) / Down / Stop / 실시간 로그(tail -f)
+  [1] S/s, D/d, X/x, L/l   컨테이너 Start(down 재기동 포함) / Down / Stop / ANSI 컬러 실시간 로그(tail -f)
+  [2] G/g, D/d, t, Enter   이미지 Get(Pull·중복검증) / 미사용 Delete / 트리·플랫 전환 / 그룹 접기·펼치기
   [3] N/n, E/e, D/d        브릿지 네트워크 Create / Modify / Delete (IPv4/Subnet/중첩 검증)
   + / -                    실시간 갱신 주기 증가 / 감소
   p 또는 Space             모니터링 일시정지 / 재개
