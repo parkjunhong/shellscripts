@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# =======================================
+# @author : parkjunhong77@gmail.com
+# @title : Bash completion for install-marktext
+# @license : Apache License 2.0
+# @since : 2026-12-11
+# @desc : support RHEL, Rocky Linux, Arch Linux, Ubuntu, Debian, Fedora, CentOS, macOS
+# @installation :
+# 1. `sciectl install --tool installer/install-marktext --target local` 또는 `--target global` 명령으로 설치하십시오.
+# =======================================
+# Bash Completion Parameter Description
+#
+# - $1: Name of the command being completed.
+# - $2: Word being completed.
+# - $3: Word preceding the word being completed.
+# - COMP_WORDS: Array containing all words on the current command line.
+# - COMP_CWORD: Index of $COMP_WORDS containing the current cursor position.
+# - COMP_LINE: Current command line.
+# - COMPREPLY: Array variable into which Bash stores possible completions.
+# =======================================
+# readonly SCRIPT_FILE_VERSION="2026.12.11.1"
+
+##
+# install-marktext 명령어에 대한 Bash 자동완성(Auto-completion) 지원 함수입니다.
+#
+# @param $1 {string} 명령어 이름
+# @param $2 {string} 현재 입력 중인 단어
+# @param $3 {string} 직전에 입력된 단어
+#
+# @return 0
+##
+_install_marktext_completion() {
+  local cur prev opts available_opts opt is_used word i
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+  # 지원하는 Long 옵션 목록 정의 (단축 옵션 완전 배제)
+  opts="--version --version-matched --pre-release --unlimited --dry-run --help"
+
+  case "${prev}" in
+    --version)
+      local common_versions="0.24 0.24.0 0.23.0 0.22.0"
+      COMPREPLY=( $(compgen -W "${common_versions}" -- "${cur}") )
+      return 0
+      ;;
+    *)
+      ;;
+  esac
+
+  # 이미 입력된 단일 사용 옵션 필터링
+  available_opts=""
+  for opt in $opts; do
+    is_used=0
+    for (( i=1; i<COMP_CWORD; i++ )); do
+      word="${COMP_WORDS[i]}"
+      if [[ "$word" == "$opt" ]]; then
+        is_used=1
+        break
+      fi
+    done
+    if [[ $is_used -eq 0 ]]; then
+      available_opts="$available_opts $opt"
+    fi
+  done
+
+  COMPREPLY=( $(compgen -W "${available_opts}" -- "${cur}") )
+  return 0
+}
+
+complete -F _install_marktext_completion install-marktext
