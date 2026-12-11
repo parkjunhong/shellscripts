@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.2" "User Commands"
+.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.3" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -111,7 +111,7 @@ UI 입력 블로킹을 방지합니다.
 선택된 컨테이너의 실행 방식(\fBcompose\fR / \fBsystemd\fR / \fBdocker\fR)에 따른 Start, Down(\fBcompose\fR 전용), Stop 제어 (실행 전 확인 팝업 표시).
 .TP
 .B [3] N/n, E/e, D/d
-브릿지 네트워크 Create(생성), Modify(수정, 2차 확인), Delete(삭제, 2차 확인) 수행 (IPv4/CIDR/Gateway/중첩 충돌 검증 포함).
+브릿지 네트워크 Create(생성), Modify(수정, 확인 팝업), Delete(삭제, 확인 팝업 및 연결 컨테이너 존재 시 2단계 최종 재확인 후 안전 분리·삭제) 수행 (IPv4/CIDR/Gateway/중첩 충돌 검증 포함).
 .TP
 .B + / \-
 실시간 갱신 주기 증가 또는 감소.
