@@ -15,10 +15,16 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextlib import contextmanager
 import copy
 import curses
 from dataclasses import asdict, dataclass, field
 import datetime
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
+import getpass
 import ipaddress
 import json
 import os
@@ -32,10 +38,10 @@ import sys
 import textwrap
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.11.8"
+SCRIPT_FILE_VERSION = "2026.12.11.9"
 DISPLAY_VERSION = "v1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
@@ -528,6 +534,48 @@ def resolve_default_config_path() -> Path:
     return base / APP_NAME / "config.json"
 
 
+def _file_signature(path: Path) -> Optional[Tuple[int, int, int]]:
+    """파일의 (mtime_ns, size, inode) 시그니처를 반환합니다 (미존재 시 None)."""
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+@contextmanager
+def _interprocess_lock(target_path: Path) -> Iterator[None]:
+    """전용 .lock 파일에 fcntl.flock 배타 락을 획득해 다중 인스턴스 간 원자적 RMW를 보장합니다."""
+    if fcntl is None:
+        yield
+        return
+    lock_path = target_path.parent / f"{target_path.name}.lock"
+    fh = None
+    try:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+", encoding="utf-8")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except Exception:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+            fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
+
+
 class ColumnManager:
     """컨테이너·이미지·브릿지 테이블 컬럼 구성 및 일반 설정을 로드/저장합니다."""
 
@@ -539,6 +587,7 @@ class ColumnManager:
             "images": copy.deepcopy(DEFAULT_IMAGE_COLUMNS),
             "bridges": copy.deepcopy(DEFAULT_BRIDGE_COLUMNS),
         }
+        self._last_sig: Optional[Tuple[int, int, int]] = None
         self.load()
 
     def _merge_columns(
@@ -608,7 +657,9 @@ class ColumnManager:
         cols[:] = ordered
 
     def load(self) -> None:
-        if not self.config_path.is_file():
+        sig = _file_signature(self.config_path)
+        if sig is None:
+            self._last_sig = None
             return
         try:
             data = json.loads(self.config_path.read_text(encoding="utf-8"))
@@ -616,6 +667,7 @@ class ColumnManager:
             return
         if not isinstance(data, dict):
             return
+        self._last_sig = sig
 
         gen = data.get("general", {})
         if isinstance(gen, dict):
@@ -668,6 +720,17 @@ class ColumnManager:
                     b_raw.get("columns"), DEFAULT_BRIDGE_COLUMNS
                 )
 
+    def reload_if_changed(self) -> bool:
+        """디스크의 config.json이 다른 인스턴스에 의해 변경되었으면 재로드합니다."""
+        sig = _file_signature(self.config_path)
+        if sig == self._last_sig:
+            return False
+        if sig is None:
+            self._last_sig = None
+            return False
+        self.load()
+        return True
+
     def save(self) -> Tuple[bool, str]:
         payload = {
             "version": CONFIG_SCHEMA_VERSION,
@@ -685,13 +748,15 @@ class ColumnManager:
             },
         }
         try:
-            self.config_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.config_path.with_suffix(".json.tmp")
-            tmp_path.write_text(
-                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-            os.replace(tmp_path, self.config_path)
+            with _interprocess_lock(self.config_path):
+                self.config_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.config_path.parent / f"{self.config_path.name}.{os.getpid()}.tmp"
+                tmp_path.write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                os.replace(tmp_path, self.config_path)
+                self._last_sig = _file_signature(self.config_path)
             return True, str(self.config_path)
         except Exception as exc:
             return False, str(exc)
@@ -1495,46 +1560,64 @@ def _is_compose_source_valid(launch: LaunchInfo) -> bool:
 
 
 class ContainerRegistry:
-    """compose/systemd 관리 컨테이너의 실행 정보를 영속 보존하고 down 상태 표시 및 현행화를 수행합니다."""
+    """compose/systemd 관리 컨테이너의 실행 정보를 영속 보존하고 다중 인스턴스 간 동기화를 수행합니다."""
 
     def __init__(self, registry_path: Optional[Path] = None, reconcile_interval_sec: float = 60.0) -> None:
         self.registry_path = registry_path or resolve_registry_path()
         self.reconcile_interval_sec = reconcile_interval_sec
         self._lock = threading.Lock()
         self._entries: Dict[str, Dict[str, Any]] = {}
+        self._last_sig: Optional[Tuple[int, int, int]] = None
         self._last_reconcile: float = 0.0
         self.load()
         self.reconcile(force=True)
 
-    def load(self) -> None:
-        if not self.registry_path.is_file():
-            return
+    def _load_locked(self, force: bool = False) -> bool:
+        """self._lock 보유 상태에서 디스크 변경 시그니처를 확인해 최신 상태를 로드합니다."""
+        sig = _file_signature(self.registry_path)
+        if not force and sig == self._last_sig:
+            return False
+        if sig is None:
+            self._entries = {}
+            self._last_sig = None
+            return True
         try:
             data = json.loads(self.registry_path.read_text(encoding="utf-8"))
         except Exception:
-            return
+            return False
         if not isinstance(data, dict):
-            return
+            return False
         entries = data.get("containers", {})
         if isinstance(entries, dict):
-            with self._lock:
-                self._entries = {
-                    str(k): v for k, v in entries.items() if isinstance(v, dict)
-                }
-
-    def save(self) -> None:
-        with self._lock:
-            payload = {
-                "version": 1,
-                "containers": copy.deepcopy(self._entries),
+            self._entries = {
+                str(k): v for k, v in entries.items() if isinstance(v, dict)
             }
+            self._last_sig = sig
+            return True
+        return False
+
+    def _save_locked(self) -> None:
+        """self._lock 및 _interprocess_lock 보유 상태에서 원자적으로 저장하고 시그니처를 갱신합니다."""
+        payload = {
+            "version": 1,
+            "containers": copy.deepcopy(self._entries),
+        }
         try:
             self.registry_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.registry_path.with_suffix(".json.tmp")
+            tmp = self.registry_path.parent / f"{self.registry_path.name}.{os.getpid()}.tmp"
             tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
             os.replace(tmp, self.registry_path)
+            self._last_sig = _file_signature(self.registry_path)
         except Exception:
             pass
+
+    def load(self) -> None:
+        with self._lock:
+            self._load_locked(force=True)
+
+    def save(self) -> None:
+        with self._lock, _interprocess_lock(self.registry_path):
+            self._save_locked()
 
     @staticmethod
     def _entry_to_launch(entry: Dict[str, Any]) -> LaunchInfo:
@@ -1568,29 +1651,48 @@ class ContainerRegistry:
         if not force and (now - self._last_reconcile) < self.reconcile_interval_sec:
             return 0
         self._last_reconcile = now
-        removed = 0
         with self._lock:
-            stale_keys = [
+            self._load_locked(force=False)
+            stale_candidates = [
                 k for k, entry in self._entries.items() if not self._is_entry_still_valid(entry)
             ]
-            for k in stale_keys:
-                del self._entries[k]
-                removed += 1
-        if removed:
-            self.save()
-        return removed
+            if not stale_candidates:
+                return 0
+            removed = 0
+            with _interprocess_lock(self.registry_path):
+                self._load_locked(force=True)
+                stale_keys = [
+                    k for k, entry in self._entries.items() if not self._is_entry_still_valid(entry)
+                ]
+                for k in stale_keys:
+                    del self._entries[k]
+                    removed += 1
+                if removed:
+                    self._save_locked()
+            return removed
 
     def remove_key(self, key: str) -> bool:
         if not key:
             return False
-        changed = False
-        with self._lock:
-            if key in self._entries:
-                del self._entries[key]
-                changed = True
-        if changed:
-            self.save()
-        return changed
+        with self._lock, _interprocess_lock(self.registry_path):
+            self._load_locked(force=True)
+            if key not in self._entries:
+                return False
+            del self._entries[key]
+            self._save_locked()
+            return True
+
+    @staticmethod
+    def _build_entry(rec: ContainerRecord) -> Dict[str, Any]:
+        return {
+            "names": rec.names,
+            "image": rec.image,
+            "command": rec.command,
+            "ports": rec.ports,
+            "networks": rec.networks,
+            "mounts": rec.mounts,
+            "launch": asdict(rec.launch),
+        }
 
     def sync_and_merge(
         self, live_containers: List[ContainerRecord], include_virtual_down: bool = True
@@ -1599,38 +1701,52 @@ class ContainerRegistry:
         self.reconcile(force=False)
         live_keys: Set[str] = set()
         live_names: Set[str] = set()
-        changed = False
+        live_updates: List[Tuple[str, ContainerRecord, Dict[str, Any]]] = []
+
+        for rec in live_containers:
+            live_names.add(rec.names)
+            rkey = make_container_registry_key(rec)
+            if not rkey:
+                continue
+            rec.registry_key = rkey
+            live_keys.add(rkey)
+            live_updates.append((rkey, rec, self._build_entry(rec)))
 
         with self._lock:
-            for rec in live_containers:
-                live_names.add(rec.names)
-                rkey = make_container_registry_key(rec)
-                if not rkey:
-                    continue
-                rec.registry_key = rkey
-                live_keys.add(rkey)
-                # 동일 컨테이너명의 구버전/이전 모드 키(예: compose:... -> systemd:...) 자동 정리
-                if rec.names:
-                    dup_keys = [
-                        old_k
-                        for old_k, old_v in self._entries.items()
-                        if old_k != rkey and str(old_v.get("names", "")) == rec.names
-                    ]
-                    for old_k in dup_keys:
-                        del self._entries[old_k]
-                        changed = True
-                new_entry = {
-                    "names": rec.names,
-                    "image": rec.image,
-                    "command": rec.command,
-                    "ports": rec.ports,
-                    "networks": rec.networks,
-                    "mounts": rec.mounts,
-                    "launch": asdict(rec.launch),
-                }
+            # 1단계(Fast Path): 외부 인스턴스 변경(삭제/추가)을 즉시 메모리에 반영
+            self._load_locked(force=False)
+            needs_write = False
+            for rkey, rec, new_entry in live_updates:
                 if self._entries.get(rkey) != new_entry:
-                    self._entries[rkey] = new_entry
-                    changed = True
+                    needs_write = True
+                    break
+                if rec.names and any(
+                    old_k != rkey and str(old_v.get("names", "")) == rec.names
+                    for old_k, old_v in self._entries.items()
+                ):
+                    needs_write = True
+                    break
+
+            # 2단계(Write Path): 쓰기가 필요할 때만 배타 락 + 최신 디스크 재로드 후 원자적 병합 저장
+            if needs_write:
+                with _interprocess_lock(self.registry_path):
+                    self._load_locked(force=True)
+                    changed = False
+                    for rkey, rec, new_entry in live_updates:
+                        if rec.names:
+                            dup_keys = [
+                                old_k
+                                for old_k, old_v in self._entries.items()
+                                if old_k != rkey and str(old_v.get("names", "")) == rec.names
+                            ]
+                            for old_k in dup_keys:
+                                del self._entries[old_k]
+                                changed = True
+                        if self._entries.get(rkey) != new_entry:
+                            self._entries[rkey] = new_entry
+                            changed = True
+                    if changed:
+                        self._save_locked()
 
             merged = list(live_containers)
             if include_virtual_down:
@@ -1660,8 +1776,6 @@ class ContainerRegistry:
                         )
                     )
 
-        if changed:
-            self.save()
         return merged
 
 
@@ -3899,6 +4013,7 @@ class CommandStreamModal:
         self._last_max_scroll: int = 0
         self.h_offset: int = 0
         self._ended: bool = False
+        self._ended_utc_ts: Optional[str] = None
         self._returncode: Optional[int] = None
         self.start()
 
@@ -3943,8 +4058,12 @@ class CommandStreamModal:
                     self._lines.append(f"[ERROR] 스트림 읽기 중단: {exc}")
             finally:
                 rc = proc.wait() if proc.poll() is None else proc.returncode
+                ended_ts = datetime.datetime.now(datetime.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
                 with self._lock:
                     self._ended = True
+                    self._ended_utc_ts = ended_ts
                     self._returncode = rc
                 if self.on_done is not None and not self._stop_event.is_set():
                     try:
@@ -3974,6 +4093,28 @@ class CommandStreamModal:
             self._thread.join(timeout=1.0)
             self._thread = None
 
+    def restart_stream(self, new_cmd: List[str], banner: Optional[str] = None) -> None:
+        """기존 스트림 프로세스를 안전 종료하고 새 명령어로 스트리밍을 재시작합니다."""
+        self.close()
+        self._stop_event.clear()
+        self.cmd = list(new_cmd)
+        with self._lock:
+            if banner:
+                self._lines.append(banner)
+            self._ended = False
+            self._ended_utc_ts = None
+            self._returncode = None
+        self.start()
+
+    def _stream_status_display(
+        self, ended: bool, rc: Optional[int], colors: Dict[str, int]
+    ) -> Tuple[str, int]:
+        if not ended:
+            return "LIVE", colors["tab_active"]
+        if rc == 0:
+            return "DONE", colors["tab_active"]
+        return f"FAILED (exit={rc})", colors["header_err"]
+
     def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
         max_y, max_x = stdscr.getmaxyx()
         mh = max(12, max_y - 2)
@@ -3989,14 +4130,8 @@ class CommandStreamModal:
             rc = self._returncode
 
         follow_tag = "FOLLOW: ON" if self.follow else "FOLLOW: OFF"
-        if not ended:
-            stream_tag = "LIVE"
-        elif rc == 0:
-            stream_tag = "DONE"
-        else:
-            stream_tag = f"FAILED (exit={rc})"
+        stream_tag, title_attr = self._stream_status_display(ended, rc, colors)
         title = f"{self.title_prefix} [{stream_tag} | {follow_tag} | {len(snapshot_lines)} lines]"
-        title_attr = colors["header_err"] if (ended and rc not in (None, 0)) else colors["tab_active"]
         draw_box_border(stdscr, rect, colors["border_focus"], title=title, title_attr=title_attr)
 
         inner_w = mw - 2
@@ -4069,15 +4204,267 @@ class CommandStreamModal:
 
 
 class ContainerLogModal(CommandStreamModal):
-    """실시간 'docker logs -f --tail 200' ANSI 컬러 스트리밍 로그 모달입니다."""
+    """실시간 'docker logs -f' ANSI 컬러 스트리밍 모달 (컨테이너 종료/재시작·재생성 자동 재연결 지원)."""
 
-    def __init__(self, container_name: str, tail_lines: int = 200) -> None:
+    def __init__(
+        self,
+        container_name: str,
+        container_id: str = "",
+        tail_lines: int = 200,
+    ) -> None:
         self.container_name = container_name
+        self.attached_container_id = container_id
+        self.tail_lines = tail_lines
+        self._waiting_notified: bool = False
+        self._last_reconnect_ts: float = 0.0
         super().__init__(
             title_prefix=f"LOGS (tail -f): {container_name}",
             cmd=["docker", "logs", "-f", "--tail", str(tail_lines), container_name],
             close_keys=(27, ord("q"), ord("Q"), ord("l"), ord("L")),
         )
+
+    def _stream_status_display(
+        self, ended: bool, rc: Optional[int], colors: Dict[str, int]
+    ) -> Tuple[str, int]:
+        if not ended:
+            return "LIVE", colors["tab_active"]
+        return "WAITING", colors["action_warn"]
+
+    def sync_with_containers(self, containers: Sequence[ContainerRecord]) -> None:
+        """스냅샷의 컨테이너 실행 상태/ID 변화를 감지해 종료 대기 및 재시작 자동 재연결을 수행합니다."""
+        rec: Optional[ContainerRecord] = None
+        for c in containers:
+            if c.names == self.container_name:
+                rec = c
+                break
+
+        with self._lock:
+            ended = self._ended
+            ended_ts = self._ended_utc_ts
+
+        if rec is None or not rec.is_running:
+            if ended and not self._waiting_notified:
+                with self._lock:
+                    self._lines.append(
+                        "\x1b[1;33m--- [dockmon] 컨테이너가 중지되었습니다. 재시작 감지 시 로그 스트림을 자동 재연결합니다... ---\x1b[0m"
+                    )
+                self._waiting_notified = True
+            return
+
+        # 컨테이너가 실행 중: 스트림이 종료되었거나 새 컨테이너 ID로 재생성된 경우 자동 재연결
+        id_changed = bool(
+            rec.id_short
+            and self.attached_container_id
+            and rec.id_short != self.attached_container_id
+        )
+        if not ended and not id_changed:
+            return
+
+        now = time.monotonic()
+        if not id_changed and not self._waiting_notified and (now - self._last_reconnect_ts) < 1.0:
+            return
+
+        recreated = id_changed or not self.attached_container_id
+        if recreated or not ended_ts:
+            new_cmd = [
+                "docker",
+                "logs",
+                "-f",
+                "--tail",
+                str(self.tail_lines),
+                self.container_name,
+            ]
+        else:
+            new_cmd = [
+                "docker",
+                "logs",
+                "-f",
+                "--since",
+                ended_ts,
+                self.container_name,
+            ]
+
+        reason = "재생성" if id_changed else "재시작"
+        id_label = f" ({rec.id_short})" if rec.id_short else ""
+        banner = (
+            f"\x1b[1;32m--- [dockmon] 컨테이너 {reason} 감지{id_label} — 로그 스트림에 자동 재연결되었습니다 ---\x1b[0m"
+        )
+        self.attached_container_id = rec.id_short
+        self._waiting_notified = False
+        self._last_reconnect_ts = now
+        self.restart_stream(new_cmd, banner=banner)
+
+
+def verify_sudo_and_run_cmd(
+    cmd: List[str], cwd: Optional[str], password: str
+) -> Tuple[bool, bool, str]:
+    """비밀번호를 stdin 파이프로만 전달해 sudo 인증(-v) 후 명령을 실행합니다.
+
+    @return (auth_ok, cmd_ok, message)
+    """
+    pw_input = f"{password}\n"
+    try:
+        v_res = subprocess.run(
+            ["sudo", "-S", "-p", "", "-v"],
+            input=pw_input,
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, False, "sudo 인증 시간 초과"
+    except Exception as exc:
+        return False, False, str(exc)
+
+    if v_res.returncode != 0:
+        return False, False, "비밀번호가 올바르지 않거나 sudo 권한이 없습니다."
+
+    try:
+        res = subprocess.run(
+            ["sudo", "-n", *cmd],
+            cwd=cwd,
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60.0,
+            check=False,
+        )
+        if res.returncode != 0 and "password is required" in (res.stderr or "").lower():
+            res = subprocess.run(
+                ["sudo", "-S", "-p", "", *cmd],
+                input=pw_input,
+                cwd=cwd,
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60.0,
+                check=False,
+            )
+        if res.returncode == 0:
+            return True, True, "완료"
+        err_lines = (res.stderr or res.stdout).strip().splitlines()
+        return True, False, (err_lines[0] if err_lines else f"exit={res.returncode}")
+    except subprocess.TimeoutExpired:
+        return True, False, "명령 실행 시간 초과"
+    except Exception as exc:
+        return True, False, str(exc)
+
+
+class SudoPasswordModal:
+    """TUI를 이탈하지 않고 마스킹(*) 입력으로 sudo 비밀번호를 받는 보안 인증 모달입니다."""
+
+    def __init__(
+        self,
+        cmd: List[str],
+        cwd: Optional[str] = None,
+        on_done: Optional[Callable[[bool, str], None]] = None,
+    ) -> None:
+        self.cmd = list(cmd)
+        self.cwd = cwd
+        self.on_done = on_done
+        try:
+            self.username = getpass.getuser()
+        except Exception:
+            self.username = os.environ.get("USER", "user")
+        self.password: str = ""
+        self.error: str = ""
+
+    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+        max_y, max_x = stdscr.getmaxyx()
+        mw = min(max(60, max_x - 8), 80)
+        mh = 12
+        my = max(1, (max_y - mh) // 2)
+        mx = max(1, (max_x - mw) // 2)
+        rect = PanelRect(my, mx, mh, mw)
+
+        clear_rect(stdscr, rect, colors["modal_bg"])
+        draw_box_border(
+            stdscr,
+            rect,
+            colors["action_warn"],
+            title="SUDO AUTHENTICATION REQUIRED",
+            title_attr=colors["action_warn"],
+        )
+
+        inner_w = mw - 2
+        cmd_text = f"sudo {shlex.join(self.cmd)}"
+        safe_addstr(
+            stdscr,
+            my + 2,
+            mx + 2,
+            pad_display(f"사용자 : {self.username}", inner_w - 2),
+            colors["normal"],
+        )
+        safe_addstr(
+            stdscr,
+            my + 3,
+            mx + 2,
+            pad_display(f"명령어 : {cmd_text}", inner_w - 2),
+            colors["dim"],
+        )
+
+        field_w = max(18, inner_w - 16)
+        masked = ("*" * len(self.password)) + "_"
+        safe_addstr(stdscr, my + 5, mx + 2, "비밀번호 : ", colors["col_header"])
+        safe_addstr(
+            stdscr,
+            my + 5,
+            mx + 13,
+            pad_display(masked, field_w),
+            colors["row_selected"],
+        )
+
+        if self.error:
+            safe_addstr(
+                stdscr,
+                my + 7,
+                mx + 2,
+                pad_display(f"! {self.error}", inner_w - 2),
+                colors["status_exited"],
+            )
+        else:
+            safe_addstr(
+                stdscr,
+                my + 7,
+                mx + 2,
+                pad_display("※ 비밀번호는 화면에 마스킹되며 인증 즉시 메모리에서 파기됩니다.", inner_w - 2),
+                colors["dim"],
+            )
+
+        footer = " [Enter] 인증 및 실행   [Backspace] 삭제   [Ctrl+U] 지우기   [Esc] 취소 "
+        safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
+
+    def handle_key(self, ch: int) -> Tuple[bool, Optional[str]]:
+        """(모달 유지 여부, 제출된 비밀번호 또는 None)을 반환합니다."""
+        if ch == 27:
+            self.password = ""
+            return False, None
+        if ch in (10, 13, curses.KEY_ENTER):
+            if not self.password:
+                self.error = "비밀번호를 입력하세요."
+                return True, None
+            pw = self.password
+            self.password = ""
+            self.error = ""
+            return True, pw
+        if ch == 21:  # Ctrl+U
+            self.password = ""
+            self.error = ""
+            return True, None
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            self.password = self.password[:-1]
+            self.error = ""
+            return True, None
+        if 32 <= ch <= 126:
+            self.password += chr(ch)
+            self.error = ""
+            return True, None
+        return True, None
 
 
 class ImagePullModal:
@@ -4506,6 +4893,7 @@ class TuiApp:
         self._settings_modal: Optional[GeneralSettingsModal] = None
         self._context_menu: Optional[ContextMenuModal] = None
         self._action_modal: Optional[ConfirmActionModal] = None
+        self._sudo_modal: Optional[SudoPasswordModal] = None
         self._bridge_modal: Optional[BridgeFormModal] = None
         self._image_pull_modal: Optional[ImagePullModal] = None
         self._log_modal: Optional[CommandStreamModal] = None
@@ -4669,26 +5057,9 @@ class TuiApp:
     ) -> Tuple[bool, str]:
         full_cmd = list(cmd)
         if needs_sudo:
-            # 먼저 sudo -n 가능 여부 확인
-            chk = run_cmd(["sudo", "-n", "true"], timeout=3.0)
-            if chk.returncode == 0:
-                full_cmd = ["sudo", "-n", *cmd]
-            else:
-                # 비밀번호 입력이 필요한 경우 curses 일시 중단
-                try:
-                    curses.def_prog_mode()
-                    curses.endwin()
-                    print(f"\n[dockmon] 관리자 권한 실행: sudo {shlex.join(cmd)}")
-                    res_sub = subprocess.run(["sudo", *cmd], cwd=cwd, check=False)
-                    ok = res_sub.returncode == 0
-                    msg = "실행 완료" if ok else f"실패 (exit={res_sub.returncode})"
-                    return ok, msg
-                finally:
-                    curses.reset_prog_mode()
-                    if self._stdscr is not None:
-                        self._stdscr.refresh()
+            full_cmd = ["sudo", "-n", *cmd]
         try:
-            res = run_cmd(full_cmd, timeout=30.0, cwd=cwd)
+            res = run_cmd(full_cmd, timeout=60.0, cwd=cwd)
             if res.returncode == 0:
                 return True, "완료"
             err_lines = (res.stderr or res.stdout).strip().splitlines()
@@ -4697,6 +5068,22 @@ class TuiApp:
             return False, "명령 실행 시간 초과"
         except Exception as exc:
             return False, str(exc)
+
+    def _dispatch_external_action(
+        self,
+        cmd: List[str],
+        cwd: Optional[str],
+        needs_sudo: bool,
+        on_done: Callable[[bool, str], None],
+    ) -> None:
+        """외부 명령을 실행합니다. sudo 비밀번호가 필요하면 TUI 내부 SudoPasswordModal을 표시합니다."""
+        if needs_sudo:
+            chk = run_cmd(["sudo", "-n", "true"], timeout=3.0)
+            if chk.returncode != 0:
+                self._sudo_modal = SudoPasswordModal(cmd=cmd, cwd=cwd, on_done=on_done)
+                return
+        ok, msg = self._run_external_action(cmd, cwd=cwd, needs_sudo=needs_sudo)
+        on_done(ok, msg)
 
     def _open_docs_url(self) -> None:
         """최상단 타이틀 클릭 시 GitHub README 도움말 URL을 열거나 헤드리스 환경에서 안내합니다."""
@@ -4732,7 +5119,7 @@ class TuiApp:
         if rec.is_virtual_down:
             self._set_note(f"'{rec.names}' 컨테이너는 down 상태여서 로그를 조회할 수 없습니다.")
             return
-        self._log_modal = ContainerLogModal(rec.names, tail_lines=200)
+        self._log_modal = ContainerLogModal(rec.names, container_id=rec.id_short, tail_lines=200)
 
     def _trigger_container_action(
         self, containers: Sequence[ContainerRecord], action: str
@@ -4784,13 +5171,17 @@ class TuiApp:
         if action == "down":
             lines.append("※ 경고: docker compose down은 프로젝트의 컨테이너와 기본 네트워크를 제거합니다.")
 
-        def _do_exec() -> None:
-            ok, msg = self._run_external_action(cmd, cwd=cwd, needs_sudo=needs_sudo)
+        def _on_action_done(ok: bool, msg: str) -> None:
             if ok:
                 self._set_note(f"[{action.upper()}] {rec.names}: {msg}")
             else:
                 self._set_note(f"[{action.upper()} 실패] {rec.names}: {msg}", duration=6.0)
             self.store.trigger_refresh()
+
+        def _do_exec() -> None:
+            self._dispatch_external_action(
+                cmd=cmd, cwd=cwd, needs_sudo=needs_sudo, on_done=_on_action_done
+            )
 
         self._action_modal = ConfirmActionModal(
             title=f"CONFIRM CONTAINER {action.upper()}",
@@ -5183,6 +5574,8 @@ class TuiApp:
         delta = direction * step
 
         # 1) 모달 우선 스크롤 라우팅 (배경 패널 스크롤 차단)
+        if self._sudo_modal is not None:
+            return
         if self._context_menu is not None:
             self._context_menu.handle_wheel(delta)
             return
@@ -5266,7 +5659,8 @@ class TuiApp:
     ) -> None:
         """마우스 우클릭 시 대상 행을 선택하고 패널 명령줄 기반 컨텍스트 메뉴를 표시합니다."""
         if (
-            self._action_modal is not None
+            self._sudo_modal is not None
+            or self._action_modal is not None
             or self._bridge_modal is not None
             or self._image_pull_modal is not None
             or self._inspect_modal is not None
@@ -5527,6 +5921,9 @@ class TuiApp:
         bridges: Sequence[BridgeNetworkRecord],
     ) -> None:
         """마우스 좌클릭으로 컨텍스트 메뉴, 타이틀 링크, 헤더 정렬, 패널·탭·행 선택을 처리합니다."""
+        if self._sudo_modal is not None:
+            return
+
         if self._context_menu is not None:
             keep_open, action = self._context_menu.handle_click(mx, my)
             if not keep_open:
@@ -5628,7 +6025,24 @@ class TuiApp:
         if ch == -1 or ch == curses.KEY_RESIZE:
             return
 
-        # 모달 키 라우팅 (우선순위: ContextMenu -> Log/Stream -> Action/Quit -> ImagePull -> BridgeForm -> Settings -> Inspect -> ColumnConfig)
+        # 모달 키 라우팅 (우선순위: Sudo -> ContextMenu -> Log/Stream -> Action/Quit -> ImagePull -> BridgeForm -> Settings -> Inspect -> ColumnConfig)
+        if self._sudo_modal is not None:
+            keep_open, submitted_pw = self._sudo_modal.handle_key(ch)
+            if not keep_open:
+                self._sudo_modal = None
+                self._set_note("관리자 권한 인증이 취소되었습니다.")
+            elif submitted_pw is not None:
+                modal = self._sudo_modal
+                auth_ok, cmd_ok, msg = verify_sudo_and_run_cmd(modal.cmd, modal.cwd, submitted_pw)
+                submitted_pw = ""
+                if not auth_ok:
+                    modal.error = msg
+                else:
+                    self._sudo_modal = None
+                    if modal.on_done is not None:
+                        modal.on_done(cmd_ok, msg)
+            return
+
         if self._context_menu is not None:
             keep_open, action = self._context_menu.handle_key(ch)
             if not keep_open:
@@ -6038,8 +6452,21 @@ class TuiApp:
         renderer = PanelRenderer(colors)
 
         while self._running:
+            # 다중 인스턴스 간 config.json 변경 자동 동기화 (편집 모달 미오픈 시)
+            if self._col_modal is None and self._settings_modal is None:
+                if self.col_mgr.reload_if_changed():
+                    gen = self.col_mgr.general
+                    self.store.set_interval(gen.refresh_interval_sec)
+                    self.store.collector.show_all_containers = gen.show_all_containers
+                    self.store.collector.show_all_images = gen.show_all_images
+                    self.store.trigger_refresh()
+
             snapshot = self.store.get_snapshot()
             containers, images, bridges = self._get_sorted_views(snapshot)
+
+            # 로그 모달 컨테이너 종료/재시작·재생성 자동 재연결
+            if isinstance(self._log_modal, ContainerLogModal):
+                self._log_modal.sync_with_containers(containers)
 
             if containers:
                 self.sel_containers = min(self.sel_containers, len(containers) - 1)
@@ -6141,7 +6568,9 @@ class TuiApp:
                 stdscr, layout.footer, status_note=note, resize_mode=self._resize_mode
             )
 
-            if self._log_modal is not None:
+            if self._sudo_modal is not None:
+                self._sudo_modal.render(stdscr, colors)
+            elif self._log_modal is not None:
                 self._log_modal.render(stdscr, colors)
             elif self._action_modal is not None:
                 self._action_modal.render(stdscr, colors)

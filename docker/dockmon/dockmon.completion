@@ -7,7 +7,7 @@
 # @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Linux (Rootful & Rootless Docker)
 # @installation : sciectl install --tool docker/dockmon --target local
 # ==============================================================================
-# readonly SCRIPT_FILE_VERSION="2026.12.11.8"
+# readonly SCRIPT_FILE_VERSION="2026.12.11.9"
 
 # ------------------------------------------------------------------------------
 # Bash Completion Parameter Description:

@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.8" "User Commands"
+.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.9" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -39,7 +39,8 @@ UI 입력 블로킹을 방지합니다.
 \fBcompose\fR/\fBsystemd\fR 제어 정보를 \fI~/.config/dockmon/containers.json\fR에 영속 관리하여,
 \fBdown\fR 또는 \fBsystemctl stop\fR으로 컨테이너가 제거되어도 \fBSTATUS=down\fR으로 유지하고
 \fB[S/s]\fR로 즉시 재기동(\fBcompose up \-d\fR / \fBsystemctl start\fR)할 수 있습니다.
-\fB[L/l]\fR로 \fBdocker logs \-f\fR ANSI 컬러 실시간 스트리밍 로그를 조회하며,
+\fB[L/l]\fR로 \fBdocker logs \-f\fR ANSI 컬러 실시간 스트리밍 로그를 조회하며(컨테이너 종료 시 \fBWAITING\fR 대기 및 재시작/재생성 시 자동 재연결),
+\fBsystemd\fR 관리자 권한이 필요한 경우 TUI 내부 마스킹 비밀번호 모달로 인증합니다.
 \fB[2] IMAGES\fR에서 동일 Repository 다중 태그 트리 시각화(\fBt\fR 토글, \fBEnter/Space\fR 접기/펼치기, 기본 \fBREPOSITORY\fR→\fBTAG\fR 알파벳 오름차순 정렬),
 \fB[G/g]\fR 이미지 다운로드(로컬 중복 검증 + 실시간 Pull), \fB[D/d]\fR 미사용 이미지 삭제를 지원합니다.
 마우스 좌클릭(패널·탭·행 선택, 컬럼 헤더 클릭 정렬 토글, \fBdockmon v1.0\fR 도움말 링크),
