@@ -34,7 +34,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.11.2"
+SCRIPT_FILE_VERSION = "2026.12.11.3"
 DISPLAY_VERSION = "v1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
@@ -3120,6 +3120,41 @@ class TuiApp:
         routes = collect_system_route_subnets(snapshot.is_rootless, snapshot.rootlesskit_pid)
         self._bridge_modal = BridgeFormModal("edit", snapshot.networks, routes, net)
 
+    def _delete_bridge_network(self, net: BridgeNetworkRecord) -> None:
+        disconnected: List[BridgeContainerEndpoint] = []
+        # 연결된 컨테이너가 있으면 순차 분리 후 네트워크 삭제 (중간 실패 시 원복 시도)
+        for ep in net.containers:
+            ok, msg = self._run_external_action(
+                ["docker", "network", "disconnect", net.name, ep.container_id]
+            )
+            if not ok:
+                for prev_ep in disconnected:
+                    self._run_external_action(
+                        ["docker", "network", "connect", net.name, prev_ep.container_id]
+                    )
+                self._set_note(
+                    f"브릿지 삭제 중단 (컨테이너 분리 실패: {ep.name} - {msg})",
+                    duration=6.0,
+                )
+                return
+            disconnected.append(ep)
+
+        ok, msg = self._run_external_action(["docker", "network", "rm", net.name])
+        if ok:
+            if disconnected:
+                self._set_note(
+                    f"컨테이너 {len(disconnected)}개 분리 및 브릿지 삭제 완료: {net.name}"
+                )
+            else:
+                self._set_note(f"브릿지 네트워크 삭제 완료: {net.name}")
+        else:
+            for prev_ep in disconnected:
+                self._run_external_action(
+                    ["docker", "network", "connect", net.name, prev_ep.container_id]
+                )
+            self._set_note(f"브릿지 삭제 실패 (연결 복구 시도): {msg}", duration=6.0)
+        self.store.trigger_refresh()
+
     def _open_bridge_delete(self, bridges: Sequence[BridgeNetworkRecord]) -> None:
         if not bridges:
             self._set_note("삭제할 브릿지 네트워크가 없습니다.")
@@ -3137,17 +3172,37 @@ class TuiApp:
         ]
         if net.containers:
             c_names = ", ".join(ep.name for ep in net.containers[:5])
-            lines.append(f"※ 경고: 연결된 컨테이너({c_names})가 있으면 삭제가 거부될 수 있습니다.")
+            if len(net.containers) > 5:
+                c_names += f" 외 {len(net.containers) - 5}개"
+            lines.append(f"※ 주의: 현재 컨테이너({c_names})가 연결되어 있습니다.")
         lines.append("")
         lines.append("정말로 이 브릿지 네트워크를 삭제하시겠습니까?")
 
-        def _do_delete() -> None:
-            ok, msg = self._run_external_action(["docker", "network", "rm", net.name])
-            if ok:
-                self._set_note(f"브릿지 네트워크 삭제 완료: {net.name}")
-            else:
-                self._set_note(f"브릿지 삭제 실패: {msg}", duration=6.0)
-            self.store.trigger_refresh()
+        def _on_first_confirm() -> None:
+            if not net.containers:
+                self._delete_bridge_network(net)
+                return
+            # 연결된 컨테이너가 존재하는 경우 한 번 더 최종 확인 (2단계 확인)
+            c_list = ", ".join(ep.name for ep in net.containers[:6])
+            if len(net.containers) > 6:
+                c_list += f" 외 {len(net.containers) - 6}개"
+            second_lines = [
+                f"[최종 재확인] '{net.name}' 브릿지에 컨테이너 {len(net.containers)}개가 연결되어 있습니다!",
+                f"대상 컨테이너 : {c_list}",
+                "",
+                "삭제를 계속하면 위 컨테이너들의 네트워크 연결을 강제 분리(disconnect)한 뒤",
+                "브릿지 네트워크를 영구 삭제합니다.",
+                "",
+                "정말로 모든 컨테이너를 분리하고 삭제하시겠습니까?",
+            ]
+            self._action_modal = ConfirmActionModal(
+                title="CONFIRM DISCONNECT & DELETE",
+                lines=second_lines,
+                confirm_label="분리 후 삭제",
+                cancel_label="취소",
+                danger=True,
+                on_confirm=lambda target=net: self._delete_bridge_network(target),
+            )
 
         self._action_modal = ConfirmActionModal(
             title="CONFIRM DELETE BRIDGE",
@@ -3155,7 +3210,7 @@ class TuiApp:
             confirm_label="삭제",
             cancel_label="취소",
             danger=True,
-            on_confirm=_do_delete,
+            on_confirm=_on_first_confirm,
         )
 
     def _apply_bridge_modify(
