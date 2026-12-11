@@ -20,7 +20,7 @@ INSTALL_PACKAGES=
 # ==============================================================================
 # 3. CLI Tools (<category>/<canonical-name>, 콤마 구분)
 # ==============================================================================
-TOOLS=installer/install-albert-with-socket, installer/install-antigravity-ide, installer/install-antigravity-x64, installer/install-maven
+TOOLS=installer/install-albert-with-socket, installer/install-antigravity-ide, installer/install-antigravity-x64, installer/install-marktext, installer/install-maven
 
 # ==============================================================================
 # 4. Installers (env/installers/ 식별자 또는 <category>/<tool>, 콤마 구분)
