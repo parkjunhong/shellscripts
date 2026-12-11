@@ -35,7 +35,7 @@ import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.11.5"
+SCRIPT_FILE_VERSION = "2026.12.11.6"
 DISPLAY_VERSION = "v1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
@@ -2199,6 +2199,7 @@ def render_ansi_line(
             break
         out_chars: List[str] = []
         seg_w = 0
+        hit_end = False
         for ch in text:
             cw = char_width(ch)
             next_col = cur_col + cw
@@ -2213,7 +2214,7 @@ def render_ansi_line(
                 continue
             if written_w + seg_w + cw > max_width:
                 cur_col = next_col
-                written_w = max_width
+                hit_end = True
                 break
             out_chars.append(ch)
             seg_w += cw
@@ -2221,6 +2222,8 @@ def render_ansi_line(
         if out_chars:
             safe_addstr(stdscr, y, x + written_w, "".join(out_chars), attr)
             written_w += seg_w
+        if hit_end:
+            break
 
 
 @dataclass
@@ -2294,6 +2297,9 @@ def build_image_display_rows(
             if members:
                 rows.append(ImageDisplayRow(is_group_header=False, image=members[0]))
             continue
+        # 별도 정렬 미지정 또는 REPOSITORY 정렬 시 그룹 내부는 기본 TAG 오름차순 정렬
+        if sort_key is None or sort_key == "REPOSITORY":
+            members = sorted(members, key=lambda m: (m.tag.lower(), m.id_short))
         # 고유 Image ID 기준 합산 크기 계산 (동일 레이어 ID 공유 중복 합산 방지)
         uniq_sizes: Dict[str, float] = {}
         for m in members:
@@ -3582,8 +3588,13 @@ class CommandStreamModal:
                 for line in proc.stdout:
                     if self._stop_event.is_set():
                         break
-                    # CR 진행 덮어쓰기 시 마지막 세그먼트 사용
-                    raw_seg = line.rstrip("\r\n").split("\r")[-1]
+                    # CR 진행 덮어쓰기 시 가시 텍스트가 있는 마지막 세그먼트 선택
+                    cr_parts = line.rstrip("\r\n").split("\r")
+                    raw_seg = cr_parts[-1]
+                    for part in reversed(cr_parts):
+                        if any(t for t, _ in parse_ansi_segments(part)):
+                            raw_seg = part
+                            break
                     clean = raw_seg.replace("\t", "    ")
                     with self._lock:
                         self._lines.append(clean)
