@@ -1,0 +1,1646 @@
+#!/usr/bin/env bash
+# =======================================
+# @author : parkjunhong77@gmail.com
+# @title : MarkText Markdown Editor cross-platform installer and upgrader.
+# @license : Apache License 2.0
+# @since : 2026-12-11
+# @desc : support RHEL, Rocky Linux, Arch Linux, Ubuntu, Debian, Fedora, CentOS, macOS
+# @installation :
+# 1. `sciectl install --tool installer/install-marktext --target local` 또는 `--target global` 명령으로 설치하십시오.
+# =======================================
+
+readonly SCRIPT_FILE_VERSION="2026.12.11.1"
+
+set -Eeuo pipefail
+
+FILENAME="$(basename "$0")"
+readonly GITHUB_RELEASES_API="https://api.github.com/repos/marktext/marktext/releases"
+
+##
+# 스크립트 사용 방법 및 오류 원인을 출력합니다.
+#
+# @param $1 {string} (오류 발생 시 원인 메시지)
+# @param $2 {string} (오류 발생 라인)
+#
+# @return (도움말 내용 출력)
+##
+help() {
+  if [[ -n "${1:-}" ]]; then
+    local indent=10
+    local formatl=" - %-${indent}s: %s\n"
+    local formatr=" - %${indent}s: %s\n"
+    echo "" >&2
+    echo "================================================================================" >&2
+    printf "$formatl" "filename" "$FILENAME" >&2
+    printf "$formatl" "line" "${2:-}" >&2
+    printf "$formatl" "callstack" "" >&2
+    local idx=1
+    local func
+    for func in "${FUNCNAME[@]:1}"; do
+      printf "$formatr" "[$idx]" "$func" >&2
+      ((idx++)) || true
+    done
+    printf "$formatl" "cause" "$1" >&2
+    echo "================================================================================" >&2
+  fi
+
+  echo ""
+  echo "사용법 (Usage): $FILENAME [옵션]"
+  echo ""
+  echo "[설명]"
+  echo "  MarkText 공식 GitHub Releases(https://github.com/marktext/marktext/releases)에서"
+  echo "  사용 가능한 버전 목록을 조회하고, 현재 시스템에 설치된 버전과 비교하여 업그레이드를 제안합니다."
+  echo "  현재 운영체제(Linux: RHEL/Rocky/Arch/Ubuntu, macOS) 및 CPU 아키텍처(x86_64 / arm64)에 맞는"
+  echo "  최적의 설치 패키지를 다운로드·검증(SHA-256)한 뒤 자동으로 설치합니다."
+  echo "  - Ubuntu / Debian     : .deb 네이티브 패키지 설치 (미지원 구버전 시 .tar.gz 폴백)"
+  echo "  - RHEL / Rocky Linux  : .rpm 네이티브 패키지 설치 (미지원 구버전 시 .tar.gz 폴백)"
+  echo "  - Arch Linux / 기타   : .tar.gz 아카이브(/opt/marktext), 샌드박스 권한, 아이콘 및 데스크톱 엔트리 구성"
+  echo "  - macOS               : .dmg 디스크 이미지(/Applications/MarkText.app), Gatekeeper 해제, CLI 링크 구성"
+  echo ""
+  echo "[옵션 (Options)]"
+  echo "  --version <버전>       원격 저장소에서 검색/기준으로 사용할 버전 식별자 (예: 0.24, 0.24.0, 0.24.0-rc.3)"
+  echo "                         지정하지 않으면 설치 상태에 따라 합리적인 최신 버전 목록을 출력합니다."
+  echo "  --version-matched      --version 값과 접두사 일치(startsWith)하는 버전군만 필터링합니다."
+  echo "  --pre-release          rc, beta, alpha 등 프리릴리스 버전도 목록에 포함합니다."
+  echo "  --unlimited            구간별 최대 5개 목록 제한을 해제하고 조건에 맞는 전체 목록을 출력합니다."
+  echo "  --dry-run              실제 다운로드 및 설치를 진행하지 않고 실행될 명령어만 출력합니다."
+  echo "  --help                 이 도움말을 출력하고 종료합니다."
+  echo ""
+  echo "[주의사항]"
+  echo "  단축 옵션(-v, -d, -h 등)은 지원하지 않으므로 반드시 Long 옵션을 사용하십시오."
+}
+
+# 전역 상태 변수 선언
+PLATFORM_OS=""
+PLATFORM_DISTRO=""
+PLATFORM_DISTRO_NAME=""
+PLATFORM_ARCH=""
+PREFERRED_PKG_TYPE=""
+MACOS_MOUNT_POINT=""
+
+VERSION_INPUT=""
+VERSION_MATCHED=false
+PRE_RELEASE=false
+UNLIMITED=false
+DRY_RUN=false
+
+INSTALLED_VERSION=""
+LATEST_VERSION=""
+SELECTED_VERSION=""
+SELECTED_TAG=""
+SELECTED_PUBLISHED=""
+SELECTED_ASSET_NAME=""
+SELECTED_PKG_TYPE=""
+SELECTED_DOWNLOAD_URL=""
+SELECTED_SHA256_URL=""
+TARGET_INSTALL_FILE=""
+
+DOWNLOADED_TEMP_DIR=""
+DOWNLOADED_TEMP_FILE=""
+
+SPINNER_PID=""
+SPINNER_LABEL=""
+SPINNER_START_TS=0
+
+##
+# 원격 통신 등 장시간 작업 진행 시 stderr TTY에 회전 스피너를 시작합니다.
+#
+# @param $1 {string} 작업 설명 라벨
+#
+# @return 0
+##
+start_step_spinner() {
+  local label="$1"
+  SPINNER_LABEL="$label"
+  SPINNER_START_TS="$(date +%s)"
+  if [[ -t 2 ]]; then
+    (
+      local frames=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+      local idx=0
+      local elapsed=0
+      while true; do
+        elapsed=$(( $(date +%s) - SPINNER_START_TS ))
+        printf "\r\033[K  \033[36m%s\033[0m %s: \033[2m진행 중... (%ds)\033[0m" "${frames[$idx]}" "$label" "$elapsed" >&2
+        idx=$(( (idx + 1) % ${#frames[@]} ))
+        sleep 0.15
+      done
+    ) &
+    SPINNER_PID=$!
+  else
+    printf ">> %s 진행 중...\n" "$label" >&2
+  fi
+  return 0
+}
+
+##
+# 실행 중인 스피너를 안전하게 종료하고 결과 상태를 출력합니다.
+#
+# @param $1 {string} 결과 메시지 (기본값: 완료)
+# @param $2 {string} 성공 여부 ("ok" 또는 "fail", 기본값: ok)
+#
+# @return 0
+##
+stop_step_spinner() {
+  local result_text="${1:-완료}"
+  local status="${2:-ok}"
+  if [[ -n "$SPINNER_PID" ]]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=""
+  fi
+  if [[ -t 2 ]]; then
+    local elapsed=$(( $(date +%s) - SPINNER_START_TS ))
+    if [[ "$status" == "ok" ]]; then
+      printf "\r\033[K  \033[1;32m✓\033[0m %s: \033[1;32m%s\033[0m (%ds)\n" "$SPINNER_LABEL" "$result_text" "$elapsed" >&2
+    else
+      printf "\r\033[K  \033[1;33m✗\033[0m %s: \033[1;33m%s\033[0m (%ds)\n" "$SPINNER_LABEL" "$result_text" "$elapsed" >&2
+    fi
+  fi
+  return 0
+}
+
+##
+# 정상 종료, 오류 발생, 또는 사용자 취소 시 스피너, 임시 파일 및 macOS 마운트를 안전하게 정리합니다.
+#
+# @param 없음
+#
+# @return (이전 종료 코드로 종료)
+##
+cleanup_resources() {
+  local exit_code=$?
+  if [[ -n "$SPINNER_PID" ]]; then
+    kill "$SPINNER_PID" 2>/dev/null || true
+    wait "$SPINNER_PID" 2>/dev/null || true
+    SPINNER_PID=""
+    if [[ -t 2 ]]; then
+      printf "\r\033[K" >&2
+    fi
+  fi
+  if [[ -n "$MACOS_MOUNT_POINT" ]] && [[ -d "$MACOS_MOUNT_POINT" ]]; then
+    hdiutil detach "$MACOS_MOUNT_POINT" -quiet -force 2>/dev/null || true
+  fi
+  if [[ -n "$DOWNLOADED_TEMP_DIR" ]] && [[ -d "$DOWNLOADED_TEMP_DIR" ]]; then
+    rm -rf "$DOWNLOADED_TEMP_DIR"
+  fi
+  exit "$exit_code"
+}
+
+trap 'cleanup_resources' EXIT
+trap 'help "스크립트 실행 중 예기치 않은 오류가 발생했습니다." "$LINENO"' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+##
+# 현재 시스템의 운영체제(Linux 배포판 계열 / macOS) 및 CPU 아키텍처(x64 / arm64)를 판별합니다.
+# 테스트 시뮬레이션을 위해 MARKTEXT_FORCE_OS, MARKTEXT_FORCE_ARCH, MARKTEXT_FORCE_DISTRO 환경변수를 지원합니다.
+#
+# @param 없음
+#
+# @return 0 (전역 변수 PLATFORM_OS, PLATFORM_DISTRO, PLATFORM_DISTRO_NAME, PLATFORM_ARCH, PREFERRED_PKG_TYPE 설정)
+##
+detect_platform() {
+  local os_type="${MARKTEXT_FORCE_OS:-$(uname -s)}"
+  local arch_type="${MARKTEXT_FORCE_ARCH:-$(uname -m)}"
+
+  case "$os_type" in
+    Linux|linux)
+      PLATFORM_OS="linux"
+      ;;
+    Darwin|darwin|macOS|macos)
+      PLATFORM_OS="darwin"
+      PLATFORM_DISTRO="macos"
+      PLATFORM_DISTRO_NAME="macOS"
+      PREFERRED_PKG_TYPE="dmg"
+      ;;
+    *)
+      help "지원하지 않는 운영체제입니다: $os_type (Linux 및 macOS만 지원)" "$LINENO"
+      exit 1
+      ;;
+  esac
+
+  case "$arch_type" in
+    x86_64|amd64|x64)
+      PLATFORM_ARCH="x64"
+      ;;
+    arm64|aarch64|arm)
+      PLATFORM_ARCH="arm64"
+      ;;
+    *)
+      help "지원하지 않는 CPU 아키텍처입니다: $arch_type (x86_64 및 arm64만 지원)" "$LINENO"
+      exit 1
+      ;;
+  esac
+
+  if [[ "$PLATFORM_OS" == "linux" ]]; then
+    local distro_id=""
+    local distro_like=""
+    local pretty_name=""
+
+    if [[ -n "${MARKTEXT_FORCE_DISTRO:-}" ]]; then
+      distro_id="${MARKTEXT_FORCE_DISTRO,,}"
+      pretty_name="${MARKTEXT_FORCE_DISTRO}"
+    elif [[ -r "/etc/os-release" ]]; then
+      distro_id="$(awk -F= '/^ID=/{gsub(/"/, "", $2); print tolower($2)}' /etc/os-release | head -n 1 || true)"
+      distro_like="$(awk -F= '/^ID_LIKE=/{gsub(/"/, "", $2); print tolower($2)}' /etc/os-release | head -n 1 || true)"
+      pretty_name="$(awk -F= '/^PRETTY_NAME=/{gsub(/"/, "", $2); print $2}' /etc/os-release | head -n 1 || true)"
+    fi
+
+    case "$distro_id" in
+      ubuntu|debian|linuxmint|pop|kali|elementary|zorin)
+        PLATFORM_DISTRO="debian"
+        PREFERRED_PKG_TYPE="deb"
+        ;;
+      rhel|rocky|almalinux|centos|fedora|ol|oracle|opensuse*|sles)
+        PLATFORM_DISTRO="rhel"
+        PREFERRED_PKG_TYPE="rpm"
+        ;;
+      arch|manjaro|endeavouros|garuda|cachyos|artix)
+        PLATFORM_DISTRO="arch"
+        PREFERRED_PKG_TYPE="tar.gz"
+        ;;
+      *)
+        if [[ "$distro_like" == *debian* || "$distro_like" == *ubuntu* ]]; then
+          PLATFORM_DISTRO="debian"
+          PREFERRED_PKG_TYPE="deb"
+        elif [[ "$distro_like" == *rhel* || "$distro_like" == *fedora* || "$distro_like" == *centos* || "$distro_like" == *suse* ]]; then
+          PLATFORM_DISTRO="rhel"
+          PREFERRED_PKG_TYPE="rpm"
+        elif [[ "$distro_like" == *arch* ]]; then
+          PLATFORM_DISTRO="arch"
+          PREFERRED_PKG_TYPE="tar.gz"
+        else
+          PLATFORM_DISTRO="linux-generic"
+          PREFERRED_PKG_TYPE="tar.gz"
+        fi
+        ;;
+    esac
+
+    PLATFORM_DISTRO_NAME="${pretty_name:-$PLATFORM_DISTRO}"
+  fi
+
+  return 0
+}
+
+##
+# Electron app.asar 파일에서 package.json의 version 필드를 정밀 추출합니다.
+#
+# @param $1 {string} app.asar 파일 경로
+#
+# @return {string} 추출된 버전 문자열 (추출 실패 시 빈 문자열)
+##
+extract_version_from_asar() {
+  local asar_path="$1"
+  if [[ ! -f "$asar_path" ]] || ! command -v python3 >/dev/null 2>&1; then
+    return 0
+  fi
+
+  python3 - "$asar_path" <<'PY' 2>/dev/null || true
+import json
+import os
+import struct
+import sys
+
+asar_path = sys.argv[1]
+if not os.path.exists(asar_path):
+    sys.exit(0)
+
+try:
+    with open(asar_path, "rb") as f:
+        header_meta = f.read(16)
+        if len(header_meta) == 16:
+            _u1, header_payload_size, _u3, header_json_size = struct.unpack("<IIII", header_meta)
+            header_json_bytes = f.read(header_json_size)
+            header = json.loads(header_json_bytes.decode("utf-8"))
+            base_offset = 8 + header_payload_size
+            pkg_info = header.get("files", {}).get("package.json", {})
+            if "offset" in pkg_info and "size" in pkg_info:
+                f.seek(base_offset + int(pkg_info["offset"]))
+                pkg_data = json.loads(f.read(int(pkg_info["size"])).decode("utf-8"))
+                ver = str(pkg_data.get("version", "")).strip().lstrip("v")
+                if ver:
+                    print(ver)
+except Exception:
+    pass
+PY
+  return 0
+}
+
+##
+# 현재 시스템에 설치된 MarkText 버전을 탐지합니다.
+# (macOS: Info.plist/app.asar, Linux: dpkg/rpm/pacman/app.asar/CLI)
+#
+# @param 없음
+#
+# @return {string} 설치된 버전 문자열 (미설치 시 빈 문자열)
+##
+detect_installed_marktext() {
+  if [[ -n "${MARKTEXT_FORCE_INSTALLED_VERSION:-}" ]]; then
+    echo "${MARKTEXT_FORCE_INSTALLED_VERSION#v}"
+    return 0
+  fi
+
+  local ver=""
+
+  if [[ "$PLATFORM_OS" == "darwin" ]]; then
+    local app_dir="/Applications/MarkText.app"
+    [[ ! -d "$app_dir" ]] && app_dir="$HOME/Applications/MarkText.app"
+    if [[ ! -d "$app_dir" ]]; then
+      return 0
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+      ver="$(python3 - "$app_dir" <<'PY' 2>/dev/null || true
+import os
+import plistlib
+import sys
+
+plist_path = os.path.join(sys.argv[1], "Contents", "Info.plist")
+if os.path.exists(plist_path):
+    try:
+        with open(plist_path, "rb") as f:
+            pl = plistlib.load(f)
+            v = str(pl.get("CFBundleShortVersionString") or pl.get("CFBundleVersion") or "").strip().lstrip("v")
+            if v:
+                print(v)
+    except Exception:
+        pass
+PY
+)"
+    fi
+
+    if [[ -z "$ver" ]]; then
+      ver="$(extract_version_from_asar "${app_dir}/Contents/Resources/app.asar")"
+    fi
+
+    [[ -n "$ver" ]] && echo "$ver"
+    return 0
+  fi
+
+  # Linux 1) Debian/Ubuntu dpkg 패키지 조회
+  if command -v dpkg-query >/dev/null 2>&1; then
+    local dpkg_status=""
+    dpkg_status="$(dpkg-query -W -f='${Status}|${Version}\n' marktext 2>/dev/null || true)"
+    if [[ "$dpkg_status" == "install ok installed|"* ]]; then
+      ver="${dpkg_status#*|}"
+      # Debian 에포크(1:) 및 리비전(-1) 제거 (단, -rc.N / -beta.N 프리릴리스 접미사는 유지)
+      ver="${ver#*:}"
+      if [[ "$ver" =~ ^([0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.]+)?)-[0-9]+$ ]]; then
+        ver="${BASH_REMATCH[1]}"
+      fi
+      ver="${ver#v}"
+      if [[ -n "$ver" ]]; then
+        echo "$ver"
+        return 0
+      fi
+    fi
+  fi
+
+  # Linux 2) RHEL/Rocky/Fedora rpm 패키지 조회
+  if command -v rpm >/dev/null 2>&1; then
+    if rpm -q marktext >/dev/null 2>&1; then
+      ver="$(rpm -q --qf '%{VERSION}\n' marktext 2>/dev/null | head -n 1 || true)"
+      ver="${ver#v}"
+      if [[ -n "$ver" ]]; then
+        echo "$ver"
+        return 0
+      fi
+    fi
+  fi
+
+  # Linux 3) Arch Linux pacman 패키지 조회
+  if command -v pacman >/dev/null 2>&1; then
+    local pac_ver=""
+    pac_ver="$(pacman -Q marktext 2>/dev/null || pacman -Q marktext-bin 2>/dev/null || true)"
+    if [[ -n "$pac_ver" ]]; then
+      ver="$(awk '{print $2}' <<< "$pac_ver" | sed -E 's/-[0-9]+$//')"
+      ver="${ver#v}"
+      if [[ -n "$ver" ]]; then
+        echo "$ver"
+        return 0
+      fi
+    fi
+  fi
+
+  # Linux 4) 수동/타르볼 설치 경로의 app.asar 직접 파싱
+  local candidate_asar
+  for candidate_asar in \
+    "/opt/marktext/resources/app.asar" \
+    "/opt/MarkText/resources/app.asar" \
+    "/usr/share/marktext/resources/app.asar" \
+    "/usr/lib/marktext/resources/app.asar"; do
+    if [[ -f "$candidate_asar" ]]; then
+      ver="$(extract_version_from_asar "$candidate_asar")"
+      if [[ -n "$ver" ]]; then
+        echo "$ver"
+        return 0
+      fi
+    fi
+  done
+
+  # Linux 5) CLI --version 폴백 조회
+  if command -v marktext >/dev/null 2>&1; then
+    local cli_out=""
+    if command -v timeout >/dev/null 2>&1; then
+      cli_out="$(timeout 3 marktext --version 2>/dev/null | head -n 1 || true)"
+    else
+      cli_out="$(marktext --version 2>/dev/null | head -n 1 || true)"
+    fi
+    if [[ "$cli_out" =~ ([0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?) ]]; then
+      echo "${BASH_REMATCH[1]}"
+      return 0
+    fi
+  fi
+
+  return 0
+}
+
+##
+# 전달된 버전 필터 조건(--version)의 유효성을 검증합니다.
+#
+# @param $1 {string} 사용자가 입력한 버전 문자열
+#
+# @return 0 (유효하지 않은 경우 오류 출력 후 종료)
+##
+validate_version_input() {
+  local ver="${1#v}"
+
+  if [[ ! "$ver" =~ ^[0-9]+(\.[0-9]+)*(-[A-Za-z0-9.-]+)?$ ]]; then
+    echo "" >&2
+    echo "================================================================================" >&2
+    echo "❌ [오류] 잘못된 버전 형식입니다: '$1'" >&2
+    echo "   - 버전은 숫자와 점(.) 또는 프리릴리스 식별자로 지정해야 합니다." >&2
+    echo "     (예: 0.24, 0.24.0, 0.24.0-rc.3)" >&2
+    echo "================================================================================" >&2
+    exit 1
+  fi
+  return 0
+}
+
+##
+# 두 SemVer 버전 문자열을 비교하여 관계(-1: v1 < v2, 0: v1 == v2, 1: v1 > v2)를 반환합니다.
+#
+# @param $1 {string} 첫 번째 버전 (예: 설치된 버전)
+# @param $2 {string} 두 번째 버전 (예: 최신 버전)
+#
+# @return {string} -1 | 0 | 1
+##
+compare_versions() {
+  local v1="${1#v}"
+  local v2="${2#v}"
+
+  python3 - "$v1" "$v2" <<'PY'
+import re
+import sys
+
+PRE_RANK = {"alpha": 1, "a": 1, "beta": 2, "b": 2, "rc": 3, "cr": 3}
+
+def parse_ver(v: str):
+    v = v.strip().lstrip("v")
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)*)(?:-([A-Za-z0-9.-]+))?$", v)
+    if not m:
+        nums = [int(x) for x in re.findall(r"[0-9]+", v)]
+        return (tuple(nums + [0] * max(0, 3 - len(nums))), 1, 0, ())
+    nums = [int(x) for x in m.group(1).split(".")]
+    nums_padded = tuple(nums + [0] * max(0, 3 - len(nums)))
+    pre = m.group(2)
+    if not pre:
+        return (nums_padded, 1, 0, ())
+    pm = re.match(r"^([A-Za-z]+)[.-]?([0-9]+(?:\.[0-9]+)*)?", pre)
+    if pm:
+        rank = PRE_RANK.get(pm.group(1).lower(), 0)
+        pnums = tuple(int(x) for x in re.findall(r"[0-9]+", pm.group(2) or ""))
+        return (nums_padded, 0, rank, pnums)
+    return (nums_padded, 0, 0, (pre,))
+
+k1 = parse_ver(sys.argv[1])
+k2 = parse_ver(sys.argv[2])
+if k1 < k2:
+    print("-1")
+elif k1 > k2:
+    print("1")
+else:
+    print("0")
+PY
+}
+
+##
+# MarkText 공식 GitHub Releases API에서 현재 OS/배포판/아키텍처에 맞는 버전 목록을 수집하고,
+# 설치 상태 및 사용자 필터 조건에 맞추어 최신순으로 정리된 항목을 출력합니다.
+#
+# @param $1 {string} 필터링할 버전 접두사 (빈 문자열이면 전체 기준)
+# @param $2 {string} 현재 시스템에 설치된 버전 (미설치 시 빈 문자열)
+# @param $3 {string} 접두사 일치 필터 여부 ("true" 또는 "false")
+# @param $4 {string} 프리릴리스 포함 여부 ("true" 또는 "false")
+# @param $5 {string} 목록 개수 제한 해제 여부 ("true" 또는 "false")
+#
+# @return {string} META|LATEST|... 및 ITEM|... / OMISSION|... 줄바꿈 구분 목록
+##
+fetch_available_versions() {
+  local filter_ver="${1#v}"
+  local installed_ver="${2#v}"
+  local version_matched="${3:-false}"
+  local include_pre="${4:-false}"
+  local unlimited="${5:-false}"
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    help "원격 버전 목록 조회 및 파싱을 위해 'python3'가 시스템에 필요합니다." "$LINENO"
+    exit 1
+  fi
+
+  python3 - "$GITHUB_RELEASES_API" "$filter_ver" "$installed_ver" "$version_matched" "$include_pre" "$unlimited" "$PLATFORM_OS" "$PLATFORM_ARCH" "$PREFERRED_PKG_TYPE" <<'PY'
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+
+api_base = sys.argv[1]
+filter_ver = sys.argv[2].strip().lstrip("v")
+installed_ver = sys.argv[3].strip().lstrip("v")
+version_matched = (sys.argv[4].strip().lower() == "true")
+include_pre = (sys.argv[5].strip().lower() == "true")
+unlimited = (sys.argv[6].strip().lower() == "true")
+platform_os = sys.argv[7].strip().lower()
+platform_arch = sys.argv[8].strip().lower()
+preferred_pkg = sys.argv[9].strip().lower()
+
+PRE_RANK = {"alpha": 1, "a": 1, "beta": 2, "b": 2, "rc": 3, "cr": 3}
+
+def parse_ver_key(ver_str: str):
+    v = ver_str.strip().lstrip("v")
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)*)(?:-([A-Za-z0-9.-]+))?$", v)
+    if not m:
+        nums = [int(x) for x in re.findall(r"[0-9]+", v)]
+        return (tuple(nums + [0] * max(0, 3 - len(nums))), 1, 0, ())
+    nums = [int(x) for x in m.group(1).split(".")]
+    nums_padded = tuple(nums + [0] * max(0, 3 - len(nums)))
+    pre = m.group(2)
+    if not pre:
+        return (nums_padded, 1, 0, ())
+    pm = re.match(r"^([A-Za-z]+)[.-]?([0-9]+(?:\.[0-9]+)*)?", pre)
+    if pm:
+        rank = PRE_RANK.get(pm.group(1).lower(), 0)
+        pnums = tuple(int(x) for x in re.findall(r"[0-9]+", pm.group(2) or ""))
+        return (nums_padded, 0, rank, pnums)
+    return (nums_padded, 0, 0, (pre,))
+
+def parse_ver_low(v_str: str):
+    v = v_str.strip().lstrip("v")
+    base = v.split("-", 1)[0]
+    nums = [int(x) for x in re.findall(r"[0-9]+", base)]
+    return tuple(nums + [0] * max(0, 4 - len(nums)))
+
+def parse_ver_high(v_str: str):
+    v = v_str.strip().lstrip("v")
+    base = v.split("-", 1)[0]
+    nums = [int(x) for x in re.findall(r"[0-9]+", base)]
+    return tuple(nums + [999999] * max(0, 4 - len(nums)))
+
+def select_asset(assets, os_name: str, arch: str, pref_pkg: str):
+    sha_url = ""
+    for a in assets:
+        name = a.get("name", "")
+        if name.lower() == "sha256sums.txt":
+            sha_url = a.get("browser_download_url", "")
+            break
+
+    def matches_arch(name_lower: str, os_n: str, ar: str) -> bool:
+        has_arm = ("arm64" in name_lower or "aarch64" in name_lower)
+        has_x64 = ("x64" in name_lower or "x86_64" in name_lower or "amd64" in name_lower)
+        if ar == "arm64":
+            return has_arm
+        # x64: arm64가 명시되지 않은 일반 패키지 또는 x64/amd64/x86_64 명시 패키지
+        if has_arm:
+            return False
+        if os_n == "darwin" and ("mac" in name_lower or name_lower.endswith(".dmg")):
+            # macOS 최신 릴리스는 x64 / arm64가 분리됨. arm64가 아니면 x64 호환(구버전 universal/intel 포함)
+            return True
+        return True if (has_x64 or not has_arm) else False
+
+    if os_name == "darwin":
+        ext_priority = ["dmg", "zip"]
+    else:
+        if pref_pkg == "deb":
+            ext_priority = ["deb", "tar.gz"]
+        elif pref_pkg == "rpm":
+            ext_priority = ["rpm", "tar.gz"]
+        else:
+            ext_priority = ["tar.gz"]
+
+    for ext in ext_priority:
+        candidates = []
+        for a in assets:
+            name = a.get("name", "")
+            nl = name.lower()
+            if nl.endswith(".blockmap") or nl.endswith(".yml") or nl.endswith(".json") or nl.endswith(".txt"):
+                continue
+            if not nl.endswith("." + ext):
+                continue
+            if os_name == "darwin":
+                if "linux" in nl or "win" in nl:
+                    continue
+                if ext == "zip" and "mac" not in nl and "darwin" not in nl:
+                    continue
+            else:
+                if "mac" in nl or "darwin" in nl or "win" in nl or ".exe" in nl:
+                    continue
+            if not matches_arch(nl, os_name, arch):
+                continue
+            # 아키텍처 명시 매칭에 가산점 부여
+            score = 0
+            if arch == "arm64" and ("arm64" in nl or "aarch64" in nl):
+                score += 10
+            elif arch == "x64" and ("x64" in nl or "amd64" in nl or "x86_64" in nl):
+                score += 5
+            if "marktext" in nl or "mark.text" in nl or "mark-text" in nl:
+                score += 2
+            candidates.append((score, name, a.get("browser_download_url", ""), ext))
+        if candidates:
+            candidates.sort(key=lambda c: c[0], reverse=True)
+            _, best_name, best_url, best_ext = candidates[0]
+            return best_name, best_url, best_ext, sha_url
+
+    return None
+
+headers = {
+    "Accept": "application/vnd.github+json",
+    "User-Agent": "install-marktext-cli",
+}
+token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+if token:
+    headers["Authorization"] = f"Bearer {token}"
+
+releases_raw = []
+for page in (1, 2):
+    url = f"{api_base}?per_page=100&page={page}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            chunk = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if not isinstance(chunk, list) or not chunk:
+                break
+            releases_raw.extend(chunk)
+            if len(chunk) < 100:
+                break
+    except urllib.error.HTTPError as e:
+        if e.code == 403 and page == 1:
+            sys.stderr.write("GitHub API 요청 제한(Rate Limit 403)에 도달했습니다. GITHUB_TOKEN 환경변수를 설정하거나 잠시 후 다시 시도하십시오.\n")
+            sys.exit(2)
+        if page == 1:
+            sys.stderr.write(f"GitHub API 조회 실패 (HTTP {e.code})\n")
+            sys.exit(1)
+        break
+    except Exception as e:
+        if page == 1:
+            sys.stderr.write(f"GitHub API 연결 실패: {e}\n")
+            sys.exit(1)
+        break
+
+all_items = []
+for rel in releases_raw:
+    if rel.get("draft"):
+        continue
+    tag = str(rel.get("tag_name") or "").strip()
+    if not tag:
+        continue
+    ver = tag.lstrip("v")
+    if not re.match(r"^[0-9]+(?:\.[0-9]+)+", ver):
+        continue
+    is_pre = bool(rel.get("prerelease")) or ("-" in ver)
+    if is_pre and not include_pre:
+        # 단, 사용자가 명시적으로 프리릴리스 버전을 --version으로 입력한 경우 허용
+        if not (filter_ver and "-" in filter_ver):
+            continue
+    assets = rel.get("assets") or []
+    picked = select_asset(assets, platform_os, platform_arch, preferred_pkg)
+    if not picked:
+        continue
+    asset_name, dl_url, pkg_type, sha_url = picked
+    published = str(rel.get("published_at") or "")[:10]
+    all_items.append({
+        "version": ver,
+        "tag": tag,
+        "published": published,
+        "asset_name": asset_name,
+        "pkg_type": pkg_type,
+        "download_url": dl_url,
+        "sha256_url": sha_url,
+        "is_pre": is_pre,
+    })
+
+if not all_items:
+    sys.exit(0)
+
+# 버전 내림차순 정렬 (중복 버전 제거)
+all_items.sort(key=lambda it: parse_ver_key(it["version"]), reverse=True)
+dedup = {}
+for it in all_items:
+    if it["version"] not in dedup:
+        dedup[it["version"]] = it
+all_items = list(dedup.values())
+
+# 최신 정식 릴리스 (없으면 전체 최상위)
+stable_items = [it for it in all_items if not it["is_pre"]]
+latest_ver = stable_items[0]["version"] if stable_items else all_items[0]["version"]
+print(f"META|LATEST|{latest_ver}")
+
+def get_interval(items, v_low_str, v_high_str, lim=5):
+    low_k = parse_ver_low(v_low_str)
+    high_k = parse_ver_high(v_high_str)
+    matched = [it for it in items if low_k <= parse_ver_low(it["version"]) <= high_k]
+    if lim is not None and len(matched) > lim:
+        return matched[:lim]
+    return matched
+
+limit = None if unlimited else 5
+selected_items = []
+
+if version_matched:
+    if not filter_ver:
+        selected_items = all_items if unlimited else all_items[:limit]
+    else:
+        if "-" in filter_ver:
+            matched = [it for it in all_items if it["version"].startswith(filter_ver)]
+        else:
+            f_parts = [int(x) for x in re.findall(r"[0-9]+", filter_ver)]
+            matched = [
+                it for it in all_items
+                if [int(x) for x in re.findall(r"[0-9]+", it["version"].split("-", 1)[0])][:len(f_parts)] == f_parts
+            ]
+        selected_items = matched if unlimited else matched[:limit]
+elif installed_ver:
+    if not filter_ver:
+        if parse_ver_low(installed_ver) <= parse_ver_low(latest_ver):
+            selected_items = get_interval(all_items, installed_ver, latest_ver, limit)
+        else:
+            selected_items = get_interval(all_items, latest_ver, installed_ver, limit)
+    else:
+        inst_low = parse_ver_low(installed_ver)
+        filt_low = parse_ver_low(filter_ver)
+        late_low = parse_ver_low(latest_ver)
+        res_dict = {}
+        if inst_low <= filt_low:
+            for it in get_interval(all_items, installed_ver, filter_ver, limit):
+                res_dict[it["version"]] = it
+            v_min = filter_ver if filt_low <= late_low else latest_ver
+            v_max = latest_ver if filt_low <= late_low else filter_ver
+            for it in get_interval(all_items, v_min, v_max, limit):
+                res_dict[it["version"]] = it
+        else:
+            for it in get_interval(all_items, filter_ver, installed_ver, limit):
+                res_dict[it["version"]] = it
+            v_min = installed_ver if inst_low <= late_low else latest_ver
+            v_max = latest_ver if inst_low <= late_low else installed_ver
+            for it in get_interval(all_items, v_min, v_max, limit):
+                res_dict[it["version"]] = it
+        selected_items = sorted(res_dict.values(), key=lambda it: parse_ver_key(it["version"]), reverse=True)
+else:
+    if not filter_ver:
+        selected_items = all_items if unlimited else all_items[:limit]
+    else:
+        filt_low = parse_ver_low(filter_ver)
+        late_low = parse_ver_low(latest_ver)
+        v_min = filter_ver if filt_low <= late_low else latest_ver
+        v_max = latest_ver if filt_low <= late_low else filter_ver
+        selected_items = get_interval(all_items, v_min, v_max, limit)
+
+if not selected_items:
+    sys.exit(0)
+
+all_ver_map = {it["version"]: idx for idx, it in enumerate(all_items)}
+
+first_idx = all_ver_map[selected_items[0]["version"]]
+if first_idx > 0 and not unlimited:
+    print(f"OMISSION|... ({first_idx}개 상위 버전 생략)")
+
+for i, it in enumerate(selected_items):
+    v = it["version"]
+    is_lat = "1" if v == latest_ver else "0"
+    is_inst = "1" if (installed_ver and v == installed_ver) else "0"
+    is_pre_str = "1" if it["is_pre"] else "0"
+    print(
+        f"ITEM|{v}|{it['tag']}|{it['published']}|{it['asset_name']}|{it['pkg_type']}|"
+        f"{it['download_url']}|{it['sha256_url']}|{is_lat}|{is_inst}|{is_pre_str}"
+    )
+
+    curr_idx = all_ver_map[v]
+    if i < len(selected_items) - 1:
+        next_v = selected_items[i + 1]["version"]
+        next_idx = all_ver_map[next_v]
+        gap = next_idx - curr_idx - 1
+        if gap > 0:
+            print(f"OMISSION|... ({gap}개 버전 생략)")
+    else:
+        if not unlimited:
+            if filter_ver and not version_matched:
+                filt_low = parse_ver_low(filter_ver)
+                omitted_in_filter = [x for x in all_items[curr_idx + 1:] if parse_ver_low(x["version"]) >= filt_low]
+                if omitted_in_filter:
+                    print(f"OMISSION|... ({len(omitted_in_filter)}개 버전 생략: --unlimited 옵션으로 전체 확인 가능)")
+                elif curr_idx < len(all_items) - 1:
+                    rem_total = len(all_items) - curr_idx - 1
+                    print(f"OMISSION|... ({rem_total}개 이전 버전 생략: --unlimited 옵션으로 전체 확인 가능)")
+            elif not filter_ver:
+                rem_total = len(all_items) - curr_idx - 1
+                if rem_total > 0:
+                    print(f"OMISSION|... ({rem_total}개 이전 버전 생략: --version 또는 --unlimited 로 확인 가능)")
+            elif version_matched and filter_ver:
+                if "-" in filter_ver:
+                    matched_total = [x for x in all_items if x["version"].startswith(filter_ver)]
+                else:
+                    f_parts = [int(x) for x in re.findall(r"[0-9]+", filter_ver)]
+                    matched_total = [
+                        x for x in all_items
+                        if [int(y) for y in re.findall(r"[0-9]+", x["version"].split("-", 1)[0])][:len(f_parts)] == f_parts
+                    ]
+                omitted = len(matched_total) - len(selected_items)
+                if omitted > 0:
+                    print(f"OMISSION|... ({omitted}개 버전 생략: --unlimited 옵션으로 전체 확인 가능)")
+PY
+}
+
+##
+# 다운로드한 패키지의 SHA-256 체크섬(SHA256SUMS.txt 제공 시) 및 포맷 무결성을 검증합니다.
+#
+# @param $1 {string} 다운로드된 로컬 파일 경로
+# @param $2 {string} 에셋 파일명
+# @param $3 {string} 패키지 확장자 (deb | rpm | tar.gz | dmg | zip)
+# @param $4 {string} SHA256SUMS.txt 다운로드 URL (선택)
+#
+# @return 0 (검증 실패 시 오류 출력 후 종료)
+##
+verify_downloaded_package() {
+  local file_path="$1"
+  local asset_name="$2"
+  local pkg_type="$3"
+  local sha256_url="${4:-}"
+
+  if [[ ! -s "$file_path" ]]; then
+    echo "❌ [오류] 다운로드된 파일이 비어 있습니다 (0 Byte) -> '$file_path'" >&2
+    exit 1
+  fi
+
+  # 1. SHA-256 체크섬 대조 (SHA256SUMS.txt 존재 시)
+  if [[ -n "$sha256_url" ]]; then
+    local sha_file="${DOWNLOADED_TEMP_DIR}/SHA256SUMS.txt"
+    start_step_spinner "SHA-256 체크섬 검증"
+    if curl -fsSL "$sha256_url" -o "$sha_file" 2>/dev/null; then
+      local expected_hash=""
+      expected_hash="$(awk -v target="$asset_name" '$2 == target || $2 == ("*" target) {print tolower($1); exit}' "$sha_file" || true)"
+      if [[ -n "$expected_hash" ]]; then
+        local actual_hash=""
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual_hash="$(sha256sum "$file_path" | awk '{print tolower($1)}')"
+        elif command -v shasum >/dev/null 2>&1; then
+          actual_hash="$(shasum -a 256 "$file_path" | awk '{print tolower($1)}')"
+        fi
+
+        if [[ -n "$actual_hash" ]]; then
+          if [[ "$actual_hash" != "$expected_hash" ]]; then
+            stop_step_spinner "SHA-256 불일치" "fail"
+            echo "" >&2
+            echo "================================================================================" >&2
+            echo "❌ [오류] 다운로드된 패키지의 SHA-256 체크섬이 일치하지 않습니다!" >&2
+            echo "   - 기대값: $expected_hash" >&2
+            echo "   - 실제값: $actual_hash" >&2
+            echo "================================================================================" >&2
+            exit 1
+          fi
+          stop_step_spinner "SHA-256 일치" "ok"
+        else
+          stop_step_spinner "sha256 도구 미설치로 생략" "ok"
+        fi
+      else
+        stop_step_spinner "체크섬 항목 없음 (생략)" "ok"
+      fi
+    else
+      stop_step_spinner "SHA256SUMS 다운로드 실패 (생략)" "fail"
+    fi
+  fi
+
+  # 2. 패키지 포맷 무결성 확인
+  case "$pkg_type" in
+    deb)
+      if command -v dpkg-deb >/dev/null 2>&1; then
+        if ! dpkg-deb --info "$file_path" >/dev/null 2>&1; then
+          echo "❌ [오류] 다운로드된 파일이 유효한 Debian(.deb) 패키지가 아닙니다." >&2
+          exit 1
+        fi
+      fi
+      ;;
+    rpm)
+      if command -v rpm >/dev/null 2>&1; then
+        if ! rpm -qp "$file_path" >/dev/null 2>&1; then
+          echo "❌ [오류] 다운로드된 파일이 유효한 RPM(.rpm) 패키지가 아닙니다." >&2
+          exit 1
+        fi
+      fi
+      ;;
+    tar.gz)
+      if ! tar -tzf "$file_path" >/dev/null 2>&1; then
+        echo "❌ [오류] 다운로드된 파일이 손상되었거나 올바른 tar.gz 압축 형식이 아닙니다." >&2
+        exit 1
+      fi
+      ;;
+    dmg)
+      if command -v hdiutil >/dev/null 2>&1; then
+        if ! hdiutil imageinfo "$file_path" >/dev/null 2>&1; then
+          echo "❌ [오류] 다운로드된 파일이 유효한 Apple Disk Image(DMG) 형식이 아닙니다." >&2
+          exit 1
+        fi
+      fi
+      ;;
+    zip)
+      if command -v unzip >/dev/null 2>&1; then
+        if ! unzip -tqq "$file_path" >/dev/null 2>&1; then
+          echo "❌ [오류] 다운로드된 파일이 유효한 ZIP 압축 형식이 아닙니다." >&2
+          exit 1
+        fi
+      fi
+      ;;
+  esac
+
+  echo ">> 다운로드 및 파일 무결성 검증 완료."
+  return 0
+}
+
+##
+# 원격 URL로부터 설치 패키지를 다운로드합니다.
+#
+# @param $1 {string} 다운로드 URL
+# @param $2 {string} 로컬 저장 경로
+#
+# @return 0
+##
+download_installation_package() {
+  local download_url="$1"
+  local output_path="$2"
+
+  echo ">> MarkText 패키지 다운로드 준비..."
+  echo "   - 원격 주소 : $download_url"
+  echo "   - 대상 경로 : $output_path"
+
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "[DRY-RUN] curl -fSL --progress-bar \"$download_url\" -o \"$output_path\""
+    if [[ -n "$SELECTED_SHA256_URL" ]]; then
+      echo "[DRY-RUN] # SHA-256 체크섬 대조: $SELECTED_SHA256_URL"
+    fi
+    return 0
+  fi
+
+  if ! curl -fSL --progress-bar "$download_url" -o "$output_path"; then
+    echo "" >&2
+    echo "================================================================================" >&2
+    echo "❌ [오류] 설치 파일 다운로드에 실패하였습니다." >&2
+    echo "   - 시도 URL: $download_url" >&2
+    echo "   - 네트워크 연결 상태 및 저장소 주소를 확인하십시오." >&2
+    echo "================================================================================" >&2
+    exit 1
+  fi
+
+  verify_downloaded_package "$output_path" "$SELECTED_ASSET_NAME" "$SELECTED_PKG_TYPE" "$SELECTED_SHA256_URL"
+  return 0
+}
+
+##
+# GitHub Releases에서 버전 목록을 조회하여 설치 상태 및 업그레이드 제안을 출력하고,
+# 사용자가 선택한 버전의 설치 패키지를 다운로드(또는 Dry-Run 설정)합니다.
+#
+# @param 없음
+#
+# @return 0 (전역 변수 SELECTED_* 및 TARGET_INSTALL_FILE 확정)
+##
+resolve_install_source() {
+  INSTALLED_VERSION="$(detect_installed_marktext)"
+  echo ">> 감지된 실행 환경: ${PLATFORM_DISTRO_NAME} (${PLATFORM_OS}-${PLATFORM_ARCH}, 선호 패키지: .${PREFERRED_PKG_TYPE})"
+  if [[ -n "$INSTALLED_VERSION" ]]; then
+    echo ">> 현재 시스템 설치 버전: v${INSTALLED_VERSION}"
+  else
+    echo ">> 현재 시스템 설치 버전: 미설치"
+  fi
+
+  if [[ -n "$VERSION_INPUT" ]]; then
+    validate_version_input "$VERSION_INPUT"
+  fi
+
+  local query_label="MarkText 공식 GitHub Releases 조회 [${PLATFORM_OS}-${PLATFORM_ARCH}]"
+  start_step_spinner "$query_label"
+
+  local raw_list=""
+  local fetch_rc=0
+  raw_list="$(fetch_available_versions "$VERSION_INPUT" "$INSTALLED_VERSION" "$VERSION_MATCHED" "$PRE_RELEASE" "$UNLIMITED")" || fetch_rc=$?
+
+  if [[ "$fetch_rc" -ne 0 ]]; then
+    stop_step_spinner "조회 실패" "fail"
+    echo "" >&2
+    echo "================================================================================" >&2
+    echo "❌ [오류] MarkText GitHub Releases 버전 목록 조회에 실패했습니다." >&2
+    echo "   - 네트워크 연결 상태 또는 GitHub API Rate Limit(GITHUB_TOKEN 설정)을 확인하십시오." >&2
+    echo "================================================================================" >&2
+    exit 1
+  fi
+
+  local entries=()
+  local line=""
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    if [[ "$line" == META\|LATEST\|* ]]; then
+      LATEST_VERSION="${line#META|LATEST|}"
+    else
+      entries+=( "$line" )
+    fi
+  done <<< "$raw_list"
+
+  if [[ "${#entries[@]}" -eq 0 ]]; then
+    stop_step_spinner "일치하는 버전 없음" "fail"
+    echo "" >&2
+    echo "================================================================================" >&2
+    if [[ -n "$VERSION_INPUT" ]]; then
+      echo "❌ [오류] 요청하신 조건('${VERSION_INPUT}')에 해당하는 MarkText (${PLATFORM_OS}-${PLATFORM_ARCH}) 패키지를 찾을 수 없습니다." >&2
+      echo "   - 입력한 버전 번호를 확인하거나 '--pre-release' 옵션 추가 또는 '--version' 생략 후 다시 시도하십시오." >&2
+    else
+      echo "❌ [오류] 다운로드 가능한 MarkText (${PLATFORM_OS}-${PLATFORM_ARCH}) 릴리스 목록을 찾을 수 없습니다." >&2
+    fi
+    echo "================================================================================" >&2
+    exit 1
+  fi
+
+  stop_step_spinner "조회 완료 (최신: v${LATEST_VERSION})" "ok"
+
+  # 설치된 버전과 최신 버전 비교 및 업그레이드 제안 배너 출력
+  if [[ -n "$INSTALLED_VERSION" && -n "$LATEST_VERSION" ]]; then
+    local cmp_result=""
+    cmp_result="$(compare_versions "$INSTALLED_VERSION" "$LATEST_VERSION")"
+    echo ""
+    if [[ "$cmp_result" == "-1" ]]; then
+      echo "================================================================================"
+      echo " 💡 [업그레이드 권장] 새로운 MarkText 버전이 출시되었습니다!"
+      echo "    현재 설치 버전: v${INSTALLED_VERSION}  -->  최신 릴리스: v${LATEST_VERSION}"
+      echo "    아래 목록에서 원하는 버전을 선택하여 업그레이드할 수 있습니다."
+      echo "================================================================================"
+    elif [[ "$cmp_result" == "0" ]]; then
+      echo ">> ✅ 현재 최신 버전(v${INSTALLED_VERSION})이 설치되어 있습니다. (재설치 또는 다른 버전 선택 가능)"
+    else
+      echo ">> ℹ️ 현재 설치된 버전(v${INSTALLED_VERSION})이 최신 정식 릴리스(v${LATEST_VERSION})보다 높습니다."
+    fi
+  fi
+
+  echo ""
+  echo "================================================================================"
+  if [[ -n "$VERSION_INPUT" ]]; then
+    if [[ "$VERSION_MATCHED" == true ]]; then
+      echo " 📋 MarkText 다운로드 가능 버전 목록 [${PLATFORM_OS}-${PLATFORM_ARCH}] (접두사 일치: v${VERSION_INPUT#v})"
+    else
+      echo " 📋 MarkText 다운로드 가능 버전 목록 [${PLATFORM_OS}-${PLATFORM_ARCH}] (필터: v${VERSION_INPUT#v} 기준)"
+    fi
+  else
+    echo " 📋 MarkText 다운로드 가능 버전 목록 [${PLATFORM_OS}-${PLATFORM_ARCH}]"
+  fi
+  echo "--------------------------------------------------------------------------------"
+  printf "  %-6s  %-30s  %-10s  %s\n" "[번호]" "버전 (Version)" "배포일" "패키지 파일"
+  echo "--------------------------------------------------------------------------------"
+
+  local selectable_entries=()
+  local idx=1
+  local entry type rest ver_str tag_str pub_str asset_str pkg_str dl_url sha_url is_lat is_inst is_pre label_ver tags_arr tag_joined
+  for entry in "${entries[@]}"; do
+    IFS='|' read -r type rest <<< "$entry"
+    if [[ "$type" == "ITEM" ]]; then
+      IFS='|' read -r ver_str tag_str pub_str asset_str pkg_str dl_url sha_url is_lat is_inst is_pre <<< "$rest"
+      selectable_entries+=( "$rest" )
+      tags_arr=()
+      [[ "$is_lat" == "1" ]] && tags_arr+=( "latest" )
+      [[ "$is_inst" == "1" ]] && tags_arr+=( "installed" )
+      [[ "$is_pre" == "1" ]] && tags_arr+=( "pre-release" )
+      if [[ "${#tags_arr[@]}" -gt 0 ]]; then
+        tag_joined="$(IFS=,; echo "${tags_arr[*]}")"
+        tag_joined="${tag_joined//,/, }"
+        label_ver="${ver_str} (${tag_joined})"
+      else
+        label_ver="${ver_str}"
+      fi
+      printf "  [%4d]  %-30s  %-10s  %s\n" "$idx" "$label_ver" "${pub_str:--}" "$asset_str"
+      ((idx++)) || true
+    elif [[ "$type" == "OMISSION" ]]; then
+      printf "          %s\n" "$rest"
+    fi
+  done
+  echo "================================================================================"
+
+  local total="${#selectable_entries[@]}"
+  if [[ "$total" -eq 0 ]]; then
+    echo "❌ [오류] 선택 가능한 버전 항목이 없습니다." >&2
+    exit 1
+  fi
+
+  local choice=""
+  while true; do
+    printf "설치할 버전의 번호를 선택하세요 [1-%d] (종료: Enter): " "$total"
+    if ! IFS= read -r choice; then
+      echo ""
+      echo ">> 입력이 종료되어 설치를 취소합니다."
+      exit 0
+    fi
+
+    choice="$(echo "$choice" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')"
+
+    if [[ -z "$choice" ]]; then
+      echo ">> 사용자 요청에 의해 설치를 종료합니다."
+      exit 0
+    fi
+
+    if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= total )); then
+      local selected_entry="${selectable_entries[$((choice - 1))]}"
+      IFS='|' read -r SELECTED_VERSION SELECTED_TAG SELECTED_PUBLISHED SELECTED_ASSET_NAME SELECTED_PKG_TYPE SELECTED_DOWNLOAD_URL SELECTED_SHA256_URL is_lat is_inst is_pre <<< "$selected_entry"
+      break
+    fi
+
+    echo "❗ 잘못된 선택입니다. 1부터 ${total} 사이의 번호를 입력하거나 Enter를 눌러 종료하십시오."
+  done
+
+  echo ""
+  echo ">> [선택 완료] MarkText v${SELECTED_VERSION} (${SELECTED_ASSET_NAME}) 설치를 진행합니다."
+
+  if ! command -v curl >/dev/null 2>&1; then
+    help "설치 패키지 다운로드를 위해 'curl' 바이너리가 시스템에 필요합니다." "$LINENO"
+    exit 1
+  fi
+
+  if [[ "$DRY_RUN" == true ]]; then
+    TARGET_INSTALL_FILE="/tmp/marktext_v${SELECTED_VERSION}_dryrun_${SELECTED_ASSET_NAME}"
+    download_installation_package "$SELECTED_DOWNLOAD_URL" "$TARGET_INSTALL_FILE"
+    return 0
+  fi
+
+  DOWNLOADED_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/marktext_dl_XXXXXX")"
+  DOWNLOADED_TEMP_FILE="${DOWNLOADED_TEMP_DIR}/${SELECTED_ASSET_NAME}"
+
+  download_installation_package "$SELECTED_DOWNLOAD_URL" "$DOWNLOADED_TEMP_FILE"
+  TARGET_INSTALL_FILE="$DOWNLOADED_TEMP_FILE"
+  return 0
+}
+
+##
+# 기존 수동 설치(tar.gz) 또는 구버전 macOS 번들 잔여 파일을 정리합니다.
+#
+# @param 없음
+#
+# @return 0
+##
+remove_legacy_marktext() {
+  echo ">> [1/3] 기존 MarkText 설치 상태 확인 및 충돌 파일 정리 중..."
+
+  if [[ "$PLATFORM_OS" == "darwin" ]]; then
+    local path_item
+    for path_item in "/Applications/MarkText.app" "$HOME/Applications/MarkText.app"; do
+      if [[ -d "$path_item" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+          echo "[DRY-RUN] sudo rm -rf \"$path_item\""
+        else
+          if [[ "$path_item" == "/Applications/"* ]]; then
+            sudo rm -rf "$path_item"
+          else
+            rm -rf "$path_item"
+          fi
+        fi
+      fi
+    done
+
+    if [[ -L "/usr/local/bin/marktext" || -f "/usr/local/bin/marktext" ]]; then
+      if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] sudo rm -f /usr/local/bin/marktext"
+      else
+        sudo rm -f /usr/local/bin/marktext
+      fi
+    fi
+  else
+    # Linux: tar.gz 설치로 전환하거나 재설치 시 /opt/marktext 잔여물 정리
+    if [[ "$SELECTED_PKG_TYPE" == "tar.gz" ]]; then
+      if [[ -d "/opt/marktext" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+          echo "[DRY-RUN] sudo rm -rf /opt/marktext"
+        else
+          sudo rm -rf /opt/marktext
+        fi
+      fi
+      if [[ -L "/usr/local/bin/marktext" || -f "/usr/local/bin/marktext" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+          echo "[DRY-RUN] sudo rm -f /usr/local/bin/marktext"
+        else
+          sudo rm -f /usr/local/bin/marktext
+        fi
+      fi
+      if [[ -f "/usr/share/applications/marktext.desktop" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+          echo "[DRY-RUN] sudo rm -f /usr/share/applications/marktext.desktop"
+        else
+          sudo rm -f /usr/share/applications/marktext.desktop
+        fi
+      fi
+    else
+      # 네이티브 패키지(.deb/.rpm) 설치 시 이전 수동 tar.gz 잔여 심볼릭 링크만 정리하여 PATH 충돌 방지
+      if [[ -L "/usr/local/bin/marktext" ]]; then
+        if [[ "$DRY_RUN" == true ]]; then
+          echo "[DRY-RUN] sudo rm -f /usr/local/bin/marktext"
+        else
+          sudo rm -f /usr/local/bin/marktext
+        fi
+      fi
+    fi
+  fi
+
+  echo ">> 기존 버전 확인/정리 완료."
+  return 0
+}
+
+##
+# 선택된 패키지 포맷(deb / rpm / tar.gz / dmg / zip)에 맞추어 MarkText를 설치합니다.
+#
+# @param $1 {string} 다운로드된 패키지 파일 경로
+#
+# @return 0
+##
+install_new_marktext() {
+  local target_file="$1"
+
+  if [[ "$DRY_RUN" == false && ! -f "$target_file" ]]; then
+    help "설치 대상 패키지 파일을 찾을 수 없습니다 -> '$target_file'" "$LINENO"
+    exit 1
+  fi
+
+  echo ">> [2/3] MarkText 패키지 설치 진행 중 (형식: .${SELECTED_PKG_TYPE})..."
+
+  case "$SELECTED_PKG_TYPE" in
+    deb)
+      if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] sudo apt-get update -qq"
+        echo "[DRY-RUN] sudo apt-get install -y \"$target_file\""
+      else
+        if command -v apt-get >/dev/null 2>&1; then
+          sudo apt-get install -y "$target_file"
+        else
+          sudo dpkg -i "$target_file"
+        fi
+      fi
+      ;;
+
+    rpm)
+      if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] sudo dnf install -y \"$target_file\"  # (미지원 시 yum localinstall 또는 rpm -Uvh 폴백)"
+      else
+        if command -v dnf >/dev/null 2>&1; then
+          sudo dnf install -y "$target_file"
+        elif command -v yum >/dev/null 2>&1; then
+          sudo yum localinstall -y "$target_file"
+        else
+          sudo rpm -Uvh --replacepkgs "$target_file"
+        fi
+      fi
+      ;;
+
+    tar.gz)
+      local temp_extract="/tmp/marktext_extract_$$"
+      if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] mkdir -p $temp_extract"
+        echo "[DRY-RUN] tar -xzf \"$target_file\" -C $temp_extract"
+        echo "[DRY-RUN] sudo mkdir -p /opt/marktext"
+        echo "[DRY-RUN] sudo cp -r $temp_extract/<extracted-dir>/. /opt/marktext/"
+        echo "[DRY-RUN] sudo chmod -R 755 /opt/marktext"
+        echo "[DRY-RUN] sudo chown root:root /opt/marktext/chrome-sandbox"
+        echo "[DRY-RUN] sudo chmod 4755 /opt/marktext/chrome-sandbox"
+        echo "[DRY-RUN] rm -rf $temp_extract"
+      else
+        mkdir -p "$temp_extract"
+        tar -xzf "$target_file" -C "$temp_extract"
+
+        sudo mkdir -p /opt/marktext
+
+        local source_dir=""
+        local items=("$temp_extract"/*)
+        if [[ "${#items[@]}" -eq 1 && -d "${items[0]}" ]]; then
+          source_dir="${items[0]}"
+        fi
+
+        if [[ -n "$source_dir" ]]; then
+          echo ">> 추출 디렉토리 [$(basename "$source_dir")] 내부 항목을 /opt/marktext/ 로 배치합니다."
+          sudo cp -r "$source_dir"/. /opt/marktext/
+        else
+          echo ">> 추출된 전체 항목을 /opt/marktext/ 로 배치합니다."
+          sudo cp -r "$temp_extract"/. /opt/marktext/
+        fi
+
+        sudo chmod -R 755 /opt/marktext
+
+        if [[ -f "/opt/marktext/chrome-sandbox" ]]; then
+          sudo chown root:root /opt/marktext/chrome-sandbox
+          sudo chmod 4755 /opt/marktext/chrome-sandbox
+        fi
+
+        rm -rf "$temp_extract"
+      fi
+      ;;
+
+    dmg)
+      local mount_point="/Volumes/MarkText_Install_$$"
+      MACOS_MOUNT_POINT="$mount_point"
+
+      if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] hdiutil attach \"$target_file\" -mountpoint \"$mount_point\" -nobrowse -quiet -readonly"
+        echo "[DRY-RUN] sudo ditto \"$mount_point/MarkText.app\" \"/Applications/MarkText.app\""
+        echo "[DRY-RUN] hdiutil detach \"$mount_point\" -quiet -force"
+        echo "[DRY-RUN] sudo xattr -cr \"/Applications/MarkText.app\""
+      else
+        hdiutil attach "$target_file" -mountpoint "$mount_point" -nobrowse -quiet -readonly
+
+        local source_app=""
+        if [[ -d "$mount_point/MarkText.app" ]]; then
+          source_app="$mount_point/MarkText.app"
+        else
+          local found_apps=("$mount_point"/*.app)
+          if [[ "${#found_apps[@]}" -gt 0 && -d "${found_apps[0]}" ]]; then
+            source_app="${found_apps[0]}"
+          fi
+        fi
+
+        if [[ -z "$source_app" || ! -d "$source_app" ]]; then
+          hdiutil detach "$mount_point" -quiet -force 2>/dev/null || true
+          MACOS_MOUNT_POINT=""
+          help "마운트된 DMG 내에서 'MarkText.app' 번들을 찾을 수 없습니다." "$LINENO"
+          exit 1
+        fi
+
+        echo ">> macOS 응용 프로그램(/Applications/MarkText.app)으로 배치를 시작합니다..."
+        sudo rm -rf "/Applications/MarkText.app"
+        sudo ditto "$source_app" "/Applications/MarkText.app"
+
+        hdiutil detach "$mount_point" -quiet -force 2>/dev/null || true
+        MACOS_MOUNT_POINT=""
+
+        echo ">> Gatekeeper 보안 격리 속성(com.apple.quarantine)을 해제합니다..."
+        sudo xattr -cr "/Applications/MarkText.app" || true
+      fi
+      ;;
+
+    zip)
+      local temp_unzip="/tmp/marktext_mac_unzip_$$"
+      if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] mkdir -p $temp_unzip"
+        echo "[DRY-RUN] unzip -q \"$target_file\" -d $temp_unzip"
+        echo "[DRY-RUN] sudo ditto \"$temp_unzip/MarkText.app\" \"/Applications/MarkText.app\""
+        echo "[DRY-RUN] sudo xattr -cr \"/Applications/MarkText.app\""
+        echo "[DRY-RUN] rm -rf $temp_unzip"
+      else
+        mkdir -p "$temp_unzip"
+        unzip -q "$target_file" -d "$temp_unzip"
+        local source_app=""
+        source_app="$(find "$temp_unzip" -maxdepth 2 -type d -name "*.app" | head -n 1 || true)"
+        if [[ -z "$source_app" || ! -d "$source_app" ]]; then
+          rm -rf "$temp_unzip"
+          help "압축 해제된 ZIP 내에서 'MarkText.app' 번들을 찾을 수 없습니다." "$LINENO"
+          exit 1
+        fi
+        sudo rm -rf "/Applications/MarkText.app"
+        sudo ditto "$source_app" "/Applications/MarkText.app"
+        sudo xattr -cr "/Applications/MarkText.app" || true
+        rm -rf "$temp_unzip"
+      fi
+      ;;
+
+    *)
+      help "지원하지 않는 패키지 형식입니다: $SELECTED_PKG_TYPE" "$LINENO"
+      exit 1
+      ;;
+  esac
+
+  echo ">> 패키지 설치 완료."
+  return 0
+}
+
+##
+# CLI 심볼릭 링크 및 GUI 데스크톱 환경(아이콘, .desktop 엔트리)을 구성합니다.
+#
+# @param 없음
+#
+# @return 0
+##
+configure_marktext_env() {
+  echo ">> [3/3] 시스템 CLI 링크 및 GUI 데스크톱 환경 구성 중..."
+
+  if [[ "$PLATFORM_OS" == "darwin" ]]; then
+    local macos_exec="/Applications/MarkText.app/Contents/MacOS/MarkText"
+    if [[ "$DRY_RUN" == true || -f "$macos_exec" ]]; then
+      if [[ "$DRY_RUN" == true ]]; then
+        echo "[DRY-RUN] sudo mkdir -p /usr/local/bin"
+        echo "[DRY-RUN] sudo ln -sf \"$macos_exec\" /usr/local/bin/marktext"
+      else
+        sudo mkdir -p /usr/local/bin
+        sudo ln -sf "$macos_exec" /usr/local/bin/marktext
+      fi
+    else
+      echo "경고: macOS 실행 바이너리($macos_exec)를 찾을 수 없어 CLI 심볼릭 링크 생성을 건너뜁니다." >&2
+    fi
+    echo ">> macOS 응용 프로그램 등록 및 CLI 링크(/usr/local/bin/marktext) 설정이 완료되었습니다."
+    return 0
+  fi
+
+  # Linux 네이티브 패키지(.deb / .rpm)는 패키지 매니저가 바이너리·데스크톱 엔트리를 자동 등록함
+  if [[ "$SELECTED_PKG_TYPE" == "deb" || "$SELECTED_PKG_TYPE" == "rpm" ]]; then
+    if [[ "$DRY_RUN" == true ]]; then
+      echo "[DRY-RUN] # .${SELECTED_PKG_TYPE} 패키지가 실행 파일 및 데스크톱 바로가기를 자동 등록합니다."
+      echo "[DRY-RUN] sudo update-desktop-database /usr/share/applications >/dev/null 2>&1 || true"
+    else
+      if command -v update-desktop-database >/dev/null 2>&1; then
+        sudo update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+      fi
+    fi
+    echo ">> 네이티브 패키지(.${SELECTED_PKG_TYPE}) 환경 등록이 완료되었습니다."
+    return 0
+  fi
+
+  # Linux tar.gz (/opt/marktext) 수동 환경 구성 (Arch Linux 및 범용 폴백)
+  local exec_bin="/opt/marktext/marktext"
+  local asar_file="/opt/marktext/resources/app.asar"
+  local icon_file="/opt/marktext/icon.png"
+
+  if [[ "$DRY_RUN" == true || -f "$exec_bin" ]]; then
+    if [[ "$DRY_RUN" == true ]]; then
+      echo "[DRY-RUN] sudo mkdir -p /usr/local/bin"
+      echo "[DRY-RUN] sudo ln -sf \"$exec_bin\" /usr/local/bin/marktext"
+    else
+      sudo mkdir -p /usr/local/bin
+      sudo ln -sf "$exec_bin" /usr/local/bin/marktext
+    fi
+  else
+    echo "경고: 실행 파일($exec_bin)을 찾을 수 없어 심볼릭 링크 생성을 건너뜁니다." >&2
+  fi
+
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "[DRY-RUN] # /opt/marktext 리소스 또는 app.asar에서 앱 아이콘 추출 및 등록"
+    echo "[DRY-RUN] sudo cp $icon_file /usr/share/icons/hicolor/512x512/apps/marktext.png"
+    echo "[DRY-RUN] # /usr/share/applications/marktext.desktop 생성 및 update-desktop-database 실행"
+  else
+    local existing_png=""
+    existing_png="$(find /opt/marktext -maxdepth 3 -type f -name "*logo*.png" -o -name "*marktext*.png" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$existing_png" && -f "$existing_png" ]]; then
+      sudo cp "$existing_png" "$icon_file"
+    elif [[ -f "$asar_file" ]] && command -v python3 >/dev/null 2>&1; then
+      sudo python3 - "$asar_file" "$icon_file" <<'PY' || true
+import os, struct, sys
+
+asar_path, out_path = sys.argv[1], sys.argv[2]
+if not os.path.exists(asar_path):
+    sys.exit(1)
+
+with open(asar_path, "rb") as f:
+    data = f.read()
+
+png_magic = b"\x89PNG\r\n\x1a\n"
+start = 0
+candidates = []
+
+while True:
+    pos = data.find(png_magic, start)
+    if pos == -1:
+        break
+    curr = pos + 8
+    valid = False
+    width, height = 0, 0
+    while curr + 8 <= len(data):
+        chunk_len = struct.unpack(">I", data[curr:curr+4])[0]
+        chunk_type = data[curr+4:curr+8]
+        chunk_total = 8 + chunk_len + 4
+        if curr + chunk_total > len(data):
+            break
+        if chunk_type == b"IHDR" and chunk_len >= 8:
+            width, height = struct.unpack(">II", data[curr+8:curr+16])
+        curr += chunk_total
+        if chunk_type == b"IEND":
+            valid = True
+            break
+    if valid:
+        chunk_data = data[pos:curr]
+        candidates.append((chunk_data, width, height, len(chunk_data)))
+        start = curr
+    else:
+        start = pos + 8
+
+if candidates:
+    sq = [c for c in candidates if c[1] == c[2] and c[1] >= 64]
+    best = max(sq, key=lambda c: (c[1], c[3])) if sq else max(candidates, key=lambda c: c[3])
+    with open(out_path, "wb") as f:
+        f.write(best[0])
+PY
+    fi
+
+    local icon_entry=""
+    if [[ -f "$icon_file" ]]; then
+      sudo mkdir -p /usr/share/icons/hicolor/512x512/apps
+      sudo cp "$icon_file" /usr/share/icons/hicolor/512x512/apps/marktext.png
+      icon_entry="Icon=/opt/marktext/icon.png"
+    fi
+
+    cat <<EOF | sudo tee /usr/share/applications/marktext.desktop >/dev/null
+[Desktop Entry]
+Name=MarkText
+Comment=Simple and elegant open-source Markdown editor
+Exec=/usr/local/bin/marktext %U
+${icon_entry}
+Terminal=false
+Type=Application
+MimeType=text/markdown;text/x-markdown;
+Categories=Office;Development;Utility;TextEditor;
+EOF
+    if command -v update-desktop-database >/dev/null 2>&1; then
+      sudo update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+    fi
+  fi
+
+  echo ">> 환경 설정 및 아이콘/데스크톱 엔트리 등록이 완료되었습니다."
+  return 0
+}
+
+##
+# 스크립트 실행의 메인 진입점입니다.
+#
+# @param $@ {array} 명령줄 인자 배열
+#
+# @return 0
+##
+main() {
+  detect_platform
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --version)
+        if [[ -z "${2:-}" || "$2" == --* ]]; then
+          echo "" >&2
+          echo "================================================================================" >&2
+          echo "❌ [오류] '--version' 옵션에는 버전 값을 지정해야 합니다. (예: --version 0.24, --version 0.24.0)" >&2
+          echo "   - 전체 버전 목록에서 선택하려면 '--version' 옵션 없이 실행하십시오." >&2
+          echo "================================================================================" >&2
+          exit 1
+        fi
+        VERSION_INPUT="$2"
+        shift 2
+        ;;
+      --version-matched)
+        VERSION_MATCHED=true
+        shift 1
+        ;;
+      --pre-release)
+        PRE_RELEASE=true
+        shift 1
+        ;;
+      --unlimited)
+        UNLIMITED=true
+        shift 1
+        ;;
+      --dry-run)
+        DRY_RUN=true
+        shift 1
+        ;;
+      --help)
+        help "" ""
+        exit 0
+        ;;
+      -*)
+        help "지원하지 않는 옵션입니다 (단축 옵션은 지원하지 않습니다) -> $1" "$LINENO"
+        exit 1
+        ;;
+      *)
+        help "잘못된 파라미터 형식입니다 -> $1" "$LINENO"
+        exit 1
+        ;;
+    esac
+  done
+
+  if [[ "$VERSION_MATCHED" == true && -z "$VERSION_INPUT" ]]; then
+    echo "" >&2
+    echo "================================================================================" >&2
+    echo "❌ [오류] '--version-matched' 옵션은 '--version <버전>' 옵션과 함께 사용해야 합니다." >&2
+    echo "   예: $FILENAME --version 0.24 --version-matched" >&2
+    echo "================================================================================" >&2
+    exit 1
+  fi
+
+  resolve_install_source
+
+  if [[ "$DRY_RUN" == true ]]; then
+    echo "================================================================================"
+    echo " [DRY-RUN MODE] 실제 시스템은 변경되지 않으며, 실행될 명령어만 출력됩니다."
+    echo "================================================================================"
+  fi
+
+  remove_legacy_marktext
+  install_new_marktext "$TARGET_INSTALL_FILE"
+  configure_marktext_env
+
+  echo "================================================================================"
+  echo "🎉 [SUCCESS] MarkText v${SELECTED_VERSION} 설치 및 환경 설정이 완료되었습니다."
+  echo "================================================================================"
+  return 0
+}
+
+main "$@"
+exit 0

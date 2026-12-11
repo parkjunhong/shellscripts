@@ -1,0 +1,99 @@
+.TH INSTALL-MARKTEXT 1 "2026-12-11" "install-marktext 2026.12.11.1" "User Commands"
+.SH NAME
+install\-marktext \- MarkText Markdown 에디터 크로스 플랫폼(Linux / macOS) 설치 및 업그레이드 CLI 도구
+
+.SH SYNOPSIS
+.B install\-marktext
+[\fB\-\-version\fR \fIVER\fR]
+[\fB\-\-version\-matched\fR]
+[\fB\-\-pre\-release\fR]
+[\fB\-\-unlimited\fR]
+[\fB\-\-dry\-run\fR]
+[\fB\-\-help\fR]
+
+.SH DESCRIPTION
+.B install\-marktext
+은(는) MarkText 공식 GitHub Releases(\fIhttps://github.com/marktext/marktext/releases\fR)에서
+사용 가능한 버전 목록을 동적으로 조회하고, 현재 시스템에 설치된 MarkText 버전과 비교하여
+업그레이드를 제안하는 크로스 플랫폼 Bash CLI 설치 도구입니다.
+운영체제(Linux: RHEL, Rocky Linux, Arch Linux, Ubuntu 등 / macOS) 및 CPU 아키텍처(x86_64, arm64)를
+자동 판별하여 최적의 패키지를 다운로드하고 SHA\-256 무결성 검증 후 설치합니다.
+
+.SH KEY FEATURES
+.IP \(bu 2
+\fB크로스 플랫폼 및 배포판별 최적 패키지 자동 설치\fR
+.br
+Ubuntu/Debian은 \fI.deb\fR, RHEL/Rocky Linux는 \fI.rpm\fR, Arch Linux 및 구버전 폴백은 \fI.tar.gz\fR(\fI/opt/marktext\fR, \fIchrome\-sandbox\fR 권한, 아이콘 및 데스크톱 엔트리 자동 구성), macOS(Apple Silicon/Intel)는 \fI.dmg\fR(\fI/Applications/MarkText.app\fR, Gatekeeper 격리 해제, \fI/usr/local/bin/marktext\fR 링크)를 자동으로 선택·설치합니다.
+.IP \(bu 2
+\fB설치 버전 자동 감지 및 업그레이드 권장\fR
+.br
+\fIdpkg\-query\fR, \fIrpm\fR, \fIpacman\fR, \fIapp.asar\fR, macOS \fIInfo.plist\fR를 통해 현재 설치된 버전을 자동 탐지하고 최신 릴리스와 비교하여 업그레이드 안내 배너를 출력합니다.
+.IP \(bu 2
+\fBSHA\-256 체크섬 및 포맷 무결성 검증\fR
+.br
+릴리스에 포함된 \fISHA256SUMS.txt\fR와 다운로드 파일의 SHA\-256 해시를 대조하고 패키지 포맷 무결성을 사전 검증합니다.
+.IP \(bu 2
+\fB시뮬레이션 모드 및 실시간 진행 시각화\fR
+.br
+\fB\-\-dry\-run\fR 모드로 실제 변경 없이 실행 계획을 검토할 수 있으며, 원격 조회 시 stderr TTY에 회전 스피너를 표시합니다.
+
+.SH OPTIONS
+단축 옵션(\fB\-v\fR, \fB\-h\fR 등)은 지원하지 않으며 모든 옵션은 반드시 Long Option 형식으로 지정해야 합니다.
+.TP
+.B \-\-version \fIVER\fR
+[선택] 원격 저장소에서 검색/기준으로 사용할 버전 식별자 (예: \fI0.24\fR, \fI0.24.0\fR, \fI0.24.0\-rc.3\fR).
+생략 시 설치 상태에 따라 합리적인 최신 버전 목록을 출력합니다.
+.TP
+.B \-\-version\-matched
+[선택] \fB\-\-version\fR 값과 접두사 일치(startsWith)하는 버전군만 필터링합니다. 반드시 \fB\-\-version\fR과 함께 사용해야 합니다.
+.TP
+.B \-\-pre\-release
+[선택] \fIrc\fR, \fIbeta\fR, \fIalpha\fR 등 프리릴리스 버전도 목록에 포함합니다. (기본값: 정식 릴리스만 표시)
+.TP
+.B \-\-unlimited
+[선택] 구간별 최대 5개 목록 제한을 해제하고 조건에 맞는 전체 버전 목록을 출력합니다.
+.TP
+.B \-\-dry\-run
+[선택] 실제 다운로드 및 시스템 변경 없이 실행될 명령과 설치 경로만 시뮬레이션 출력합니다.
+.TP
+.B \-\-help
+[선택] 도움말 메시지를 출력하고 종료합니다.
+
+.SH ENVIRONMENT
+.TP
+.B GITHUB_TOKEN, GH_TOKEN
+GitHub API 인증 토큰을 지정하면 비인증 요청 제한(Rate Limit)을 회피할 수 있습니다.
+.TP
+.B MARKTEXT_FORCE_OS, MARKTEXT_FORCE_DISTRO, MARKTEXT_FORCE_ARCH, MARKTEXT_FORCE_INSTALLED_VERSION
+\fB\-\-dry\-run\fR 시뮬레이션 시 타 운영체제·배포판·아키텍처·설치 버전 환경을 테스트하기 위한 오버라이드 환경변수입니다.
+
+.SH EXAMPLES
+.nf
+  # 1) 현재 설치 버전 확인 및 최신 버전 목록 대화형 선택·업그레이드
+  install\-marktext
+
+  # 2) 특정 마이너 버전군(0.24.*)만 필터링하여 조회
+  install\-marktext \-\-version 0.24 \-\-version\-matched
+
+  # 3) 프리릴리스(RC 등) 포함 전체 버전 목록 조회
+  install\-marktext \-\-pre\-release \-\-unlimited
+
+  # 4) 실제 시스템 변경 없이 설치 절차 시뮬레이션 확인
+  install\-marktext \-\-dry\-run
+.fi
+.PP
+
+.SH COMPLETION
+.B install\-marktext
+은(는) Bash 자동완성 스크립트(\fIinstall\-marktext.completion\fR)를 지원한다.
+.BR scriptctl (1)
+또는
+.BR sciectl (1)
+을 통해 설치 시 시스템 표준 completion 경로에 자동으로 등록된다.
+
+.SH SEE ALSO
+.BR scriptctl (1),
+.BR sciectl (1)
+
+.SH AUTHOR
+Written by parkjunhong77 <parkjunhong77@gmail.com>.
