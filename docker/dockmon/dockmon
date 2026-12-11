@@ -3,8 +3,8 @@
 
 # ==============================================================================
 # @author       : parkjunhong77@gmail.com
-# @title        : Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구 (dockmon)
-# @description  : 터미널 분할 환경(Terminator, tmux 등)에서 Rootful/Rootless Docker 리소스와 브릿지 RX/TX 트래픽을 실시간 감시하는 Python 3 표준 라이브러리 전용 TUI 도구
+# @title        : Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링·제어 도구 (dockmon)
+# @description  : 터미널 분할 환경(Terminator, tmux 등)에서 Rootful/Rootless Docker 리소스와 브릿지 RX/TX 트래픽을 실시간 감시·제어하는 Python 3 표준 라이브러리 전용 TUI 도구
 # @license      : Apache License 2.0
 # @since        : 2026-12-10
 # @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Linux (Rootful & Rootless Docker)
@@ -18,9 +18,12 @@ import copy
 import curses
 from dataclasses import asdict, dataclass, field
 import datetime
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -28,10 +31,10 @@ import sys
 import textwrap
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.11.1"
+SCRIPT_FILE_VERSION = "2026.12.11.2"
 DISPLAY_VERSION = "v1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
@@ -208,7 +211,6 @@ def slice_display(text: str, h_offset: int, max_width: int) -> str:
             cur_col = next_col
             continue
         if cur_col < offset < next_col:
-            # 전각 문자의 절반이 잘린 경우 공백 1칸으로 대체
             if out_w + 1 <= max_width:
                 out.append(" ")
                 out_w += 1
@@ -238,11 +240,59 @@ def format_rate(bps: float) -> str:
     return f"{val:.0f} {unit}"
 
 
-def run_cmd(cmd: Sequence[str], timeout: float = 8.0) -> subprocess.CompletedProcess:
+_SIZE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)?")
+
+
+def parse_size_to_bytes(size_str: str) -> float:
+    """'438MB', '1.2GB', '57.9kB' 같은 크기 문자열을 바이트 수치로 변환합니다."""
+    if not size_str:
+        return 0.0
+    m = _SIZE_RE.match(size_str)
+    if not m:
+        return 0.0
+    num = float(m.group(1))
+    unit = (m.group(2) or "B").upper()
+    multipliers = {
+        "B": 1.0,
+        "K": 1024.0,
+        "KB": 1024.0,
+        "KIB": 1024.0,
+        "M": 1024.0**2,
+        "MB": 1024.0**2,
+        "MIB": 1024.0**2,
+        "G": 1024.0**3,
+        "GB": 1024.0**3,
+        "GIB": 1024.0**3,
+        "T": 1024.0**4,
+        "TB": 1024.0**4,
+        "TIB": 1024.0**4,
+        "P": 1024.0**5,
+        "PB": 1024.0**5,
+        "PIB": 1024.0**5,
+    }
+    return num * multipliers.get(unit, 1.0)
+
+
+def parse_ipv4_sort_key(val: str) -> Tuple[int, str]:
+    """IPv4 또는 CIDR 문자열을 숫자 비교 가능한 정렬 키로 변환합니다."""
+    text = (val or "").strip()
+    if not text or text == "-":
+        return (2**32, text)
+    host = text.split("/", 1)[0]
+    try:
+        return (int(ipaddress.IPv4Address(host)), text)
+    except Exception:
+        return (2**32 - 1, text)
+
+
+def run_cmd(
+    cmd: Sequence[str], timeout: float = 8.0, cwd: Optional[str] = None
+) -> subprocess.CompletedProcess:
     """외부 명령어를 shell=False로 안전하게 실행합니다."""
     return subprocess.run(
         list(cmd),
         shell=False,
+        cwd=cwd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -275,6 +325,27 @@ class GeneralConfig:
 
 
 @dataclass
+class LaunchInfo:
+    mode: str = "docker"  # 'compose' | 'systemd' | 'docker'
+    compose_project: str = ""
+    compose_service: str = ""
+    compose_workdir: str = ""
+    compose_files: List[str] = field(default_factory=list)
+    systemd_unit: str = ""
+    systemd_scope: str = ""  # 'system' | 'user'
+
+    def summary(self) -> str:
+        if self.mode == "systemd" and self.systemd_unit:
+            sc = "user" if self.systemd_scope == "user" else "system"
+            return f"systemd ({self.systemd_unit}, {sc})"
+        if self.mode == "compose":
+            svc = self.compose_service or "-"
+            proj = self.compose_project or "-"
+            return f"compose ({proj}/{svc})"
+        return "docker"
+
+
+@dataclass
 class ContainerRecord:
     id_short: str
     id_full: str
@@ -289,6 +360,14 @@ class ContainerRecord:
     mounts: str
     size: str
     labels: str = ""
+    launch: LaunchInfo = field(default_factory=LaunchInfo)
+
+    @property
+    def is_running(self) -> bool:
+        st = self.state.lower()
+        if st:
+            return st in ("running", "restarting", "paused")
+        return self.status.lower().startswith("up")
 
     def get_field(self, key: str) -> str:
         mapping = {
@@ -302,6 +381,7 @@ class ContainerRecord:
             "NETWORKS": self.networks,
             "MOUNTS": self.mounts,
             "SIZE": self.size,
+            "LAUNCH": self.launch.mode,
         }
         return mapping.get(key, "")
 
@@ -314,16 +394,21 @@ class ImageRecord:
     tag: str
     created: str
     size: str
+    disk_usage: str = ""
+    extra: str = ""
     digest: str = ""
     containers: str = ""
 
     def get_field(self, key: str) -> str:
+        du = self.disk_usage or self.size
         mapping = {
             "REPOSITORY": self.repository,
             "TAG": self.tag,
             "ID": self.id_short,
             "CREATED": self.created,
-            "SIZE": self.size,
+            "DISK_USAGE": du,
+            "SIZE": du,
+            "EXTRA": self.extra,
         }
         return mapping.get(key, "")
 
@@ -354,6 +439,23 @@ class BridgeNetworkRecord:
     tx_total: int = 0
     containers: List[BridgeContainerEndpoint] = field(default_factory=list)
 
+    def get_field(self, key: str) -> str:
+        iface = self.bridge_dev if self.name == "bridge" else self.name
+        ipv4 = self.gateway if self.gateway and self.gateway != "-" else self.subnet
+        mapping = {
+            "INTERFACE": iface,
+            "IPV4": ipv4,
+            "RX_TX": f"↓ {format_rate(self.rx_bps)}  ↑ {format_rate(self.tx_bps)}",
+            "SUBNET": self.subnet,
+            "BRIDGE_DEV": self.bridge_dev,
+            "CONTAINERS": str(len(self.containers)),
+            "ID": self.id_short,
+            "DRIVER": self.driver,
+            "SCOPE": self.scope,
+            "TOTAL_TRAFFIC": f"↓ {format_rate(self.rx_total)}  ↑ {format_rate(self.tx_total)}",
+        }
+        return mapping.get(key, "")
+
 
 @dataclass
 class MonitorSnapshot:
@@ -383,14 +485,29 @@ DEFAULT_CONTAINER_COLUMNS: List[ColumnSpec] = [
     ColumnSpec("NETWORKS", "NETWORKS", False, 8, 15, 1.2),
     ColumnSpec("MOUNTS", "MOUNTS", False, 9, 16, 1.5),
     ColumnSpec("SIZE", "SIZE", False, 10, 12, 0.8),
+    ColumnSpec("LAUNCH", "LAUNCH", False, 11, 10, 0.7),
 ]
 
 DEFAULT_IMAGE_COLUMNS: List[ColumnSpec] = [
-    ColumnSpec("REPOSITORY", "REPOSITORY", True, 1, 24, 3.0),
+    ColumnSpec("REPOSITORY", "REPOSITORY", True, 1, 22, 3.0),
     ColumnSpec("TAG", "TAG", True, 2, 12, 1.0),
     ColumnSpec("ID", "IMAGE ID", True, 3, 12, 0.5),
-    ColumnSpec("CREATED", "CREATED", True, 4, 15, 1.0),
-    ColumnSpec("SIZE", "SIZE", True, 5, 10, 0.5),
+    ColumnSpec("CREATED", "CREATED", True, 4, 14, 1.0),
+    ColumnSpec("DISK_USAGE", "DISK USAGE", True, 5, 11, 0.7),
+    ColumnSpec("EXTRA", "EXTRA", True, 6, 6, 0.3),
+]
+
+DEFAULT_BRIDGE_COLUMNS: List[ColumnSpec] = [
+    ColumnSpec("INTERFACE", "INTERFACE", True, 1, 14, 2.0),
+    ColumnSpec("IPV4", "IPv4", True, 2, 13, 1.2),
+    ColumnSpec("RX_TX", "RX / TX", True, 3, 20, 1.8),
+    ColumnSpec("SUBNET", "SUBNET", False, 4, 16, 1.5),
+    ColumnSpec("BRIDGE_DEV", "BRIDGE DEV", False, 5, 14, 1.4),
+    ColumnSpec("CONTAINERS", "CONTAINERS", False, 6, 10, 0.6),
+    ColumnSpec("ID", "NETWORK ID", False, 7, 12, 0.6),
+    ColumnSpec("DRIVER", "DRIVER", False, 8, 8, 0.6),
+    ColumnSpec("SCOPE", "SCOPE", False, 9, 8, 0.6),
+    ColumnSpec("TOTAL_TRAFFIC", "TOTAL RX/TX", False, 10, 20, 1.6),
 ]
 
 
@@ -402,7 +519,7 @@ def resolve_default_config_path() -> Path:
 
 
 class ColumnManager:
-    """컨테이너·이미지 테이블 컬럼 구성 및 일반 설정을 로드/저장합니다."""
+    """컨테이너·이미지·브릿지 테이블 컬럼 구성 및 일반 설정을 로드/저장합니다."""
 
     def __init__(self, config_path: Optional[Path] = None) -> None:
         self.config_path = config_path or resolve_default_config_path()
@@ -410,21 +527,27 @@ class ColumnManager:
         self.tables: Dict[str, List[ColumnSpec]] = {
             "containers": copy.deepcopy(DEFAULT_CONTAINER_COLUMNS),
             "images": copy.deepcopy(DEFAULT_IMAGE_COLUMNS),
+            "bridges": copy.deepcopy(DEFAULT_BRIDGE_COLUMNS),
         }
         self.load()
 
     def _merge_columns(
-        self, raw_list: Any, defaults: List[ColumnSpec]
+        self,
+        raw_list: Any,
+        defaults: List[ColumnSpec],
+        key_aliases: Optional[Dict[str, str]] = None,
     ) -> List[ColumnSpec]:
         if not isinstance(raw_list, list):
             return copy.deepcopy(defaults)
         default_map = {c.key: c for c in defaults}
+        aliases = key_aliases or {}
         parsed: Dict[str, ColumnSpec] = {}
         for idx, item in enumerate(raw_list, start=1):
             if not isinstance(item, dict):
                 continue
-            key = str(item.get("key", "")).upper().strip()
-            if key not in default_map:
+            raw_key = str(item.get("key", "")).upper().strip()
+            key = aliases.get(raw_key, raw_key)
+            if key not in default_map or key in parsed:
                 continue
             base = default_map[key]
             try:
@@ -439,16 +562,17 @@ class ColumnManager:
                 weight = max(0.1, float(item.get("weight", base.weight)))
             except (TypeError, ValueError):
                 weight = base.weight
+            # 구버전 별칭 마이그레이션 시 최신 표준 라벨 적용
+            label = base.label if raw_key in aliases else str(item.get("label", base.label))
             parsed[key] = ColumnSpec(
                 key=key,
-                label=str(item.get("label", base.label)),
+                label=label,
                 visible=bool(item.get("visible", base.visible)),
                 order=order,
                 min_width=min_w,
                 weight=weight,
             )
 
-        # 누락된 기본 컬럼 보완
         max_order = max((c.order for c in parsed.values()), default=0)
         for base in defaults:
             if base.key not in parsed:
@@ -517,7 +641,14 @@ class ColumnManager:
             i_raw = tables.get("images", {})
             if isinstance(i_raw, dict):
                 self.tables["images"] = self._merge_columns(
-                    i_raw.get("columns"), DEFAULT_IMAGE_COLUMNS
+                    i_raw.get("columns"),
+                    DEFAULT_IMAGE_COLUMNS,
+                    key_aliases={"SIZE": "DISK_USAGE"},
+                )
+            b_raw = tables.get("bridges", {})
+            if isinstance(b_raw, dict):
+                self.tables["bridges"] = self._merge_columns(
+                    b_raw.get("columns"), DEFAULT_BRIDGE_COLUMNS
                 )
 
     def save(self) -> Tuple[bool, str]:
@@ -530,6 +661,9 @@ class ColumnManager:
                 },
                 "images": {
                     "columns": [asdict(c) for c in self.tables["images"]]
+                },
+                "bridges": {
+                    "columns": [asdict(c) for c in self.tables["bridges"]]
                 },
             },
         }
@@ -563,36 +697,51 @@ class ColumnManager:
         self._normalize_orders(cloned)
         self.tables[table_name] = cloned
 
+    def get_defaults(self, table_name: str) -> List[ColumnSpec]:
+        if table_name == "containers":
+            return copy.deepcopy(DEFAULT_CONTAINER_COLUMNS)
+        if table_name == "images":
+            return copy.deepcopy(DEFAULT_IMAGE_COLUMNS)
+        return copy.deepcopy(DEFAULT_BRIDGE_COLUMNS)
+
     def reset_table(self, table_name: str) -> List[ColumnSpec]:
-        defaults = (
-            DEFAULT_CONTAINER_COLUMNS
-            if table_name == "containers"
-            else DEFAULT_IMAGE_COLUMNS
-        )
-        self.tables[table_name] = copy.deepcopy(defaults)
+        self.tables[table_name] = self.get_defaults(table_name)
         return self.get_all_columns(table_name)
 
 
 # ==============================================================================
-# [Core: Rootful / Rootless Environment Detector]
+# [Core: Rootful / Rootless Environment Detector & NetNS Traffic Monitor]
 # ==============================================================================
 
-def find_rootlesskit_pid() -> Optional[int]:
-    """현재 사용자의 rootlesskit 프로세스 PID(자식 네트워크 네임스페이스 기준)를 탐색합니다."""
+def find_rootless_netns_pids() -> List[int]:
+    """Rootless Docker의 child 네트워크 네임스페이스 후보 PID 목록을 우선순위순으로 반환합니다."""
     uid = os.getuid()
-    # 1) pgrep 우선 시도
-    if shutil.which("pgrep"):
-        try:
-            res = run_cmd(["pgrep", "-u", str(uid), "-f", "rootlesskit"], timeout=3.0)
-            if res.returncode == 0 and res.stdout.strip():
-                pids = [int(p) for p in res.stdout.splitlines() if p.strip().isdigit()]
-                if pids:
-                    return max(pids)
-        except Exception:
-            pass
+    candidates: List[int] = []
+    seen: Set[int] = set()
 
-    # 2) /proc 스캔 폴백
-    found: List[int] = []
+    def add_pid(pid: int) -> None:
+        if pid > 0 and pid not in seen:
+            seen.add(pid)
+            candidates.append(pid)
+
+    # 1순위: rootlesskit 공식 child_pid 상태 파일
+    xdg_runtime = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    pid_files = []
+    if xdg_runtime:
+        pid_files.append(Path(xdg_runtime) / "dockerd-rootless" / "child_pid")
+    pid_files.append(Path(f"/run/user/{uid}/dockerd-rootless/child_pid"))
+    for pfile in pid_files:
+        try:
+            if pfile.is_file():
+                raw = pfile.read_text(encoding="utf-8").strip()
+                if raw.isdigit():
+                    add_pid(int(raw))
+        except Exception:
+            continue
+
+    # 2순위 & 3순위: /proc 스캔 (현재 UID 소유의 dockerd 최우선, 그다음 docker-proxy 제외한 rootlesskit)
+    dockerd_pids: List[int] = []
+    rk_pids: List[int] = []
     proc_root = Path("/proc")
     if proc_root.is_dir():
         for entry in proc_root.iterdir():
@@ -601,12 +750,28 @@ def find_rootlesskit_pid() -> Optional[int]:
             try:
                 if entry.stat().st_uid != uid:
                     continue
+                comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
                 cmdline = (entry / "cmdline").read_bytes().decode("utf-8", errors="ignore")
-                if "rootlesskit" in cmdline:
-                    found.append(int(entry.name))
+                pid_val = int(entry.name)
+                if comm == "dockerd" or "dockerd-rootless" in cmdline:
+                    dockerd_pids.append(pid_val)
+                elif "rootlesskit" in cmdline and "rootlesskit-docker-proxy" not in cmdline:
+                    rk_pids.append(pid_val)
             except Exception:
                 continue
-    return max(found) if found else None
+
+    for pid_val in sorted(dockerd_pids, reverse=True):
+        add_pid(pid_val)
+    for pid_val in sorted(rk_pids, reverse=True):
+        add_pid(pid_val)
+
+    return candidates
+
+
+def find_rootlesskit_pid() -> Optional[int]:
+    """하위 호환용: 최우선 Rootless child 네임스페이스 PID를 반환합니다."""
+    pids = find_rootless_netns_pids()
+    return pids[0] if pids else None
 
 
 class DockerEnvDetector:
@@ -633,9 +798,8 @@ class DockerEnvDetector:
                     ["docker", "info", "--format", "{{.SecurityOptions}}"],
                     timeout=5.0,
                 )
-                if res.returncode == 0:
-                    if "rootless" in res.stdout.lower():
-                        is_rootless = True
+                if res.returncode == 0 and "rootless" in res.stdout.lower():
+                    is_rootless = True
             except Exception as exc:
                 if self.verbose:
                     print(f"[DEBUG] docker info 감지 실패: {exc}", file=sys.stderr)
@@ -645,10 +809,6 @@ class DockerEnvDetector:
         self.rootlesskit_pid = find_rootlesskit_pid() if is_rootless else None
         return self.is_rootless, self.rootlesskit_pid, self.mode_label
 
-
-# ==============================================================================
-# [Core: Bridge Network RX/TX Traffic Monitor]
-# ==============================================================================
 
 def parse_proc_net_dev(raw_content: str) -> Dict[str, Tuple[int, int]]:
     """/proc/net/dev 원시 텍스트에서 인터페이스별 (rx_bytes, tx_bytes)를 파싱합니다."""
@@ -660,7 +820,6 @@ def parse_proc_net_dev(raw_content: str) -> Dict[str, Tuple[int, int]]:
         iface, data = line.split(":", 1)
         iface = iface.strip()
         fields = data.split()
-        # fields[0]: Receive bytes, fields[8]: Transmit bytes
         if len(fields) >= 9:
             try:
                 stats[iface] = (int(fields[0]), int(fields[8]))
@@ -669,41 +828,85 @@ def parse_proc_net_dev(raw_content: str) -> Dict[str, Tuple[int, int]]:
     return stats
 
 
+def _read_proc_net_dev_for_pid(pid: int) -> Dict[str, Tuple[int, int]]:
+    """특정 PID의 네트워크 네임스페이스 /proc/net/dev를 직접 읽기 우선 + nsenter 폴백으로 조회합니다."""
+    # 1) /proc/<pid>/net/dev 직접 읽기 (nsenter 포크 및 AppArmor userns 제약 회피)
+    proc_path = Path(f"/proc/{pid}/net/dev")
+    try:
+        raw = proc_path.read_text(encoding="utf-8")
+        stats = parse_proc_net_dev(raw)
+        if stats:
+            return stats
+    except Exception:
+        pass
+
+    # 2) nsenter 폴백 (환경별 옵션 변형 순차 시도)
+    if shutil.which("nsenter"):
+        ns_cmds = [
+            ["nsenter", "-U", "--preserve-credentials", "-n", "-t", str(pid), "cat", "/proc/net/dev"],
+            ["nsenter", "-U", "-n", "-t", str(pid), "cat", "/proc/net/dev"],
+        ]
+        for cmd in ns_cmds:
+            try:
+                res = run_cmd(cmd, timeout=3.0)
+                if res.returncode == 0 and res.stdout:
+                    stats = parse_proc_net_dev(res.stdout)
+                    if stats:
+                        return stats
+            except Exception:
+                continue
+    return {}
+
+
+def _matches_bridge_namespace(
+    stats: Dict[str, Tuple[int, int]], expected_devs: Sequence[str] = ()
+) -> bool:
+    if not stats:
+        return False
+    if expected_devs:
+        return any(dev in stats for dev in expected_devs)
+    return ("docker0" in stats) or any(k.startswith("br-") for k in stats)
+
+
 def read_net_dev_stats(
-    is_rootless: bool, rk_pid: Optional[int]
-) -> Dict[str, Tuple[int, int]]:
-    """현재 환경(Rootful/Rootless)에 맞게 /proc/net/dev 통계를 수집합니다."""
-    raw_content = ""
+    is_rootless: bool,
+    rk_pid: Optional[int],
+    expected_devs: Sequence[str] = (),
+) -> Tuple[Dict[str, Tuple[int, int]], Optional[int]]:
+    """환경(Rootful/Rootless)에 맞는 /proc/net/dev 통계와 확정된 네임스페이스 PID를 반환합니다."""
     if not is_rootless:
         try:
-            with open("/proc/net/dev", "r", encoding="utf-8") as fh:
-                raw_content = fh.read()
+            raw = Path("/proc/net/dev").read_text(encoding="utf-8")
+            return parse_proc_net_dev(raw), None
         except Exception:
-            return {}
-    else:
-        if not rk_pid:
-            return {}
-        if not shutil.which("nsenter"):
-            return {}
-        cmd = [
-            "nsenter",
-            "-U",
-            "--preserve-credentials",
-            "-n",
-            "-t",
-            str(rk_pid),
-            "cat",
-            "/proc/net/dev",
-        ]
-        try:
-            res = run_cmd(cmd, timeout=4.0)
-            if res.returncode != 0:
-                return {}
-            raw_content = res.stdout
-        except Exception:
-            return {}
+            return {}, None
 
-    return parse_proc_net_dev(raw_content)
+    # Rootless: 캐시된 PID 우선 시도 후, 브릿지가 보이지 않으면 후보 PID 전체 검증
+    tried: Set[int] = set()
+    fallback_stats: Dict[str, Tuple[int, int]] = {}
+    fallback_pid: Optional[int] = rk_pid
+
+    if rk_pid:
+        tried.add(rk_pid)
+        stats = _read_proc_net_dev_for_pid(rk_pid)
+        if _matches_bridge_namespace(stats, expected_devs):
+            return stats, rk_pid
+        if stats:
+            fallback_stats = stats
+            fallback_pid = rk_pid
+
+    for cand_pid in find_rootless_netns_pids():
+        if cand_pid in tried:
+            continue
+        tried.add(cand_pid)
+        stats = _read_proc_net_dev_for_pid(cand_pid)
+        if _matches_bridge_namespace(stats, expected_devs):
+            return stats, cand_pid
+        if stats and not fallback_stats:
+            fallback_stats = stats
+            fallback_pid = cand_pid
+
+    return fallback_stats, fallback_pid
 
 
 class BridgeTrafficMonitor:
@@ -722,21 +925,26 @@ class BridgeTrafficMonitor:
             self.is_rootless = is_rootless
             self.prev_stats.clear()
             self.prev_time = 0.0
-        self.rk_pid = rk_pid if is_rootless else None
+            self.rk_pid = rk_pid if is_rootless else None
+        elif is_rootless and self.rk_pid is None and rk_pid is not None:
+            self.rk_pid = rk_pid
 
     def sample(
-        self, now: Optional[float] = None, raw_stats: Optional[Dict[str, Tuple[int, int]]] = None
+        self,
+        now: Optional[float] = None,
+        raw_stats: Optional[Dict[str, Tuple[int, int]]] = None,
+        expected_devs: Sequence[str] = (),
     ) -> Tuple[Dict[str, Tuple[float, float]], Dict[str, Tuple[int, int]]]:
         """이전 샘플링 대비 초당 (rx_bps, tx_bps)와 누적 (rx_bytes, tx_bytes)를 반환합니다."""
         ts = time.monotonic() if now is None else now
         if raw_stats is not None:
             curr_stats = raw_stats
         else:
-            curr_stats = read_net_dev_stats(self.is_rootless, self.rk_pid)
-            # rootlesskit 재시작 등으로 PID가 변경된 경우 1회 재탐색
-            if self.is_rootless and not curr_stats:
-                self.rk_pid = find_rootlesskit_pid()
-                curr_stats = read_net_dev_stats(self.is_rootless, self.rk_pid)
+            curr_stats, resolved_pid = read_net_dev_stats(
+                self.is_rootless, self.rk_pid, expected_devs=expected_devs
+            )
+            if self.is_rootless and resolved_pid is not None:
+                self.rk_pid = resolved_pid
 
         rates: Dict[str, Tuple[float, float]] = {}
         dt = ts - self.prev_time if self.prev_time > 0.0 else 0.0
@@ -757,6 +965,406 @@ class BridgeTrafficMonitor:
         self.prev_stats = curr_stats
         self.prev_time = ts
         return rates, curr_stats
+
+
+# ==============================================================================
+# [Core: Launch Mode Detection (Compose / Systemd / Docker) & Actions]
+# ==============================================================================
+
+_LABEL_KEY_RE = re.compile(r"(?:^|,)([A-Za-z0-9._/-]+)=")
+
+
+def parse_docker_labels(raw: str) -> Dict[str, str]:
+    """docker ls JSON의 Labels 문자열('k1=v1,k2=v2')을 딕셔너리로 안전 파싱합니다."""
+    if not raw:
+        return {}
+    matches = list(_LABEL_KEY_RE.finditer(raw))
+    result: Dict[str, str] = {}
+    for idx, m in enumerate(matches):
+        key = m.group(1)
+        val_start = m.end()
+        val_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw)
+        result[key] = raw[val_start:val_end]
+    return result
+
+
+@dataclass
+class SystemdUnitMeta:
+    unit_name: str
+    scope: str  # 'system' | 'user'
+    working_dir: str
+    exec_start: str
+
+
+class SystemdUnitIndex:
+    """로컬 system/user systemd 서비스 유닛 파일을 주기적으로 색인해 Docker 컨테이너와 매칭합니다."""
+
+    def __init__(self, ttl_sec: float = 30.0) -> None:
+        self.ttl_sec = ttl_sec
+        self._last_scan: float = 0.0
+        self._units: List[SystemdUnitMeta] = []
+
+    def _scan_dir(self, directory: Path, scope: str) -> List[SystemdUnitMeta]:
+        found: List[SystemdUnitMeta] = []
+        if not directory.is_dir():
+            return found
+        try:
+            for entry in directory.iterdir():
+                if not entry.name.endswith(".service") or not entry.is_file():
+                    continue
+                try:
+                    text = entry.read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    continue
+                if "docker" not in text.lower() and "compose" not in text.lower():
+                    continue
+                workdir = ""
+                exec_starts: List[str] = []
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("#") or "=" not in stripped:
+                        continue
+                    k, v = stripped.split("=", 1)
+                    k = k.strip()
+                    v = v.strip()
+                    if k == "WorkingDirectory":
+                        workdir = v
+                    elif k == "ExecStart":
+                        exec_starts.append(v)
+                found.append(
+                    SystemdUnitMeta(
+                        unit_name=entry.name,
+                        scope=scope,
+                        working_dir=workdir,
+                        exec_start=" ; ".join(exec_starts),
+                    )
+                )
+        except Exception:
+            pass
+        return found
+
+    def refresh_if_needed(self) -> None:
+        now = time.monotonic()
+        if self._units and (now - self._last_scan) < self.ttl_sec:
+            return
+        units: List[SystemdUnitMeta] = []
+        units.extend(self._scan_dir(Path.home() / ".config" / "systemd" / "user", "user"))
+        units.extend(self._scan_dir(Path("/etc/systemd/system"), "system"))
+        self._units = units
+        self._last_scan = now
+
+    def match(
+        self,
+        container_name: str,
+        compose_workdir: str,
+        compose_files: Sequence[str],
+        compose_project: str,
+        prefer_user: bool = False,
+    ) -> Optional[SystemdUnitMeta]:
+        self.refresh_if_needed()
+        ordered = sorted(
+            self._units,
+            key=lambda u: 0 if (u.scope == ("user" if prefer_user else "system")) else 1,
+        )
+        norm_wd = compose_workdir.rstrip("/") if compose_workdir else ""
+        for u in ordered:
+            u_wd = u.working_dir.rstrip("/") if u.working_dir else ""
+            if norm_wd and u_wd and u_wd == norm_wd:
+                return u
+            for cf in compose_files:
+                if cf and cf in u.exec_start:
+                    return u
+            if compose_project and f"-p {compose_project}" in u.exec_start:
+                return u
+            if container_name and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(container_name)}(?![A-Za-z0-9_.-])", u.exec_start):
+                return u
+        return None
+
+
+def detect_container_launch_info(
+    container_name: str,
+    labels_raw: str,
+    systemd_index: Optional[SystemdUnitIndex] = None,
+    is_rootless: bool = False,
+) -> LaunchInfo:
+    """컨테이너 라벨 및 systemd 유닛 색인으로 실행 방식(systemd/compose/docker)을 판별합니다."""
+    labels = parse_docker_labels(labels_raw)
+    proj = labels.get("com.docker.compose.project", "").strip()
+    svc = labels.get("com.docker.compose.service", "").strip()
+    workdir = labels.get("com.docker.compose.project.working_dir", "").strip()
+    cfg_raw = labels.get("com.docker.compose.project.config_files", "").strip()
+    cfg_files = [p.strip() for p in cfg_raw.split(",") if p.strip()] if cfg_raw else []
+
+    if systemd_index is not None:
+        unit = systemd_index.match(
+            container_name=container_name,
+            compose_workdir=workdir,
+            compose_files=cfg_files,
+            compose_project=proj,
+            prefer_user=is_rootless,
+        )
+        if unit is not None:
+            return LaunchInfo(
+                mode="systemd",
+                compose_project=proj,
+                compose_service=svc,
+                compose_workdir=workdir,
+                compose_files=cfg_files,
+                systemd_unit=unit.unit_name,
+                systemd_scope=unit.scope,
+            )
+
+    if proj or svc or cfg_files:
+        return LaunchInfo(
+            mode="compose",
+            compose_project=proj,
+            compose_service=svc,
+            compose_workdir=workdir,
+            compose_files=cfg_files,
+        )
+
+    return LaunchInfo(mode="docker")
+
+
+def build_container_action_command(
+    rec: ContainerRecord, action: str
+) -> Tuple[Optional[List[str]], Optional[str], bool, str]:
+    """컨테이너 제어 명령어(cmd, cwd, needs_sudo, 안내/오류 메시지)를 생성합니다."""
+    launch = rec.launch
+    action = action.lower().strip()
+
+    if action == "start":
+        if rec.is_running:
+            return None, None, False, "이미 실행 중인 컨테이너입니다."
+        if launch.mode == "systemd" and launch.systemd_unit:
+            if launch.systemd_scope == "user":
+                return ["systemctl", "--user", "start", launch.systemd_unit], None, False, ""
+            return ["systemctl", "start", launch.systemd_unit], None, (os.geteuid() != 0), ""
+        if launch.mode == "compose":
+            cmd = ["docker", "compose"]
+            for cf in launch.compose_files:
+                cmd.extend(["-f", cf])
+            if launch.compose_project:
+                cmd.extend(["-p", launch.compose_project])
+            cmd.append("start")
+            if launch.compose_service:
+                cmd.append(launch.compose_service)
+            cwd = launch.compose_workdir if (launch.compose_workdir and Path(launch.compose_workdir).is_dir()) else None
+            return cmd, cwd, False, ""
+        return ["docker", "start", rec.names], None, False, ""
+
+    if action == "stop":
+        if not rec.is_running:
+            return None, None, False, "이미 중지된 컨테이너입니다."
+        if launch.mode == "systemd" and launch.systemd_unit:
+            if launch.systemd_scope == "user":
+                return ["systemctl", "--user", "stop", launch.systemd_unit], None, False, ""
+            return ["systemctl", "stop", launch.systemd_unit], None, (os.geteuid() != 0), ""
+        if launch.mode == "compose":
+            cmd = ["docker", "compose"]
+            for cf in launch.compose_files:
+                cmd.extend(["-f", cf])
+            if launch.compose_project:
+                cmd.extend(["-p", launch.compose_project])
+            cmd.append("stop")
+            if launch.compose_service:
+                cmd.append(launch.compose_service)
+            cwd = launch.compose_workdir if (launch.compose_workdir and Path(launch.compose_workdir).is_dir()) else None
+            return cmd, cwd, False, ""
+        return ["docker", "stop", rec.names], None, False, ""
+
+    if action == "down":
+        if launch.mode != "compose":
+            return (
+                None,
+                None,
+                False,
+                f"'{launch.mode}' 실행 방식은 Down을 지원하지 않습니다 (docker compose 전용).",
+            )
+        cmd = ["docker", "compose"]
+        for cf in launch.compose_files:
+            cmd.extend(["-f", cf])
+        if launch.compose_project:
+            cmd.extend(["-p", launch.compose_project])
+        cmd.append("down")
+        cwd = launch.compose_workdir if (launch.compose_workdir and Path(launch.compose_workdir).is_dir()) else None
+        return cmd, cwd, False, ""
+
+    return None, None, False, f"알 수 없는 제어 동작입니다: {action}"
+
+
+# ==============================================================================
+# [Core: Bridge Validation & CRUD Helpers]
+# ==============================================================================
+
+_NET_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_BRIDGE_DEV_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$")
+
+
+def collect_system_route_subnets(
+    is_rootless: bool = False, rk_pid: Optional[int] = None
+) -> List[Tuple[str, ipaddress.IPv4Network]]:
+    """현재 시스템(또는 Rootless 네임스페이스)의 활성 IPv4 라우팅 대역을 수집합니다."""
+    routes: List[Tuple[str, ipaddress.IPv4Network]] = []
+    if not shutil.which("ip"):
+        return routes
+    cmd: List[str] = ["ip", "-4", "route", "show"]
+    if is_rootless and rk_pid and shutil.which("nsenter"):
+        cmd = ["nsenter", "-U", "--preserve-credentials", "-n", "-t", str(rk_pid), "ip", "-4", "route", "show"]
+    try:
+        res = run_cmd(cmd, timeout=3.0)
+        if res.returncode != 0:
+            return routes
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if not parts or parts[0] in ("default", "0.0.0.0/0"):
+                continue
+            target = parts[0]
+            dev = ""
+            if "dev" in parts:
+                di = parts.index("dev")
+                if di + 1 < len(parts):
+                    dev = parts[di + 1]
+            if "/" not in target:
+                target = f"{target}/32"
+            try:
+                net = ipaddress.IPv4Network(target, strict=False)
+                routes.append((dev, net))
+            except ValueError:
+                continue
+    except Exception:
+        pass
+    return routes
+
+
+def validate_bridge_form(
+    name: str,
+    bridge_dev: str,
+    subnet_str: str,
+    gateway_str: str,
+    existing_networks: Sequence[BridgeNetworkRecord],
+    host_routes: Sequence[Tuple[str, ipaddress.IPv4Network]] = (),
+    exclude_net_id: str = "",
+) -> List[str]:
+    """브릿지 생성/수정 입력값(이름, 디바이스명, Subnet CIDR, Gateway, 중첩 충돌)을 종합 검증합니다."""
+    errors: List[str] = []
+    name = name.strip()
+    bridge_dev = bridge_dev.strip()
+    subnet_str = subnet_str.strip()
+    gateway_str = gateway_str.strip()
+
+    # 1. Network Name 검증
+    if not name:
+        errors.append("Network Name을 입력해야 합니다.")
+    elif name == "bridge":
+        errors.append("'bridge'는 Docker 기본 예약 네트워크 이름입니다.")
+    elif not _NET_NAME_RE.match(name):
+        errors.append("Network Name은 영문/숫자로 시작하며 영문·숫자·_·-·. 만 허용됩니다.")
+    else:
+        for net in existing_networks:
+            if net.net_id != exclude_net_id and net.name == name:
+                errors.append(f"이미 존재하는 네트워크 이름입니다: {name}")
+                break
+
+    # 2. Bridge Device 검증 (선택)
+    if bridge_dev:
+        if len(bridge_dev) > 15:
+            errors.append("Bridge Device 이름은 Linux IFNAMSIZ(최대 15자)를 초과할 수 없습니다.")
+        elif not _BRIDGE_DEV_RE.match(bridge_dev):
+            errors.append("Bridge Device는 영문/숫자로 시작하며 영문·숫자·_·-·. 만 허용됩니다.")
+        else:
+            for net in existing_networks:
+                if net.net_id != exclude_net_id and net.bridge_dev == bridge_dev:
+                    errors.append(f"이미 사용 중인 Bridge Device 이름입니다: {bridge_dev}")
+                    break
+
+    # 자기 자신의 기존 브릿지 디바이스명(수정 시 라우팅 충돌 검사 제외용)
+    self_devs: Set[str] = set()
+    self_subnets: Set[str] = set()
+    for net in existing_networks:
+        if exclude_net_id and net.net_id == exclude_net_id:
+            if net.bridge_dev:
+                self_devs.add(net.bridge_dev)
+            if net.subnet:
+                self_subnets.add(net.subnet)
+
+    # 3. Subnet (CIDR) 검증
+    parsed_subnet: Optional[ipaddress.IPv4Network] = None
+    if not subnet_str:
+        errors.append("Subnet(CIDR)을 입력해야 합니다 (예: 172.31.255.0/24).")
+    elif "/" not in subnet_str:
+        errors.append("Subnet은 프리픽스를 포함한 CIDR 형식이어야 합니다 (예: 172.31.255.0/24).")
+    else:
+        try:
+            parsed_subnet = ipaddress.IPv4Network(subnet_str, strict=True)
+            if parsed_subnet.prefixlen < 8 or parsed_subnet.prefixlen > 30:
+                errors.append("Subnet 프리픽스는 /8 ~ /30 범위여야 합니다.")
+        except ValueError as exc:
+            errors.append(f"유효하지 않은 Subnet CIDR입니다 ({exc}).")
+
+    # 4. Gateway (IPv4) 검증
+    parsed_gw: Optional[ipaddress.IPv4Address] = None
+    if not gateway_str:
+        errors.append("Gateway IPv4 주소를 입력해야 합니다 (예: 172.31.255.1).")
+    else:
+        try:
+            parsed_gw = ipaddress.IPv4Address(gateway_str)
+        except ValueError:
+            errors.append(f"유효하지 않은 Gateway IPv4 주소입니다: {gateway_str}")
+
+    if parsed_subnet is not None and parsed_gw is not None:
+        if parsed_gw not in parsed_subnet:
+            errors.append(f"Gateway({parsed_gw})가 Subnet({parsed_subnet}) 범위에 속하지 않습니다.")
+        elif parsed_gw == parsed_subnet.network_address:
+            errors.append(f"Gateway는 네트워크 주소({parsed_subnet.network_address})일 수 없습니다.")
+        elif parsed_gw == parsed_subnet.broadcast_address:
+            errors.append(f"Gateway는 브로드캐스트 주소({parsed_subnet.broadcast_address})일 수 없습니다.")
+
+    # 5. Subnet 대역 중첩(Overlap) 충돌 검증 (기존 Docker 네트워크 + 시스템 라우팅 테이블)
+    if parsed_subnet is not None:
+        for net in existing_networks:
+            if net.net_id == exclude_net_id or not net.subnet or net.subnet == "-":
+                continue
+            try:
+                other = ipaddress.IPv4Network(net.subnet, strict=False)
+                if parsed_subnet.overlaps(other):
+                    errors.append(
+                        f"Subnet({parsed_subnet})이 기존 Docker 네트워크 '{net.name}'({other})와 충돌합니다."
+                    )
+                    break
+            except ValueError:
+                continue
+
+        for dev, rnet in host_routes:
+            if dev in self_devs or str(rnet) in self_subnets:
+                continue
+            if parsed_subnet.overlaps(rnet):
+                errors.append(
+                    f"Subnet({parsed_subnet})이 시스템 라우팅 대역({rnet}, dev={dev or '-'})과 충돌합니다."
+                )
+                break
+
+    return errors
+
+
+def build_bridge_create_cmd(
+    name: str, bridge_dev: str, subnet_str: str, gateway_str: str
+) -> List[str]:
+    cmd = [
+        "docker",
+        "network",
+        "create",
+        "--driver",
+        "bridge",
+        "--subnet",
+        subnet_str.strip(),
+        "--gateway",
+        gateway_str.strip(),
+    ]
+    if bridge_dev.strip():
+        cmd.extend(["-o", f"com.docker.network.bridge.name={bridge_dev.strip()}"])
+    cmd.append(name.strip())
+    return cmd
 
 
 # ==============================================================================
@@ -790,6 +1398,36 @@ def resolve_bridge_device_name(
     return f"br-{net_id[:12]}"
 
 
+def compute_image_in_use_flag(
+    containers_field: str,
+    repository: str,
+    tag: str,
+    id_short: str,
+    id_full: str,
+    used_refs: Set[str],
+) -> str:
+    """docker image ls의 Containers 수치 및 실행/정지 컨테이너 참조를 교차 검증해 'U'를 판별합니다."""
+    cf = (containers_field or "").strip()
+    if cf.isdigit() and int(cf) > 0:
+        return "U"
+    clean_full = id_full[7:] if id_full.startswith("sha256:") else id_full
+    candidates = {id_short, id_full, clean_full}
+    if repository and repository != "<none>":
+        if tag and tag != "<none>":
+            candidates.add(f"{repository}:{tag}")
+            if tag == "latest":
+                candidates.add(repository)
+        else:
+            candidates.add(repository)
+    for ref in used_refs:
+        if not ref:
+            continue
+        ref_clean = ref[7:] if ref.startswith("sha256:") else ref
+        if ref in candidates or ref_clean in candidates or (id_short and ref_clean.startswith(id_short)):
+            return "U"
+    return ""
+
+
 class DockerCollector:
     """docker CLI JSON 출력 및 브릿지 트래픽을 통합 수집합니다."""
 
@@ -805,6 +1443,7 @@ class DockerCollector:
         self.detector = DockerEnvDetector(verbose=verbose)
         is_rl, rk_pid, _ = self.detector.detect()
         self.traffic_monitor = BridgeTrafficMonitor(is_rl, rk_pid)
+        self.systemd_index = SystemdUnitIndex(ttl_sec=30.0)
         self._last_env_check = time.monotonic()
 
     def _log(self, msg: str) -> None:
@@ -829,11 +1468,19 @@ class DockerCollector:
         for obj in _parse_json_lines(res.stdout):
             raw_id = str(obj.get("ID", ""))
             created = str(obj.get("RunningFor") or obj.get("CreatedAt") or "")
+            name = str(obj.get("Names", ""))
+            labels_raw = str(obj.get("Labels", ""))
+            launch = detect_container_launch_info(
+                container_name=name,
+                labels_raw=labels_raw,
+                systemd_index=self.systemd_index,
+                is_rootless=self.detector.is_rootless,
+            )
             items.append(
                 ContainerRecord(
                     id_short=raw_id[:12],
                     id_full=raw_id,
-                    names=str(obj.get("Names", "")),
+                    names=name,
                     image=str(obj.get("Image", "")),
                     command=str(obj.get("Command", "")),
                     created=created,
@@ -843,12 +1490,13 @@ class DockerCollector:
                     networks=str(obj.get("Networks", "")),
                     mounts=str(obj.get("Mounts", "")),
                     size=str(obj.get("Size", "")),
-                    labels=str(obj.get("Labels", "")),
+                    labels=labels_raw,
+                    launch=launch,
                 )
             )
         return items, ""
 
-    def _collect_images(self) -> Tuple[List[ImageRecord], str]:
+    def _collect_images(self, used_refs: Set[str]) -> Tuple[List[ImageRecord], str]:
         cmd = ["docker", "image", "ls", "--no-trunc", "--format", "{{json .}}"]
         if self.show_all_images:
             cmd.insert(3, "-a")
@@ -866,17 +1514,32 @@ class DockerCollector:
         for obj in _parse_json_lines(res.stdout):
             raw_id = str(obj.get("ID", ""))
             clean_id = raw_id[7:] if raw_id.startswith("sha256:") else raw_id
+            id_short = clean_id[:12]
+            repo = str(obj.get("Repository", ""))
+            tag = str(obj.get("Tag", ""))
             created = str(obj.get("CreatedSince") or obj.get("CreatedAt") or "")
+            size_val = str(obj.get("Size", ""))
+            containers_val = str(obj.get("Containers", ""))
+            extra_val = compute_image_in_use_flag(
+                containers_field=containers_val,
+                repository=repo,
+                tag=tag,
+                id_short=id_short,
+                id_full=raw_id,
+                used_refs=used_refs,
+            )
             items.append(
                 ImageRecord(
-                    id_short=clean_id[:12],
+                    id_short=id_short,
                     id_full=raw_id,
-                    repository=str(obj.get("Repository", "")),
-                    tag=str(obj.get("Tag", "")),
+                    repository=repo,
+                    tag=tag,
                     created=created,
-                    size=str(obj.get("Size", "")),
+                    size=size_val,
+                    disk_usage=size_val,
+                    extra=extra_val,
                     digest=str(obj.get("Digest", "")),
-                    containers=str(obj.get("Containers", "")),
+                    containers=containers_val,
                 )
             )
         return items, ""
@@ -896,8 +1559,8 @@ class DockerCollector:
             return [], (err[0] if err else "docker network ls 실행 실패")
 
         net_ids = [line.strip() for line in ls_res.stdout.splitlines() if line.strip()]
-        rates, totals = self.traffic_monitor.sample()
         if not net_ids:
+            self.traffic_monitor.sample()
             return [], ""
 
         try:
@@ -913,10 +1576,19 @@ class DockerCollector:
         except json.JSONDecodeError:
             return [], "docker network inspect JSON 파싱 오류"
 
+        raw_objs = [o for o in (parsed if isinstance(parsed, list) else []) if isinstance(o, dict)]
+        expected_devs: List[str] = []
+        for obj in raw_objs:
+            net_id = str(obj.get("Id", ""))
+            net_name = str(obj.get("Name", ""))
+            options = obj.get("Options") if isinstance(obj.get("Options"), dict) else {}
+            expected_devs.append(resolve_bridge_device_name(net_name, net_id, options))
+
+        # 실제 브릿지 디바이스명 목록을 전달해 Rootless 네임스페이스 PID를 정확히 확정
+        rates, totals = self.traffic_monitor.sample(expected_devs=expected_devs)
+
         bridges: List[BridgeNetworkRecord] = []
-        for obj in parsed if isinstance(parsed, list) else []:
-            if not isinstance(obj, dict):
-                continue
+        for obj in raw_objs:
             net_id = str(obj.get("Id", ""))
             net_name = str(obj.get("Name", ""))
             options = obj.get("Options") if isinstance(obj.get("Options"), dict) else {}
@@ -972,13 +1644,11 @@ class DockerCollector:
                 )
             )
 
-        # 기본 bridge(docker0)를 상단에 두고 나머지는 이름순 정렬
         bridges.sort(key=lambda b: (0 if b.name == "bridge" else 1, b.name))
         return bridges, ""
 
     def collect_once(self) -> MonitorSnapshot:
         now_mono = time.monotonic()
-        # 15초마다 또는 오류 복구 시 환경 재확인
         if now_mono - self._last_env_check > 15.0:
             is_rl, rk_pid, _ = self.detector.detect()
             self.traffic_monitor.update_mode(is_rl, rk_pid)
@@ -1007,7 +1677,8 @@ class DockerCollector:
                 docker_ok=False,
             )
 
-        images, i_err = self._collect_images()
+        used_refs = {c.image for c in containers if c.image}
+        images, i_err = self._collect_images(used_refs)
         bridges, b_err = self._collect_bridges()
         err_msg = " | ".join(e for e in (i_err, b_err) if e)
 
@@ -1088,14 +1759,46 @@ class DataStore:
 
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
-            paused = self.is_paused()
-            if not paused:
+            if not self.is_paused():
                 snap = self.collector.collect_once()
                 with self._lock:
                     self._snapshot = snap
             interval = self.get_interval()
             self._wake_event.wait(timeout=interval)
             self._wake_event.clear()
+
+
+# ==============================================================================
+# [Core: Table Sorting (Alt + Digit)]
+# ==============================================================================
+
+def sort_records(
+    table_name: str,
+    records: Sequence[Any],
+    sort_key: Optional[str],
+    ascending: bool,
+) -> List[Any]:
+    """테이블과 선택된 컬럼 키에 맞추어 자연 정렬(크기/IPv4/트래픽/문자열)을 수행합니다."""
+    items = list(records)
+    if not sort_key or not items:
+        return items
+
+    def key_fn(rec: Any) -> Any:
+        if table_name == "images" and sort_key in ("DISK_USAGE", "SIZE"):
+            return parse_size_to_bytes(rec.disk_usage or rec.size)
+        if table_name == "bridges":
+            if sort_key in ("IPV4", "SUBNET"):
+                return parse_ipv4_sort_key(rec.get_field(sort_key))
+            if sort_key == "RX_TX":
+                return rec.rx_bps + rec.tx_bps
+            if sort_key == "TOTAL_TRAFFIC":
+                return rec.rx_total + rec.tx_total
+            if sort_key == "CONTAINERS":
+                return len(rec.containers)
+        return rec.get_field(sort_key).lower()
+
+    items.sort(key=key_fn, reverse=not ascending)
+    return items
 
 
 # ==============================================================================
@@ -1121,7 +1824,7 @@ class DashboardLayout:
 
 
 class LayoutEngine:
-    """터미널 크기 및 수직 분할 비율에 따라 3-패널 레이아웃과 컬럼 폭을 계산합니다."""
+    """터미널 크기 및 분할 비율에 따라 3-패널 레이아웃과 컬럼 폭을 계산합니다."""
 
     MIN_HEIGHT = 12
     MIN_WIDTH = 60
@@ -1181,7 +1884,6 @@ class LayoutEngine:
             distributed += share
 
         rem = extra - distributed
-        # 남은 픽셀은 가중치가 가장 큰 컬럼 순으로 1씩 분배
         order_by_weight = sorted(
             range(len(columns)), key=lambda i: columns[i].weight, reverse=True
         )
@@ -1208,7 +1910,6 @@ def safe_addstr(stdscr: Any, y: int, x: int, text: str, attr: int = 0) -> None:
     avail = max_x - x
     if avail <= 0:
         return
-    # 우하단 마지막 셀 쓰기 시 curses.error 회피
     if y == max_y - 1 and avail > 1:
         avail -= 1
     clipped = truncate_display(text, avail, ellipsis="")
@@ -1223,7 +1924,6 @@ def safe_addstr(stdscr: Any, y: int, x: int, text: str, attr: int = 0) -> None:
 def draw_box_border(
     stdscr: Any, rect: PanelRect, attr: int, title: str = "", title_attr: int = 0
 ) -> None:
-    """패널 외곽선과 선택적 제목을 그립니다."""
     if rect.h < 2 or rect.w < 4:
         return
     horiz = "─" * (rect.w - 2)
@@ -1246,6 +1946,16 @@ def clear_rect(stdscr: Any, rect: PanelRect, attr: int = 0) -> None:
     blank = " " * max(0, rect.w)
     for row in range(rect.y, rect.y + rect.h):
         safe_addstr(stdscr, row, rect.x, blank, attr)
+
+
+def _format_col_header_label(
+    col: ColumnSpec, idx_1based: int, sort_key: Optional[str], sort_asc: bool
+) -> str:
+    prefix = f"{idx_1based}." if idx_1based <= 9 else ""
+    if sort_key == col.key:
+        arrow = " ▲" if sort_asc else " ▼"
+        return f"{prefix}{col.label}{arrow}"
+    return f"{prefix}{col.label}"
 
 
 class PanelRenderer:
@@ -1294,8 +2004,8 @@ class PanelRenderer:
             text = f" {status_note}"
         else:
             text = (
-                " [Tab] Panel  [←/→] Tab/Width  [Shift+↑/↓|w] Resize  [i] Inspect"
-                "  [F2/s] Cols  [[]/[]] H-Scroll  [+/-] Rate  [p] Pause  [q] Quit"
+                " [Tab] Panel  [←/→] Tab/Width  [Shift+↑/↓|w] Resize  [Alt+1..9] Sort"
+                "  [i] Inspect  [F2/c] Cols  [[]/[]] H-Scroll  [q] Quit"
             )
         safe_addstr(stdscr, rect.y, rect.x, pad_display(text, rect.w), self.c["footer"])
 
@@ -1307,28 +2017,36 @@ class PanelRenderer:
         active_tab: str,
         focused: bool,
         columns: List[ColumnSpec],
+        records: Sequence[Any],
         selected_idx: int,
         scroll_y: int,
         h_offset: int,
+        sort_key: Optional[str],
+        sort_asc: bool,
     ) -> Tuple[int, int]:
         """상단 Containers / Images 패널을 렌더링하고 보정된 (scroll_y, max_h_offset)를 반환합니다."""
         border_attr = self.c["border_focus"] if focused else self.c["border"]
         clear_rect(stdscr, rect)
         draw_box_border(stdscr, rect, border_attr)
 
-        # 탭 헤더 라인 (y + 0 외곽선 위에 표시)
+        # 포커스된 경우에만 활성 탭을 초록색으로 강조 (이슈 2 수정)
         c_cnt = len(snapshot.containers)
         i_cnt = len(snapshot.images)
         tab1 = f"[1] CONTAINERS ({c_cnt})"
         tab2 = f"[2] IMAGES ({i_cnt})"
         x_cursor = rect.x + 2
-        t1_attr = self.c["tab_active"] if active_tab == "containers" else self.c["tab_inactive"]
-        t2_attr = self.c["tab_active"] if active_tab == "images" else self.c["tab_inactive"]
+        if focused:
+            t1_attr = self.c["tab_active"] if active_tab == "containers" else self.c["tab_inactive"]
+            t2_attr = self.c["tab_active"] if active_tab == "images" else self.c["tab_inactive"]
+        else:
+            t1_attr = self.c["tab_unfocused_active"] if active_tab == "containers" else self.c["tab_inactive"]
+            t2_attr = self.c["tab_unfocused_active"] if active_tab == "images" else self.c["tab_inactive"]
+
         safe_addstr(stdscr, rect.y, x_cursor, f" {tab1} ", t1_attr)
         x_cursor += display_width(tab1) + 3
         safe_addstr(stdscr, rect.y, x_cursor, f" {tab2} ", t2_attr)
 
-        hint = "(←/→: View | Shift+↑/↓|w: Resize)"
+        hint = "(←/→: View | Alt+1..9: Sort | F2/c: Cols)"
         if rect.w - display_width(hint) - 3 > x_cursor + display_width(tab2) + 2:
             safe_addstr(
                 stdscr, rect.y, rect.x + rect.w - display_width(hint) - 2, hint, self.c["dim"]
@@ -1339,7 +2057,10 @@ class PanelRenderer:
         if inner_h < 2:
             return scroll_y, 0
 
-        # 컬럼 폭 계산 (앞쪽 2칸은 선택 커서 '> ')
+        # [1] CONTAINERS 선택 시 하단 명령어 바 1줄 예약
+        has_action_bar = (active_tab == "containers") and (inner_h >= 3)
+        rows_area_h = max(1, inner_h - 1 - (1 if has_action_bar else 0))
+
         table_avail = max(1, inner_w - 2)
         col_widths = LayoutEngine.compute_column_widths(columns, table_avail, gap=2)
 
@@ -1347,12 +2068,15 @@ class PanelRenderer:
             parts = [pad_display(val, w) for val, w in zip(values, col_widths)]
             return "  ".join(parts)
 
-        header_full = build_row_text([col.label for col in columns])
+        hdr_labels = [
+            _format_col_header_label(col, idx + 1, sort_key, sort_asc)
+            for idx, col in enumerate(columns)
+        ]
+        header_full = build_row_text(hdr_labels)
         full_row_width = display_width(header_full)
         max_h_offset = max(0, full_row_width - table_avail)
         eff_h_offset = min(h_offset, max_h_offset)
 
-        # 테이블 컬럼 헤더 출력
         header_vis = "  " + slice_display(header_full, eff_h_offset, table_avail)
         safe_addstr(
             stdscr,
@@ -1362,12 +2086,7 @@ class PanelRenderer:
             self.c["col_header"],
         )
 
-        # 데이터 행 렌더링
-        rows_area_h = inner_h - 1
-        records: Sequence[Any] = (
-            snapshot.containers if active_tab == "containers" else snapshot.images
-        )
-
+        selected_rec: Optional[Any] = None
         if not records:
             msg = (
                 snapshot.error
@@ -1385,45 +2104,78 @@ class PanelRenderer:
                 truncate_display(msg, max(1, inner_w - 4)),
                 self.c["dim"],
             )
-            return 0, max_h_offset
+            scroll_y = 0
+        else:
+            if selected_idx < scroll_y:
+                scroll_y = selected_idx
+            elif selected_idx >= scroll_y + rows_area_h:
+                scroll_y = selected_idx - rows_area_h + 1
+            scroll_y = max(0, min(scroll_y, max(0, len(records) - rows_area_h)))
+            if 0 <= selected_idx < len(records):
+                selected_rec = records[selected_idx]
 
-        # 스크롤 범위 보정
-        if selected_idx < scroll_y:
-            scroll_y = selected_idx
-        elif selected_idx >= scroll_y + rows_area_h:
-            scroll_y = selected_idx - rows_area_h + 1
-        scroll_y = max(0, min(scroll_y, max(0, len(records) - rows_area_h)))
+            for offset in range(rows_area_h):
+                rec_idx = scroll_y + offset
+                if rec_idx >= len(records):
+                    break
+                rec = records[rec_idx]
+                is_sel = rec_idx == selected_idx
+                prefix = "> " if is_sel else "  "
+                vals = [rec.get_field(col.key) for col in columns]
+                row_full = build_row_text(vals)
+                row_vis = prefix + slice_display(row_full, eff_h_offset, table_avail)
+                row_padded = pad_display(row_vis, inner_w)
 
-        for offset in range(rows_area_h):
-            rec_idx = scroll_y + offset
-            if rec_idx >= len(records):
-                break
-            rec = records[rec_idx]
-            is_sel = rec_idx == selected_idx
-            prefix = "> " if is_sel else "  "
-            vals = [rec.get_field(col.key) for col in columns]
-            row_full = build_row_text(vals)
-            row_vis = prefix + slice_display(row_full, eff_h_offset, table_avail)
-            row_padded = pad_display(row_vis, inner_w)
-
-            if is_sel and focused:
-                attr = self.c["row_selected"]
-            elif is_sel:
-                attr = self.c["row_selected_dim"]
-            elif active_tab == "containers":
-                st_lower = rec.status.lower()
-                if st_lower.startswith("up"):
-                    attr = self.c["status_up"]
-                elif st_lower.startswith("exited") or st_lower.startswith("dead"):
-                    attr = self.c["status_exited"]
+                if is_sel and focused:
+                    attr = self.c["row_selected"]
+                elif is_sel:
+                    attr = self.c["row_selected_dim"]
+                elif active_tab == "containers":
+                    st_lower = rec.status.lower()
+                    if st_lower.startswith("up"):
+                        attr = self.c["status_up"]
+                    elif st_lower.startswith("exited") or st_lower.startswith("dead"):
+                        attr = self.c["status_exited"]
+                    else:
+                        attr = self.c["status_other"]
                 else:
-                    attr = self.c["status_other"]
+                    attr = self.c["normal"]
+
+                safe_addstr(stdscr, rect.y + 2 + offset, rect.x + 1, row_padded, attr)
+
+        # [1] CONTAINERS 하단 명령어 바 렌더링
+        if has_action_bar:
+            bar_y = rect.y + rect.h - 2
+            if isinstance(selected_rec, ContainerRecord):
+                can_start = not selected_rec.is_running
+                can_stop = selected_rec.is_running
+                can_down = selected_rec.launch.mode == "compose"
+                mode_tag = selected_rec.launch.summary()
+                parts = [
+                    (" [S/s] Start ", self.c["action_ok"] if can_start else self.c["dim"]),
+                    ("  ", self.c["dim"]),
+                    (" [D/d] Down ", self.c["action_warn"] if can_down else self.c["dim"]),
+                    ("  ", self.c["dim"]),
+                    (" [X/x] Stop ", self.c["action_err"] if can_stop else self.c["dim"]),
+                    (f"   | Launch: {mode_tag}", self.c["dim"]),
+                ]
+                safe_addstr(stdscr, bar_y, rect.x + 1, " " * inner_w, self.c["action_bar"])
+                cx = rect.x + 1
+                for text_seg, seg_attr in parts:
+                    if cx >= rect.x + rect.w - 1:
+                        break
+                    avail_seg = (rect.x + rect.w - 1) - cx
+                    safe_addstr(stdscr, bar_y, cx, truncate_display(text_seg, avail_seg), seg_attr)
+                    cx += display_width(text_seg)
             else:
-                attr = self.c["normal"]
+                safe_addstr(
+                    stdscr,
+                    bar_y,
+                    rect.x + 1,
+                    pad_display(" [S/s] Start   [D/d] Down   [X/x] Stop   (컨테이너 선택 필요)", inner_w),
+                    self.c["dim"],
+                )
 
-            safe_addstr(stdscr, rect.y + 2 + offset, rect.x + 1, row_padded, attr)
-
-        # 가로 스크롤 인디케이터 표시
         if max_h_offset > 0:
             ind = f" H:{eff_h_offset}/{max_h_offset} "
             safe_addstr(
@@ -1440,12 +2192,16 @@ class PanelRenderer:
         self,
         stdscr: Any,
         rect: PanelRect,
-        snapshot: MonitorSnapshot,
+        columns: List[ColumnSpec],
+        nets: Sequence[BridgeNetworkRecord],
         focused: bool,
         selected_idx: int,
         scroll_y: int,
-    ) -> int:
-        """하단 좌측 Bridge Networks 목록 패널을 렌더링합니다."""
+        h_offset: int,
+        sort_key: Optional[str],
+        sort_asc: bool,
+    ) -> Tuple[int, int]:
+        """하단 좌측 Bridge Networks 목록 패널(동적 컬럼·가로 스크롤·하단 CRUD 바)을 렌더링합니다."""
         border_attr = self.c["border_focus"] if focused else self.c["border"]
         title_attr = self.c["tab_active"] if focused else self.c["tab_inactive"]
         clear_rect(stdscr, rect)
@@ -1453,34 +2209,39 @@ class PanelRenderer:
             stdscr,
             rect,
             border_attr,
-            title=f"[3] BRIDGE NETWORKS ({len(snapshot.networks)})",
+            title=f"[3] BRIDGE NETWORKS ({len(nets)})",
             title_attr=title_attr,
         )
 
         inner_w = max(1, rect.w - 2)
         inner_h = max(1, rect.h - 2)
         if inner_h < 2:
-            return scroll_y
+            return scroll_y, 0
 
-        # 고정 컬럼 배분: prefix(2) + INTERFACE + IPv4 + RX/TX (아이콘 겹침 방지를 위해 여유 폭 확보)
-        rxtx_w = min(26, max(19, inner_w // 2))
-        ip_w = min(16, max(11, (inner_w - rxtx_w) // 2))
-        iface_w = max(8, inner_w - 2 - rxtx_w - ip_w - 2)
+        has_action_bar = inner_h >= 3
+        rows_h = max(1, inner_h - 1 - (1 if has_action_bar else 0))
 
-        hdr = (
-            "  "
-            + pad_display("INTERFACE", iface_w)
-            + " "
-            + pad_display("IPv4", ip_w)
-            + " "
-            + pad_display("RX / TX", rxtx_w)
-        )
+        table_avail = max(1, inner_w - 2)
+        col_widths = LayoutEngine.compute_column_widths(columns, table_avail, gap=2)
+
+        def build_row_text(values: Sequence[str]) -> str:
+            parts = [pad_display(val, w) for val, w in zip(values, col_widths)]
+            return "  ".join(parts)
+
+        hdr_labels = [
+            _format_col_header_label(col, idx + 1, sort_key, sort_asc)
+            for idx, col in enumerate(columns)
+        ]
+        header_full = build_row_text(hdr_labels)
+        full_row_width = display_width(header_full)
+        max_h_offset = max(0, full_row_width - table_avail)
+        eff_h_offset = min(h_offset, max_h_offset)
+
+        hdr_vis = "  " + slice_display(header_full, eff_h_offset, table_avail)
         safe_addstr(
-            stdscr, rect.y + 1, rect.x + 1, pad_display(hdr, inner_w), self.c["col_header"]
+            stdscr, rect.y + 1, rect.x + 1, pad_display(hdr_vis, inner_w), self.c["col_header"]
         )
 
-        rows_h = inner_h - 1
-        nets = snapshot.networks
         if not nets:
             safe_addstr(
                 stdscr,
@@ -1489,45 +2250,68 @@ class PanelRenderer:
                 truncate_display("브릿지 네트워크가 없습니다.", max(1, inner_w - 4)),
                 self.c["dim"],
             )
-            return 0
+            scroll_y = 0
+        else:
+            if selected_idx < scroll_y:
+                scroll_y = selected_idx
+            elif selected_idx >= scroll_y + rows_h:
+                scroll_y = selected_idx - rows_h + 1
+            scroll_y = max(0, min(scroll_y, max(0, len(nets) - rows_h)))
 
-        if selected_idx < scroll_y:
-            scroll_y = selected_idx
-        elif selected_idx >= scroll_y + rows_h:
-            scroll_y = selected_idx - rows_h + 1
-        scroll_y = max(0, min(scroll_y, max(0, len(nets) - rows_h)))
+            for offset in range(rows_h):
+                idx = scroll_y + offset
+                if idx >= len(nets):
+                    break
+                net = nets[idx]
+                is_sel = idx == selected_idx
+                prefix = "> " if is_sel else "  "
+                vals = [net.get_field(col.key) for col in columns]
+                row_full = build_row_text(vals)
+                row_vis = prefix + slice_display(row_full, eff_h_offset, table_avail)
+                row_padded = pad_display(row_vis, inner_w)
 
-        for offset in range(rows_h):
-            idx = scroll_y + offset
-            if idx >= len(nets):
-                break
-            net = nets[idx]
-            is_sel = idx == selected_idx
-            prefix = "> " if is_sel else "  "
-            gw_or_sub = net.gateway if net.gateway and net.gateway != "-" else net.subnet
-            rate_str = f"↓ {format_rate(net.rx_bps)}  ↑ {format_rate(net.tx_bps)}"
-            label_name = net.bridge_dev if net.name == "bridge" else net.name
-            line = (
-                prefix
-                + pad_display(label_name, iface_w)
-                + " "
-                + pad_display(gw_or_sub, ip_w)
-                + " "
-                + pad_display(rate_str, rxtx_w)
-            )
-            if is_sel and focused:
-                attr = self.c["row_selected"]
-            elif is_sel:
-                attr = self.c["row_selected_dim"]
-            elif net.rx_bps > 0 or net.tx_bps > 0:
-                attr = self.c["traffic_active"]
-            else:
-                attr = self.c["normal"]
+                if is_sel and focused:
+                    attr = self.c["row_selected"]
+                elif is_sel:
+                    attr = self.c["row_selected_dim"]
+                elif net.rx_bps > 0 or net.tx_bps > 0:
+                    attr = self.c["traffic_active"]
+                else:
+                    attr = self.c["normal"]
+                safe_addstr(stdscr, rect.y + 2 + offset, rect.x + 1, row_padded, attr)
+
+        # [3] BRIDGE NETWORKS 하단 명령줄 렌더링
+        if has_action_bar:
+            bar_y = rect.y + rect.h - 2
+            sel_net = nets[selected_idx] if nets and 0 <= selected_idx < len(nets) else None
+            can_mod = sel_net is not None and sel_net.name != "bridge"
+            safe_addstr(stdscr, bar_y, rect.x + 1, " " * inner_w, self.c["action_bar"])
+            parts = [
+                (" [N/n] New ", self.c["action_ok"]),
+                ("  ", self.c["dim"]),
+                (" [E/e] Edit ", self.c["action_warn"] if can_mod else self.c["dim"]),
+                ("  ", self.c["dim"]),
+                (" [D/d] Delete ", self.c["action_err"] if can_mod else self.c["dim"]),
+            ]
+            cx = rect.x + 1
+            for text_seg, seg_attr in parts:
+                if cx >= rect.x + rect.w - 1:
+                    break
+                avail_seg = (rect.x + rect.w - 1) - cx
+                safe_addstr(stdscr, bar_y, cx, truncate_display(text_seg, avail_seg), seg_attr)
+                cx += display_width(text_seg)
+
+        if max_h_offset > 0:
+            ind = f" H:{eff_h_offset}/{max_h_offset} "
             safe_addstr(
-                stdscr, rect.y + 2 + offset, rect.x + 1, pad_display(line, inner_w), attr
+                stdscr,
+                rect.y + rect.h - 1,
+                rect.x + rect.w - display_width(ind) - 2,
+                ind,
+                self.c["dim"],
             )
 
-        return scroll_y
+        return scroll_y, max_h_offset
 
     def render_bridge_detail(
         self,
@@ -1553,7 +2337,7 @@ class PanelRenderer:
             rect,
             border_attr,
             title=title,
-            title_attr=self.c["tab_active"] if focused else self.c["normal"],
+            title_attr=self.c["tab_active"] if focused else self.c["tab_inactive"],
         )
 
         inner_w = max(1, rect.w - 2)
@@ -1610,7 +2394,7 @@ class PanelRenderer:
 
 
 # ==============================================================================
-# [UI: Modals (Inspect Modal & htop-style Column Config Modal)]
+# [UI: Modals (Inspect, ColumnConfig, ConfirmAction, ConfirmQuit, BridgeForm)]
 # ==============================================================================
 
 class InspectModal:
@@ -1671,7 +2455,6 @@ class InspectModal:
         )
 
     def handle_key(self, ch: int) -> bool:
-        """키를 처리하며 모달을 계속 유지하면 True, 닫아야 하면 False를 반환합니다."""
         if ch in (27, ord("q"), ord("Q"), ord("i"), ord("I"), 10, 13, curses.KEY_ENTER):
             return False
         if ch in (curses.KEY_UP, ord("k")):
@@ -1727,7 +2510,6 @@ class ColumnConfigModal:
         half_w = inner_w // 2
         right_w = inner_w - half_w - 1
 
-        # 상단 저장 경로 안내
         safe_addstr(
             stdscr,
             my + 1,
@@ -1736,7 +2518,6 @@ class ColumnConfigModal:
             colors["dim"],
         )
 
-        # 좌/우 헤더
         left_hdr = pad_display(" ACTIVE COLUMNS (Order: Top->R)", half_w)
         right_hdr = pad_display(" AVAILABLE COLUMNS", right_w)
         safe_addstr(
@@ -1763,10 +2544,9 @@ class ColumnConfigModal:
         list_h = mh - 5
         for row in range(list_h):
             y = my + 3 + row
-            # 좌측 ACTIVE
             if row < len(active):
                 col = active[row]
-                txt = f" [x] {row + 1}. {col.key}"
+                txt = f" [x] {row + 1}. {col.label}"
                 attr = (
                     colors["row_selected"]
                     if (self.side == 0 and row == self.idx_active)
@@ -1778,10 +2558,9 @@ class ColumnConfigModal:
 
             safe_addstr(stdscr, y, mx + 1 + half_w, "│", colors["border"])
 
-            # 우측 AVAILABLE
             if row < len(avail):
                 col = avail[row]
-                txt = f" [ ] {col.key}"
+                txt = f" [ ] {col.label}"
                 attr = (
                     colors["row_selected"]
                     if (self.side == 1 and row == self.idx_avail)
@@ -1801,13 +2580,12 @@ class ColumnConfigModal:
         )
 
     def handle_key(self, ch: int, defaults: List[ColumnSpec]) -> Tuple[bool, bool]:
-        """(모달 유지 여부, 저장 요청 여부)를 반환합니다."""
         active = self._active_list()
         avail = self._avail_list()
 
-        if ch == 27:  # Esc: 취소
+        if ch == 27:
             return False, False
-        if ch in (10, 13, curses.KEY_ENTER):  # Enter: 저장 후 종료
+        if ch in (10, 13, curses.KEY_ENTER):
             self.saved = True
             return False, True
         if ch in (9, curses.KEY_LEFT, curses.KEY_RIGHT):
@@ -1861,49 +2639,73 @@ class ColumnConfigModal:
         return True, False
 
 
-class ConfirmQuitModal:
-    """종료 전 사용자 확인을 받는 팝업 모달입니다."""
+class ConfirmActionModal:
+    """실행·수정·삭제·종료 전 사용자 2차 확인을 받는 범용 팝업 모달입니다."""
 
-    def __init__(self) -> None:
-        self.selected: int = 1  # 0: 종료(Yes), 1: 취소(No) 기본 안전 선택
+    def __init__(
+        self,
+        title: str,
+        lines: List[str],
+        confirm_label: str = "확인",
+        cancel_label: str = "취소",
+        danger: bool = False,
+        on_confirm: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self.title = title
+        self.lines = lines
+        self.confirm_label = confirm_label
+        self.cancel_label = cancel_label
+        self.danger = danger
+        self.on_confirm = on_confirm
+        self.selected: int = 1  # 기본 안전 선택: 취소(1)
 
     def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
         max_y, max_x = stdscr.getmaxyx()
-        mh = 7
-        mw = min(max(44, max_x - 8), 52)
+        mw = min(max(56, max_x - 8), 80)
+        inner_w = mw - 2
+        wrapped_lines: List[str] = []
+        for raw in self.lines:
+            if not raw:
+                wrapped_lines.append("")
+                continue
+            wrapped_lines.extend(
+                textwrap.wrap(raw, width=max(20, inner_w - 4), break_long_words=True, break_on_hyphens=False)
+                or [""]
+            )
+        mh = min(max_y - 4, max(8, len(wrapped_lines) + 6))
         my = max(1, (max_y - mh) // 2)
         mx = max(1, (max_x - mw) // 2)
         rect = PanelRect(my, mx, mh, mw)
 
         clear_rect(stdscr, rect, colors["modal_bg"])
-        draw_box_border(
-            stdscr,
-            rect,
-            colors["border_focus"],
-            title="CONFIRM EXIT",
-            title_attr=colors["header_err"],
-        )
+        title_attr = colors["header_err"] if self.danger else colors["tab_active"]
+        draw_box_border(stdscr, rect, colors["border_focus"], title=self.title, title_attr=title_attr)
 
-        inner_w = mw - 2
-        msg = "dockmon을 종료하시겠습니까?"
-        msg_x = mx + 1 + max(0, (inner_w - display_width(msg)) // 2)
-        safe_addstr(stdscr, my + 2, msg_x, msg, colors["normal"])
+        body_h = mh - 5
+        for idx in range(min(body_h, len(wrapped_lines))):
+            safe_addstr(
+                stdscr,
+                my + 1 + idx,
+                mx + 2,
+                pad_display(wrapped_lines[idx], inner_w - 2),
+                colors["normal"],
+            )
 
-        yes_lbl = " [y] 종료 "
-        no_lbl = " [n] 취소 "
+        yes_lbl = f" [y] {self.confirm_label} "
+        no_lbl = f" [n] {self.cancel_label} "
         btn_gap = 6
         total_btn_w = display_width(yes_lbl) + btn_gap + display_width(no_lbl)
         btn_x = mx + 1 + max(0, (inner_w - total_btn_w) // 2)
         yes_attr = colors["row_selected"] if self.selected == 0 else colors["dim"]
         no_attr = colors["row_selected"] if self.selected == 1 else colors["dim"]
-        safe_addstr(stdscr, my + 4, btn_x, yes_lbl, yes_attr)
-        safe_addstr(stdscr, my + 4, btn_x + display_width(yes_lbl) + btn_gap, no_lbl, no_attr)
+        safe_addstr(stdscr, my + mh - 3, btn_x, yes_lbl, yes_attr)
+        safe_addstr(stdscr, my + mh - 3, btn_x + display_width(yes_lbl) + btn_gap, no_lbl, no_attr)
 
-        footer = " [y] 종료  [n/Esc] 취소  [←/→ + Enter] 선택 "
+        footer = f" [y] {self.confirm_label}   [n/Esc] {self.cancel_label}   [←/→ + Enter] 선택 "
         safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
 
     def handle_key(self, ch: int) -> Tuple[bool, bool]:
-        """(모달 유지 여부, 종료 확정 여부)를 반환합니다."""
+        """(모달 유지 여부, 확인 확정 여부)를 반환합니다."""
         if ch in (27, ord("n"), ord("N")):
             return False, False
         if ch in (ord("y"), ord("Y")):
@@ -1916,6 +2718,143 @@ class ConfirmQuitModal:
         return True, False
 
 
+class ConfirmQuitModal(ConfirmActionModal):
+    """종료 전 사용자 확인을 받는 팝업 모달입니다."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            title="CONFIRM EXIT",
+            lines=["", "dockmon을 종료하시겠습니까?"],
+            confirm_label="종료",
+            cancel_label="취소",
+            danger=True,
+        )
+
+
+class BridgeFormModal:
+    """[3] BRIDGE NETWORKS 생성/수정 입력 폼 및 실시간 검증 모달입니다."""
+
+    FIELD_LABELS = (
+        ("name", "Network Name     "),
+        ("bridge_dev", "Bridge Dev (선택)"),
+        ("subnet", "Subnet (CIDR)    "),
+        ("gateway", "Gateway (IPv4)   "),
+    )
+
+    def __init__(
+        self,
+        mode: str,  # 'create' | 'edit'
+        existing_networks: Sequence[BridgeNetworkRecord],
+        host_routes: Sequence[Tuple[str, ipaddress.IPv4Network]],
+        target_net: Optional[BridgeNetworkRecord] = None,
+    ) -> None:
+        self.mode = mode
+        self.existing_networks = list(existing_networks)
+        self.host_routes = list(host_routes)
+        self.target_net = target_net
+        self.values: Dict[str, str] = {
+            "name": target_net.name if target_net else "",
+            "bridge_dev": target_net.bridge_dev if target_net else "",
+            "subnet": (target_net.subnet if (target_net and target_net.subnet != "-") else ""),
+            "gateway": (target_net.gateway if (target_net and target_net.gateway != "-") else ""),
+        }
+        self.focus_idx: int = 0
+        self.errors: List[str] = []
+
+    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+        max_y, max_x = stdscr.getmaxyx()
+        mw = min(max(64, max_x - 6), 82)
+        mh = min(max_y - 4, 16)
+        my = max(1, (max_y - mh) // 2)
+        mx = max(1, (max_x - mw) // 2)
+        rect = PanelRect(my, mx, mh, mw)
+
+        clear_rect(stdscr, rect, colors["modal_bg"])
+        title = "CREATE BRIDGE NETWORK" if self.mode == "create" else f"MODIFY BRIDGE NETWORK: {self.target_net.name if self.target_net else ''}"
+        draw_box_border(stdscr, rect, colors["border_focus"], title=title, title_attr=colors["tab_active"])
+
+        inner_w = mw - 2
+        safe_addstr(
+            stdscr,
+            my + 1,
+            mx + 2,
+            truncate_display("예시: Subnet=172.31.255.0/24, Gateway=172.31.255.1, Bridge Dev<=15자", inner_w - 2),
+            colors["dim"],
+        )
+
+        field_w = max(18, inner_w - 24)
+        for idx, (key, label) in enumerate(self.FIELD_LABELS):
+            y = my + 3 + idx * 2
+            if y >= my + mh - 3:
+                break
+            is_cur = idx == self.focus_idx
+            lbl_attr = colors["col_header"] if is_cur else colors["normal"]
+            safe_addstr(stdscr, y, mx + 2, f"{label}: ", lbl_attr)
+            val = self.values[key]
+            disp_val = val + ("_" if is_cur else "")
+            val_box = pad_display(disp_val, field_w)
+            val_attr = colors["row_selected"] if is_cur else colors["normal"]
+            safe_addstr(stdscr, y, mx + 21, val_box, val_attr)
+
+        # 오류 메시지 표시 영역
+        err_y = my + 11
+        if self.errors and err_y < my + mh - 2:
+            for e_idx, err_line in enumerate(self.errors[: max(1, my + mh - 2 - err_y)]):
+                safe_addstr(
+                    stdscr,
+                    err_y + e_idx,
+                    mx + 2,
+                    pad_display(f"! {err_line}", inner_w - 2),
+                    colors["status_exited"],
+                )
+
+        footer = " [↑/↓/Tab] 필드 이동   [Enter] 검증 및 적용   [Esc] 취소 "
+        safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
+
+    def handle_key(self, ch: int) -> Tuple[bool, Optional[Dict[str, str]]]:
+        """(모달 유지 여부, 검증 통과된 폼 값 dict 또는 None)을 반환합니다."""
+        if ch == 27:
+            return False, None
+        if ch in (curses.KEY_UP,):
+            self.focus_idx = (self.focus_idx - 1) % len(self.FIELD_LABELS)
+            return True, None
+        if ch in (9, curses.KEY_DOWN):
+            self.focus_idx = (self.focus_idx + 1) % len(self.FIELD_LABELS)
+            return True, None
+        if ch in (10, 13, curses.KEY_ENTER):
+            exclude_id = self.target_net.net_id if self.target_net else ""
+            errs = validate_bridge_form(
+                name=self.values["name"],
+                bridge_dev=self.values["bridge_dev"],
+                subnet_str=self.values["subnet"],
+                gateway_str=self.values["gateway"],
+                existing_networks=self.existing_networks,
+                host_routes=self.host_routes,
+                exclude_net_id=exclude_id,
+            )
+            if errs:
+                self.errors = errs
+                return True, None
+            return False, dict(self.values)
+
+        cur_key = self.FIELD_LABELS[self.focus_idx][0]
+        if ch in (curses.KEY_BACKSPACE, 127, 8):
+            self.values[cur_key] = self.values[cur_key][:-1]
+            self.errors = []
+            return True, None
+        if 32 <= ch <= 126:
+            ch_str = chr(ch)
+            if ch_str != " ":
+                self.values[cur_key] += ch_str
+                self.errors = []
+            return True, None
+        return True, None
+
+
+# ==============================================================================
+# [UI: Key Helpers & Main Curses TUI Application]
+# ==============================================================================
+
 def _keyname_str(ch: int) -> str:
     try:
         raw = curses.keyname(ch)
@@ -1927,34 +2866,26 @@ def _keyname_str(ch: int) -> str:
 def _is_shift_up(ch: int) -> bool:
     if ch == getattr(curses, "KEY_SR", -999):
         return True
-    name = _keyname_str(ch)
-    return name in ("kUP", "kUP3", "kUP5")
+    return _keyname_str(ch) in ("kUP", "kUP3", "kUP5")
 
 
 def _is_shift_down(ch: int) -> bool:
     if ch == getattr(curses, "KEY_SF", -999):
         return True
-    name = _keyname_str(ch)
-    return name in ("kDN", "kDN3", "kDN5")
+    return _keyname_str(ch) in ("kDN", "kDN3", "kDN5")
 
 
 def _is_shift_left(ch: int) -> bool:
     if ch == getattr(curses, "KEY_SLEFT", -999):
         return True
-    name = _keyname_str(ch)
-    return name in ("kLFT", "kLFT3", "kLFT5")
+    return _keyname_str(ch) in ("kLFT", "kLFT3", "kLFT5")
 
 
 def _is_shift_right(ch: int) -> bool:
     if ch == getattr(curses, "KEY_SRIGHT", -999):
         return True
-    name = _keyname_str(ch)
-    return name in ("kRIT", "kRIT3", "kRIT5")
+    return _keyname_str(ch) in ("kRIT", "kRIT3", "kRIT5")
 
-
-# ==============================================================================
-# [UI: Main Curses TUI Application]
-# ==============================================================================
 
 class TuiApp:
     """curses 기반 dockmon 메인 TUI 애플리케이션입니다."""
@@ -1972,17 +2903,26 @@ class TuiApp:
         self.h_offset_images: int = 0
         self.sel_bridge: int = 0
         self.scroll_bridge: int = 0
+        self.h_offset_bridge: int = 0
         self.detail_scroll: int = 0
-        self._last_max_h_offset: int = 0
+        self._last_max_h_top: int = 0
+        self._last_max_h_bridge: int = 0
+        self.sort_state: Dict[str, Tuple[Optional[str], bool]] = {
+            "containers": (None, True),
+            "images": (None, True),
+            "bridges": (None, True),
+        }
         self._inspect_modal: Optional[InspectModal] = None
         self._col_modal: Optional[ColumnConfigModal] = None
-        self._quit_modal: Optional[ConfirmQuitModal] = None
+        self._action_modal: Optional[ConfirmActionModal] = None
+        self._bridge_modal: Optional[BridgeFormModal] = None
         self._resize_mode: bool = False
         self._status_note: str = ""
         self._status_note_until: float = 0.0
         self._running: bool = True
+        self._stdscr: Any = None
 
-    def _set_note(self, text: str, duration: float = 3.0) -> None:
+    def _set_note(self, text: str, duration: float = 4.0) -> None:
         self._status_note = text
         self._status_note_until = time.monotonic() + duration
 
@@ -1997,12 +2937,12 @@ class TuiApp:
         if curses.has_colors():
             curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)    # header
             curses.init_pair(2, curses.COLOR_WHITE, curses.COLOR_RED)     # header_err
-            curses.init_pair(3, curses.COLOR_CYAN, bg)                    # border_focus
+            curses.init_pair(3, curses.COLOR_CYAN, bg)                    # border_focus / col_header
             curses.init_pair(4, curses.COLOR_WHITE, bg)                   # normal
             curses.init_pair(5, curses.COLOR_BLACK, curses.COLOR_WHITE)   # row_selected
-            curses.init_pair(6, curses.COLOR_GREEN, bg)                   # status_up
-            curses.init_pair(7, curses.COLOR_RED, bg)                     # status_exited
-            curses.init_pair(8, curses.COLOR_YELLOW, bg)                  # status_other / active traffic
+            curses.init_pair(6, curses.COLOR_GREEN, bg)                   # status_up / action_ok
+            curses.init_pair(7, curses.COLOR_RED, bg)                     # status_exited / action_err
+            curses.init_pair(8, curses.COLOR_YELLOW, bg)                  # status_other / traffic / action_warn
             curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_GREEN)   # tab_active
             curses.init_pair(10, curses.COLOR_WHITE, curses.COLOR_BLUE)   # footer
             return {
@@ -2014,15 +2954,20 @@ class TuiApp:
                 "dim": curses.color_pair(4) | curses.A_DIM,
                 "col_header": curses.color_pair(3) | curses.A_BOLD,
                 "row_selected": curses.color_pair(5) | curses.A_BOLD,
-                "row_selected_dim": curses.color_pair(4) | curses.A_REVERSE,
+                "row_selected_dim": curses.color_pair(4) | curses.A_BOLD,
                 "status_up": curses.color_pair(6),
                 "status_exited": curses.color_pair(7),
                 "status_other": curses.color_pair(8),
                 "traffic_active": curses.color_pair(8) | curses.A_BOLD,
                 "tab_active": curses.color_pair(9) | curses.A_BOLD,
+                "tab_unfocused_active": curses.color_pair(4) | curses.A_BOLD,
                 "tab_inactive": curses.color_pair(4) | curses.A_DIM,
                 "footer": curses.color_pair(10),
                 "modal_bg": curses.color_pair(4),
+                "action_bar": curses.color_pair(4),
+                "action_ok": curses.color_pair(6) | curses.A_BOLD,
+                "action_warn": curses.color_pair(8) | curses.A_BOLD,
+                "action_err": curses.color_pair(7) | curses.A_BOLD,
             }
 
         return {
@@ -2034,27 +2979,271 @@ class TuiApp:
             "dim": curses.A_DIM,
             "col_header": curses.A_BOLD,
             "row_selected": curses.A_REVERSE | curses.A_BOLD,
-            "row_selected_dim": curses.A_REVERSE,
+            "row_selected_dim": curses.A_BOLD,
             "status_up": curses.A_NORMAL,
             "status_exited": curses.A_DIM,
             "status_other": curses.A_NORMAL,
             "traffic_active": curses.A_BOLD,
             "tab_active": curses.A_REVERSE | curses.A_BOLD,
-            "tab_inactive": curses.A_NORMAL,
+            "tab_unfocused_active": curses.A_BOLD,
+            "tab_inactive": curses.A_DIM,
             "footer": curses.A_REVERSE,
             "modal_bg": curses.A_NORMAL,
+            "action_bar": curses.A_NORMAL,
+            "action_ok": curses.A_BOLD,
+            "action_warn": curses.A_BOLD,
+            "action_err": curses.A_BOLD,
         }
 
-    def _open_inspect_modal(self, snapshot: MonitorSnapshot) -> None:
+    def _get_sorted_views(
+        self, snapshot: MonitorSnapshot
+    ) -> Tuple[List[ContainerRecord], List[ImageRecord], List[BridgeNetworkRecord]]:
+        ck, ca = self.sort_state["containers"]
+        ik, ia = self.sort_state["images"]
+        bk, ba = self.sort_state["bridges"]
+        return (
+            sort_records("containers", snapshot.containers, ck, ca),
+            sort_records("images", snapshot.images, ik, ia),
+            sort_records("bridges", snapshot.networks, bk, ba),
+        )
+
+    def _toggle_sort_by_digit(self, digit: int) -> None:
+        if self.focus_panel == 0:
+            table_name = self.active_tab
+        else:
+            table_name = "bridges"
+        cols = self.col_mgr.get_visible_columns(table_name)
+        idx = digit - 1
+        if idx < 0 or idx >= len(cols):
+            self._set_note(f"정렬 대상 컬럼 #{digit}이(가) 없습니다 (표시 컬럼 {len(cols)}개).")
+            return
+        col = cols[idx]
+        cur_key, cur_asc = self.sort_state[table_name]
+        if cur_key == col.key:
+            new_asc = not cur_asc
+        else:
+            new_asc = True
+        self.sort_state[table_name] = (col.key, new_asc)
+        arrow = "오름차순(▲)" if new_asc else "내림차순(▼)"
+        self._set_note(f"[{table_name.upper()}] '{col.label}' 기준 {arrow} 정렬")
+
+    def _run_external_action(
+        self, cmd: List[str], cwd: Optional[str] = None, needs_sudo: bool = False
+    ) -> Tuple[bool, str]:
+        full_cmd = list(cmd)
+        if needs_sudo:
+            # 먼저 sudo -n 가능 여부 확인
+            chk = run_cmd(["sudo", "-n", "true"], timeout=3.0)
+            if chk.returncode == 0:
+                full_cmd = ["sudo", "-n", *cmd]
+            else:
+                # 비밀번호 입력이 필요한 경우 curses 일시 중단
+                try:
+                    curses.def_prog_mode()
+                    curses.endwin()
+                    print(f"\n[dockmon] 관리자 권한 실행: sudo {shlex.join(cmd)}")
+                    res_sub = subprocess.run(["sudo", *cmd], cwd=cwd, check=False)
+                    ok = res_sub.returncode == 0
+                    msg = "실행 완료" if ok else f"실패 (exit={res_sub.returncode})"
+                    return ok, msg
+                finally:
+                    curses.reset_prog_mode()
+                    if self._stdscr is not None:
+                        self._stdscr.refresh()
+        try:
+            res = run_cmd(full_cmd, timeout=30.0, cwd=cwd)
+            if res.returncode == 0:
+                return True, "완료"
+            err_lines = (res.stderr or res.stdout).strip().splitlines()
+            return False, (err_lines[0] if err_lines else f"exit={res.returncode}")
+        except subprocess.TimeoutExpired:
+            return False, "명령 실행 시간 초과"
+        except Exception as exc:
+            return False, str(exc)
+
+    def _trigger_container_action(
+        self, containers: Sequence[ContainerRecord], action: str
+    ) -> None:
+        if not containers:
+            self._set_note("선택된 컨테이너가 없습니다.")
+            return
+        idx = min(self.sel_containers, len(containers) - 1)
+        rec = containers[idx]
+        cmd, cwd, needs_sudo, err = build_container_action_command(rec, action)
+        if cmd is None:
+            self._set_note(err)
+            return
+
+        disp_cmd = ("sudo " if needs_sudo else "") + shlex.join(cmd)
+        lines = [
+            f"대상 컨테이너 : {rec.names} ({rec.id_short})",
+            f"실행 방식     : {rec.launch.summary()}",
+            f"실행 명령     : {disp_cmd}",
+        ]
+        if cwd:
+            lines.append(f"작업 디렉토리 : {cwd}")
+        if action == "down":
+            lines.append("※ 경고: docker compose down은 프로젝트의 컨테이너와 기본 네트워크를 제거합니다.")
+
+        def _do_exec() -> None:
+            ok, msg = self._run_external_action(cmd, cwd=cwd, needs_sudo=needs_sudo)
+            if ok:
+                self._set_note(f"[{action.upper()}] {rec.names}: {msg}")
+            else:
+                self._set_note(f"[{action.upper()} 실패] {rec.names}: {msg}", duration=6.0)
+            self.store.trigger_refresh()
+
+        self._action_modal = ConfirmActionModal(
+            title=f"CONFIRM CONTAINER {action.upper()}",
+            lines=lines,
+            confirm_label=action.upper(),
+            cancel_label="취소",
+            danger=(action in ("stop", "down")),
+            on_confirm=_do_exec,
+        )
+
+    def _open_bridge_create(self, snapshot: MonitorSnapshot) -> None:
+        routes = collect_system_route_subnets(snapshot.is_rootless, snapshot.rootlesskit_pid)
+        self._bridge_modal = BridgeFormModal("create", snapshot.networks, routes, None)
+
+    def _open_bridge_edit(
+        self, snapshot: MonitorSnapshot, bridges: Sequence[BridgeNetworkRecord]
+    ) -> None:
+        if not bridges:
+            self._set_note("수정할 브릿지 네트워크가 없습니다.")
+            return
+        idx = min(self.sel_bridge, len(bridges) - 1)
+        net = bridges[idx]
+        if net.name == "bridge":
+            self._set_note("기본 Docker 브릿지('bridge' / docker0)는 수정할 수 없습니다.")
+            return
+        routes = collect_system_route_subnets(snapshot.is_rootless, snapshot.rootlesskit_pid)
+        self._bridge_modal = BridgeFormModal("edit", snapshot.networks, routes, net)
+
+    def _open_bridge_delete(self, bridges: Sequence[BridgeNetworkRecord]) -> None:
+        if not bridges:
+            self._set_note("삭제할 브릿지 네트워크가 없습니다.")
+            return
+        idx = min(self.sel_bridge, len(bridges) - 1)
+        net = bridges[idx]
+        if net.name == "bridge":
+            self._set_note("기본 Docker 브릿지('bridge' / docker0)는 삭제할 수 없습니다.")
+            return
+        lines = [
+            f"네트워크 이름 : {net.name} ({net.id_short})",
+            f"Bridge Device : {net.bridge_dev}",
+            f"Subnet / GW   : {net.subnet} / {net.gateway}",
+            f"연결 컨테이너 : {len(net.containers)}개",
+        ]
+        if net.containers:
+            c_names = ", ".join(ep.name for ep in net.containers[:5])
+            lines.append(f"※ 경고: 연결된 컨테이너({c_names})가 있으면 삭제가 거부될 수 있습니다.")
+        lines.append("")
+        lines.append("정말로 이 브릿지 네트워크를 삭제하시겠습니까?")
+
+        def _do_delete() -> None:
+            ok, msg = self._run_external_action(["docker", "network", "rm", net.name])
+            if ok:
+                self._set_note(f"브릿지 네트워크 삭제 완료: {net.name}")
+            else:
+                self._set_note(f"브릿지 삭제 실패: {msg}", duration=6.0)
+            self.store.trigger_refresh()
+
+        self._action_modal = ConfirmActionModal(
+            title="CONFIRM DELETE BRIDGE",
+            lines=lines,
+            confirm_label="삭제",
+            cancel_label="취소",
+            danger=True,
+            on_confirm=_do_delete,
+        )
+
+    def _apply_bridge_modify(
+        self, old_net: BridgeNetworkRecord, form: Dict[str, str]
+    ) -> None:
+        disconnected: List[BridgeContainerEndpoint] = []
+        # 1. 연결된 컨테이너 일시 분리
+        for ep in old_net.containers:
+            ok, msg = self._run_external_action(
+                ["docker", "network", "disconnect", old_net.name, ep.container_id]
+            )
+            if not ok:
+                # 이미 분리한 컨테이너 재연결 롤백
+                for prev_ep in disconnected:
+                    self._run_external_action(
+                        ["docker", "network", "connect", old_net.name, prev_ep.container_id]
+                    )
+                self._set_note(f"수정 중단 (컨테이너 분리 실패: {ep.name} - {msg})", duration=6.0)
+                return
+            disconnected.append(ep)
+
+        # 2. 기존 네트워크 삭제
+        ok_rm, msg_rm = self._run_external_action(["docker", "network", "rm", old_net.name])
+        if not ok_rm:
+            for prev_ep in disconnected:
+                self._run_external_action(
+                    ["docker", "network", "connect", old_net.name, prev_ep.container_id]
+                )
+            self._set_note(f"수정 실패 (기존 네트워크 삭제 불가: {msg_rm})", duration=6.0)
+            return
+
+        # 3. 새 설정으로 네트워크 생성
+        create_cmd = build_bridge_create_cmd(
+            form["name"], form["bridge_dev"], form["subnet"], form["gateway"]
+        )
+        ok_cr, msg_cr = self._run_external_action(create_cmd)
+        if not ok_cr:
+            # 기존 설정으로 롤백 시도
+            if old_net.subnet != "-" and old_net.gateway != "-":
+                rollback_cmd = build_bridge_create_cmd(
+                    old_net.name, old_net.bridge_dev, old_net.subnet, old_net.gateway
+                )
+                self._run_external_action(rollback_cmd)
+                for prev_ep in disconnected:
+                    self._run_external_action(
+                        ["docker", "network", "connect", old_net.name, prev_ep.container_id]
+                    )
+            self._set_note(f"수정 실패 (새 네트워크 생성 오류, 원복 시도): {msg_cr}", duration=6.0)
+            self.store.trigger_refresh()
+            return
+
+        # 4. 분리했던 컨테이너 재연결
+        reconn_fail = 0
+        for ep in disconnected:
+            ok_rc, _ = self._run_external_action(
+                ["docker", "network", "connect", form["name"].strip(), ep.container_id]
+            )
+            if not ok_rc:
+                reconn_fail += 1
+
+        if reconn_fail:
+            self._set_note(
+                f"브릿지 수정 완료({form['name']}), 일부 컨테이너 재연결 실패({reconn_fail}개)",
+                duration=6.0,
+            )
+        else:
+            self._set_note(f"브릿지 네트워크 수정 완료: {form['name']}")
+        self.store.trigger_refresh()
+
+    def _open_inspect_modal(
+        self,
+        containers: Sequence[ContainerRecord],
+        images: Sequence[ImageRecord],
+        bridges: Sequence[BridgeNetworkRecord],
+    ) -> None:
         if self.focus_panel == 0:
             if self.active_tab == "containers":
-                if not snapshot.containers:
+                if not containers:
                     return
-                idx = min(self.sel_containers, len(snapshot.containers) - 1)
-                c = snapshot.containers[idx]
+                idx = min(self.sel_containers, len(containers) - 1)
+                c = containers[idx]
                 fields = [
                     ("NAMES", c.names),
                     ("CONTAINER ID", c.id_full),
+                    ("LAUNCH MODE", c.launch.summary()),
+                    ("COMPOSE WORKDIR", c.launch.compose_workdir or "-"),
+                    ("COMPOSE FILES", ", ".join(c.launch.compose_files) or "-"),
+                    ("SYSTEMD UNIT", c.launch.systemd_unit or "-"),
                     ("IMAGE", c.image),
                     ("STATUS", c.status),
                     ("STATE", c.state),
@@ -2068,16 +3257,17 @@ class TuiApp:
                 ]
                 self._inspect_modal = InspectModal(f"INSPECT CONTAINER: {c.names}", fields)
             else:
-                if not snapshot.images:
+                if not images:
                     return
-                idx = min(self.sel_images, len(snapshot.images) - 1)
-                img = snapshot.images[idx]
+                idx = min(self.sel_images, len(images) - 1)
+                img = images[idx]
                 fields = [
                     ("REPOSITORY", img.repository),
                     ("TAG", img.tag),
                     ("IMAGE ID", img.id_full),
                     ("CREATED", img.created),
-                    ("SIZE", img.size),
+                    ("DISK USAGE", img.disk_usage or img.size),
+                    ("EXTRA", "U (In Use)" if img.extra == "U" else "-"),
                     ("DIGEST", img.digest or "-"),
                     ("CONTAINERS", img.containers or "-"),
                 ]
@@ -2085,10 +3275,10 @@ class TuiApp:
                     f"INSPECT IMAGE: {img.repository}:{img.tag}", fields
                 )
         else:
-            if not snapshot.networks:
+            if not bridges:
                 return
-            idx = min(self.sel_bridge, len(snapshot.networks) - 1)
-            net = snapshot.networks[idx]
+            idx = min(self.sel_bridge, len(bridges) - 1)
+            net = bridges[idx]
             ep_lines = "\n".join(
                 f"- {ep.name} (ID: {ep.container_id}) | IPv4: {ep.ipv4_address} | MAC: {ep.mac_address}"
                 for ep in net.containers
@@ -2112,9 +3302,10 @@ class TuiApp:
             self._inspect_modal = InspectModal(f"INSPECT BRIDGE: {net.name}", fields)
 
     def _open_column_modal(self) -> None:
-        cols = self.col_mgr.get_all_columns(self.active_tab)
+        target_table = self.active_tab if self.focus_panel == 0 else "bridges"
+        cols = self.col_mgr.get_all_columns(target_table)
         self._col_modal = ColumnConfigModal(
-            self.active_tab, cols, self.col_mgr.config_path
+            target_table, cols, self.col_mgr.config_path
         )
 
     def _adjust_vertical_ratio(self, delta: float) -> None:
@@ -2140,17 +3331,77 @@ class TuiApp:
     def _toggle_top_tab(self) -> None:
         self.active_tab = "images" if self.active_tab == "containers" else "containers"
 
-    def _handle_key(self, ch: int, snapshot: MonitorSnapshot) -> None:
+    def _handle_key(
+        self,
+        ch: int,
+        snapshot: MonitorSnapshot,
+        containers: Sequence[ContainerRecord],
+        images: Sequence[ImageRecord],
+        bridges: Sequence[BridgeNetworkRecord],
+        alt_digit: Optional[int] = None,
+    ) -> None:
+        if alt_digit is not None:
+            if (
+                self._action_modal is None
+                and self._inspect_modal is None
+                and self._col_modal is None
+                and self._bridge_modal is None
+            ):
+                self._toggle_sort_by_digit(alt_digit)
+            return
+
         if ch == -1 or ch == curses.KEY_RESIZE:
             return
 
-        # 모달이 열려 있으면 모달로 키 라우팅
-        if self._quit_modal is not None:
-            keep_open, confirmed = self._quit_modal.handle_key(ch)
+        # 모달 키 라우팅 (우선순위: Action/Quit -> BridgeForm -> Inspect -> ColumnConfig)
+        if self._action_modal is not None:
+            keep_open, confirmed = self._action_modal.handle_key(ch)
             if not keep_open:
-                self._quit_modal = None
+                modal = self._action_modal
+                self._action_modal = None
                 if confirmed:
-                    self._running = False
+                    if isinstance(modal, ConfirmQuitModal):
+                        self._running = False
+                    elif modal.on_confirm is not None:
+                        modal.on_confirm()
+            return
+
+        if self._bridge_modal is not None:
+            keep_open, submitted = self._bridge_modal.handle_key(ch)
+            if not keep_open:
+                modal = self._bridge_modal
+                self._bridge_modal = None
+                if submitted is not None:
+                    if modal.mode == "create":
+                        cmd = build_bridge_create_cmd(
+                            submitted["name"],
+                            submitted["bridge_dev"],
+                            submitted["subnet"],
+                            submitted["gateway"],
+                        )
+                        ok, msg = self._run_external_action(cmd)
+                        if ok:
+                            self._set_note(f"브릿지 네트워크 생성 완료: {submitted['name']}")
+                        else:
+                            self._set_note(f"브릿지 생성 실패: {msg}", duration=6.0)
+                        self.store.trigger_refresh()
+                    elif modal.target_net is not None:
+                        old_net = modal.target_net
+                        lines = [
+                            f"변경 전 : {old_net.name} | Dev={old_net.bridge_dev} | {old_net.subnet} (GW {old_net.gateway})",
+                            f"변경 후 : {submitted['name']} | Dev={submitted['bridge_dev'] or '(자동)'} | {submitted['subnet']} (GW {submitted['gateway']})",
+                            f"연결 컨테이너: {len(old_net.containers)}개 (수정 시 일시 분리 후 재생성 및 재연결 수행)",
+                            "",
+                            "입력한 내용으로 브릿지 네트워크를 수정하시겠습니까?",
+                        ]
+                        self._action_modal = ConfirmActionModal(
+                            title="CONFIRM MODIFY BRIDGE",
+                            lines=lines,
+                            confirm_label="수정 적용",
+                            cancel_label="취소",
+                            danger=True,
+                            on_confirm=lambda o=old_net, f=submitted: self._apply_bridge_modify(o, f),
+                        )
             return
 
         if self._inspect_modal is not None:
@@ -2159,31 +3410,27 @@ class TuiApp:
             return
 
         if self._col_modal is not None:
-            defaults = (
-                DEFAULT_CONTAINER_COLUMNS
-                if self._col_modal.table_name == "containers"
-                else DEFAULT_IMAGE_COLUMNS
-            )
+            defaults = self.col_mgr.get_defaults(self._col_modal.table_name)
             keep_open, do_save = self._col_modal.handle_key(ch, defaults)
             if not keep_open:
                 if do_save:
-                    self.col_mgr.set_columns(
-                        self._col_modal.table_name, self._col_modal.columns
-                    )
+                    tname = self._col_modal.table_name
+                    self.col_mgr.set_columns(tname, self._col_modal.columns)
                     ok, msg = self.col_mgr.save()
                     if ok:
-                        self._set_note(f"컬럼 설정 저장 완료: {msg}")
+                        self._set_note(f"[{tname.upper()}] 컬럼 설정 저장 완료: {msg}")
                     else:
                         self._set_note(f"컬럼 설정 저장 실패: {msg}")
-                    # 가로 스크롤 초기화
-                    if self._col_modal.table_name == "containers":
+                    if tname == "containers":
                         self.h_offset_containers = 0
-                    else:
+                    elif tname == "images":
                         self.h_offset_images = 0
+                    else:
+                        self.h_offset_bridge = 0
                 self._col_modal = None
             return
 
-        # 리사이즈 모드 처리 (w 키로 진입, 일반 방향키로 높이/넓이/탭 조절)
+        # 리사이즈 모드
         if self._resize_mode:
             if ch in (27, 10, 13, curses.KEY_ENTER, ord("w"), ord("W")):
                 self._resize_mode = False
@@ -2223,13 +3470,13 @@ class TuiApp:
 
         # 글로벌 단축키
         if ch in (ord("q"), ord("Q")):
-            self._quit_modal = ConfirmQuitModal()
+            self._action_modal = ConfirmQuitModal()
             return
         if ch in (ord("w"), ord("W")):
             self._resize_mode = True
             self._set_note("리사이즈 모드 진입 (↑/↓ 높이, ←/→ 넓이·탭, Esc/w 종료)")
             return
-        if ch == 9:  # Tab: 패널 전환 (Top -> Bridge List -> Bridge Detail)
+        if ch == 9:
             self.focus_panel = (self.focus_panel + 1) % 3
             return
         if ch == ord("1"):
@@ -2243,11 +3490,11 @@ class TuiApp:
         if ch == ord("3"):
             self.focus_panel = 1
             return
-        if ch in (curses.KEY_F2, ord("s"), ord("S")):
+        if ch in (curses.KEY_F2, ord("c"), ord("C")):
             self._open_column_modal()
             return
         if ch in (ord("i"), ord("I")):
-            self._open_inspect_modal(snapshot)
+            self._open_inspect_modal(containers, images, bridges)
             return
         if ch in (ord("p"), ord("P"), ord(" ")):
             paused = not self.store.is_paused()
@@ -2273,7 +3520,6 @@ class TuiApp:
             self._set_note(f"갱신 주기: {new_iv:.1f}s")
             return
 
-        # Shift+화살표 즉시 크기 조절 (모든 패널 공통 높이 조절)
         if _is_shift_up(ch):
             self._adjust_vertical_ratio(-0.05)
             return
@@ -2281,13 +3527,22 @@ class TuiApp:
             self._adjust_vertical_ratio(0.05)
             return
 
-        # 포커스 패널별 이동/스크롤/전환/넓이 조절
+        # 패널별 전용 단축키 및 이동
         if self.focus_panel == 0:
             if ch in (curses.KEY_LEFT, curses.KEY_RIGHT) or _is_shift_left(ch) or _is_shift_right(ch):
                 self._toggle_top_tab()
                 return
             if self.active_tab == "containers":
-                count = len(snapshot.containers)
+                if ch in (ord("s"), ord("S")):
+                    self._trigger_container_action(containers, "start")
+                    return
+                if ch in (ord("d"), ord("D")):
+                    self._trigger_container_action(containers, "down")
+                    return
+                if ch in (ord("x"), ord("X")):
+                    self._trigger_container_action(containers, "stop")
+                    return
+                count = len(containers)
                 if ch in (curses.KEY_UP, ord("k")):
                     self.sel_containers = max(0, self.sel_containers - 1)
                 elif ch in (curses.KEY_DOWN, ord("j")) and count > 0:
@@ -2304,10 +3559,10 @@ class TuiApp:
                     self.h_offset_containers = max(0, self.h_offset_containers - 6)
                 elif ch in (ord("]"), ord("l")):
                     self.h_offset_containers = min(
-                        self._last_max_h_offset, self.h_offset_containers + 6
+                        self._last_max_h_top, self.h_offset_containers + 6
                     )
             else:
-                count = len(snapshot.images)
+                count = len(images)
                 if ch in (curses.KEY_UP, ord("k")):
                     self.sel_images = max(0, self.sel_images - 1)
                 elif ch in (curses.KEY_DOWN, ord("j")) and count > 0:
@@ -2324,16 +3579,33 @@ class TuiApp:
                     self.h_offset_images = max(0, self.h_offset_images - 6)
                 elif ch in (ord("]"), ord("l")):
                     self.h_offset_images = min(
-                        self._last_max_h_offset, self.h_offset_images + 6
+                        self._last_max_h_top, self.h_offset_images + 6
                     )
         elif self.focus_panel == 1:
+            if ch in (ord("n"), ord("N")):
+                self._open_bridge_create(snapshot)
+                return
+            if ch in (ord("e"), ord("E")):
+                self._open_bridge_edit(snapshot, bridges)
+                return
+            if ch in (ord("d"), ord("D")):
+                self._open_bridge_delete(bridges)
+                return
             if ch == curses.KEY_LEFT or _is_shift_left(ch):
                 self._adjust_horizontal_ratio(-0.04)
                 return
             if ch == curses.KEY_RIGHT or _is_shift_right(ch):
                 self._adjust_horizontal_ratio(0.04)
                 return
-            count = len(snapshot.networks)
+            if ch in (ord("["), ord("h")):
+                self.h_offset_bridge = max(0, self.h_offset_bridge - 6)
+                return
+            if ch in (ord("]"), ord("l")):
+                self.h_offset_bridge = min(
+                    self._last_max_h_bridge, self.h_offset_bridge + 6
+                )
+                return
+            count = len(bridges)
             prev = self.sel_bridge
             if ch in (curses.KEY_UP, ord("k")):
                 self.sel_bridge = max(0, self.sel_bridge - 1)
@@ -2364,6 +3636,7 @@ class TuiApp:
                 self.detail_scroll = 0
 
     def run(self, stdscr: Any) -> int:
+        self._stdscr = stdscr
         if hasattr(curses, "set_escdelay"):
             try:
                 curses.set_escdelay(25)
@@ -2380,17 +3653,18 @@ class TuiApp:
 
         while self._running:
             snapshot = self.store.get_snapshot()
-            # 인덱스 경계 보정
-            if snapshot.containers:
-                self.sel_containers = min(self.sel_containers, len(snapshot.containers) - 1)
+            containers, images, bridges = self._get_sorted_views(snapshot)
+
+            if containers:
+                self.sel_containers = min(self.sel_containers, len(containers) - 1)
             else:
                 self.sel_containers = 0
-            if snapshot.images:
-                self.sel_images = min(self.sel_images, len(snapshot.images) - 1)
+            if images:
+                self.sel_images = min(self.sel_images, len(images) - 1)
             else:
                 self.sel_images = 0
-            if snapshot.networks:
-                self.sel_bridge = min(self.sel_bridge, len(snapshot.networks) - 1)
+            if bridges:
+                self.sel_bridge = min(self.sel_bridge, len(bridges) - 1)
             else:
                 self.sel_bridge = 0
 
@@ -2416,43 +3690,56 @@ class TuiApp:
                 safe_addstr(stdscr, max(1, max_y // 2), 1, msg, colors["status_other"])
             else:
                 cols = self.col_mgr.get_visible_columns(self.active_tab)
+                skey, sasc = self.sort_state[self.active_tab]
                 if self.active_tab == "containers":
-                    self.scroll_containers, self._last_max_h_offset = renderer.render_top_panel(
+                    self.scroll_containers, self._last_max_h_top = renderer.render_top_panel(
                         stdscr,
                         layout.top_panel,
                         snapshot,
                         "containers",
                         self.focus_panel == 0,
                         cols,
+                        containers,
                         self.sel_containers,
                         self.scroll_containers,
                         self.h_offset_containers,
+                        skey,
+                        sasc,
                     )
                 else:
-                    self.scroll_images, self._last_max_h_offset = renderer.render_top_panel(
+                    self.scroll_images, self._last_max_h_top = renderer.render_top_panel(
                         stdscr,
                         layout.top_panel,
                         snapshot,
                         "images",
                         self.focus_panel == 0,
                         cols,
+                        images,
                         self.sel_images,
                         self.scroll_images,
                         self.h_offset_images,
+                        skey,
+                        sasc,
                     )
 
-                self.scroll_bridge = renderer.render_bridge_list(
+                b_cols = self.col_mgr.get_visible_columns("bridges")
+                b_skey, b_sasc = self.sort_state["bridges"]
+                self.scroll_bridge, self._last_max_h_bridge = renderer.render_bridge_list(
                     stdscr,
                     layout.bridge_list,
-                    snapshot,
+                    b_cols,
+                    bridges,
                     self.focus_panel == 1,
                     self.sel_bridge,
                     self.scroll_bridge,
+                    self.h_offset_bridge,
+                    b_skey,
+                    b_sasc,
                 )
 
                 sel_net = (
-                    snapshot.networks[self.sel_bridge]
-                    if snapshot.networks and 0 <= self.sel_bridge < len(snapshot.networks)
+                    bridges[self.sel_bridge]
+                    if bridges and 0 <= self.sel_bridge < len(bridges)
                     else None
                 )
                 self.detail_scroll = renderer.render_bridge_detail(
@@ -2468,8 +3755,10 @@ class TuiApp:
                 stdscr, layout.footer, status_note=note, resize_mode=self._resize_mode
             )
 
-            if self._quit_modal is not None:
-                self._quit_modal.render(stdscr, colors)
+            if self._action_modal is not None:
+                self._action_modal.render(stdscr, colors)
+            elif self._bridge_modal is not None:
+                self._bridge_modal.render(stdscr, colors)
             elif self._inspect_modal is not None:
                 self._inspect_modal.render(stdscr, colors)
             elif self._col_modal is not None:
@@ -2480,7 +3769,20 @@ class TuiApp:
                 ch = stdscr.getch()
             except KeyboardInterrupt:
                 break
-            self._handle_key(ch, snapshot)
+
+            alt_digit: Optional[int] = None
+            if ch == 27:
+                # ESC 직후 논블로킹 1바이트를 읽어 Alt+1..9 와 순수 ESC를 즉시 구분
+                stdscr.nodelay(True)
+                try:
+                    nxt = stdscr.getch()
+                finally:
+                    stdscr.nodelay(False)
+                    stdscr.timeout(150)
+                if ord("1") <= nxt <= ord("9"):
+                    alt_digit = nxt - ord("0")
+
+            self._handle_key(ch, snapshot, containers, images, bridges, alt_digit=alt_digit)
 
         return 0
 
@@ -2519,7 +3821,6 @@ def render_once_output(
 
     term_w = max(80, shutil.get_terminal_size(fallback=(100, 30)).columns)
 
-    # Containers
     print(f"\n{CLR.bold}[1] CONTAINERS ({len(snapshot.containers)}){CLR.reset}")
     c_cols = col_mgr.get_visible_columns("containers")
     c_widths = LayoutEngine.compute_column_widths(c_cols, term_w - 2, gap=2)
@@ -2529,7 +3830,6 @@ def render_once_output(
     for rec in snapshot.containers:
         print("  " + "  ".join(pad_display(rec.get_field(c.key), w) for c, w in zip(c_cols, c_widths)))
 
-    # Images
     print(f"\n{CLR.bold}[2] IMAGES ({len(snapshot.images)}){CLR.reset}")
     i_cols = col_mgr.get_visible_columns("images")
     i_widths = LayoutEngine.compute_column_widths(i_cols, term_w - 2, gap=2)
@@ -2539,7 +3839,6 @@ def render_once_output(
     for rec in snapshot.images:
         print("  " + "  ".join(pad_display(rec.get_field(c.key), w) for c, w in zip(i_cols, i_widths)))
 
-    # Bridge Networks
     print(f"\n{CLR.bold}[3] BRIDGE NETWORKS ({len(snapshot.networks)}){CLR.reset}")
     if not snapshot.networks:
         print("  (브릿지 네트워크 없음)")
@@ -2567,7 +3866,7 @@ def print_help() -> None:
 설명:
   터미널 분할 환경(Terminator, tmux 등)에서 Rootful 및 Rootless Docker의
   컨테이너, 이미지, 브릿지 네트워크(실시간 RX/TX 및 연결 컨테이너)를
-  실시간으로 모니터링하는 순수 Python 3 표준 라이브러리 TUI 도구입니다.
+  실시간으로 모니터링·제어하는 순수 Python 3 표준 라이브러리 TUI 도구입니다.
 
 옵션 (Long Option 전용):
   --interval <초>          화면 및 데이터 갱신 주기 지정 (기본값: 1.0, 범위: 0.5 ~ 60.0)
@@ -2588,9 +3887,12 @@ TUI 단축키:
   ← / →                    [1],[2] 포커스 시 Panel [1]<->[2] 전환 / [3] 포커스 시 넓이 조절
   Shift+↑ / Shift+↓        상단/하단 패널 높이 조절 (config.json 자동 저장)
   w                        리사이즈 모드 토글 (일반 방향키 ↑/↓/←/→ 로 높이·넓이 조절)
-  [ / ] 또는 h / l         긴 컬럼 텍스트 가로 스크롤
+  Alt+1 ~ Alt+9            현재 포커스 패널의 N번째 컬럼 기준 정렬 (오름차순/내림차순 토글)
+  [ / ] 또는 h / l         긴 컬럼 텍스트 가로 스크롤 ([1], [2], [3] 공통)
   i 또는 I                 선택 항목 전체 필드 Inspect 상세 팝업 열기
-  F2 또는 s                htop 스타일 컬럼 표시/순서 설정 모달 열기 (config.json 저장)
+  F2 또는 c                htop 스타일 컬럼 표시/순서 설정 모달 열기 ([1], [2], [3] 공통)
+  [1] S/s, D/d, X/x        컨테이너 Start / Down(compose 전용) / Stop (실행방식 자동 감지)
+  [3] N/n, E/e, D/d        브릿지 네트워크 Create / Modify / Delete (IPv4/Subnet/중첩 검증)
   + / -                    실시간 갱신 주기 증가 / 감소
   p 또는 Space             모니터링 일시정지 / 재개
   r                        즉시 새로고침
@@ -2668,7 +3970,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         verbose=args.verbose,
     )
 
-    # 비대화형 스냅샷 모드 (--once)
     if args.once:
         spinner = StepSpinner(enabled=(not args.verbose))
 
@@ -2688,7 +3989,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         spinner.clear_all()
         return render_once_output(snap, col_mgr, args.output_format)
 
-    # 대화형 TUI 모드
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(
             "[ERROR] 대화형 터미널(TTY)이 아닙니다. 비대화형 환경에서는 '--once' 옵션을 사용하세요.",

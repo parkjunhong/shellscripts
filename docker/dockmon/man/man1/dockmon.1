@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.1" "User Commands"
+.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.2" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -18,8 +18,8 @@ Rootful 및 Rootless Docker 환경의 컨테이너(\fBdocker container ls \-al\f
 \fBRootful 및 Rootless Docker 환경 자동 감지\fR:
 \fBdocker info\fR 보안 옵션과 \fBDOCKER_HOST\fR를 검사하여 실행 모드를 자동 판별합니다.
 Rootful 환경에서는 호스트의 \fI/proc/net/dev\fR를 직접 조회하며,
-Rootless 환경에서는 \fBrootlesskit\fR 자식 프로세스 PID를 탐색해 \fBnsenter\fR로 네트워크 네임스페이스의
-\fI/proc/net/dev\fR 통계를 실시간 수집합니다.
+Rootless 환경에서는 \fBdockerd\-rootless/child_pid\fR 및 \fBdockerd\fR PID를 탐색해
+\fI/proc/<pid>/net/dev\fR 직접 읽기 우선(\fBnsenter\fR 폴백)으로 네트워크 네임스페이스 통계를 실시간 수집합니다.
 .IP \(bu 2
 \fB3\-패널 분할 대시보드 및 비동기 백그라운드 수집\fR:
 상단 탭(\fB[1] CONTAINERS\fR / \fB[2] IMAGES\fR), 하단 좌측(\fB[3] BRIDGE NETWORKS\fR),
@@ -30,9 +30,14 @@ UI 입력 블로킹을 방지합니다.
 컬럼별 최소 폭과 가중치 기반 동적 폭 분배, 가로 스크롤(\fB[/]\fR 또는 \fBh/l\fR),
 그리고 선택 행의 전체 필드를 자동 줄바꿈으로 표시하는 \fBi\fR Inspect 모달을 제공합니다.
 .IP \(bu 2
-\fBhtop 스타일 컬럼 설정 및 영속화\fR:
-\fBF2\fR 또는 \fBs\fR 키로 컨테이너/이미지 테이블의 컬럼 표시 여부와 출력 순서를 대화형으로 편집하고
-\fI~/.config/dockmon/config.json\fR에 즉시 저장합니다.
+\fBhtop 스타일 컬럼 설정 및 영속화 ([1], [2], [3] 전 패널)\fR:
+\fBF2\fR 또는 \fBc\fR 키로 컨테이너, 이미지(\fBDISK USAGE\fR, \fBEXTRA(U)\fR 포함), 브릿지 네트워크 테이블의
+컬럼 표시 여부와 출력 순서를 대화형으로 편집하고 \fI~/.config/dockmon/config.json\fR에 즉시 저장합니다.
+.IP \(bu 2
+\fB컨테이너 제어([S/D/X]) 및 브릿지 CRUD([N/E/D]) · 컬럼 정렬(Alt+숫자)\fR:
+컨테이너 실행 방식(\fBdocker compose\fR / \fBsystemd\fR / \fBdocker\fR)을 자동 감지해 안전한 시작·중지·종료 명령을 제공하며,
+브릿지 생성·수정·삭제 시 IPv4/CIDR/Gateway/서브넷 중첩(Overlap) 사전 검증 및 2차 확인 팝업을 수행합니다.
+모든 패널에서 \fBAlt+1\fR~\fBAlt+9\fR로 표시 컬럼 기준 오름차순/내림차순 정렬을 토글합니다.
 .IP \(bu 2
 \fBZero\-Dependency 순수 Python 3 표준 라이브러리 구현\fR:
 외부 패키지 설치 없이 Python 3.8+ 표준 라이브러리(\fBcurses\fR, \fBsubprocess\fR, \fBthreading\fR 등)만으로
@@ -90,14 +95,23 @@ UI 입력 블로킹을 방지합니다.
 .B w
 리사이즈 모드 토글 (일반 방향키 \fB↑/↓/←/→\fR로 패널 높이·넓이 조절 및 \fBEsc/w\fR 종료).
 .TP
+.B Alt+1 ~ Alt+9
+현재 포커스된 패널(\fB[1]\fR, \fB[2]\fR, \fB[3]\fR)의 N번째 표시 컬럼 기준으로 정렬 (오름차순/내림차순 토글).
+.TP
 .B [ / ] 또는 h / l
-상단 컨테이너/이미지 테이블의 가로 스크롤 이동.
+현재 포커스 테이블(\fB[1]\fR, \fB[2]\fR, \fB[3]\fR)의 가로 스크롤 이동.
 .TP
 .B i / I
 선택된 컨테이너, 이미지 또는 브릿지 네트워크의 전체 필드 Inspect 팝업 열기.
 .TP
-.B F2 / s
-\fBhtop\fR 스타일 컬럼 표시 및 순서 설정 모달 열기.
+.B F2 / c
+\fBhtop\fR 스타일 컬럼 표시 및 순서 설정 모달 열기 (\fB[1]\fR, \fB[2]\fR, \fB[3]\fR 공통).
+.TP
+.B [1] S/s, D/d, X/x
+선택된 컨테이너의 실행 방식(\fBcompose\fR / \fBsystemd\fR / \fBdocker\fR)에 따른 Start, Down(\fBcompose\fR 전용), Stop 제어 (실행 전 확인 팝업 표시).
+.TP
+.B [3] N/n, E/e, D/d
+브릿지 네트워크 Create(생성), Modify(수정, 2차 확인), Delete(삭제, 2차 확인) 수행 (IPv4/CIDR/Gateway/중첩 충돌 검증 포함).
 .TP
 .B + / \-
 실시간 갱신 주기 증가 또는 감소.
