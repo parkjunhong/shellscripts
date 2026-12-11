@@ -8,7 +8,7 @@
 
 1. **Rootful 및 Rootless Docker 환경 자동 감지**
    * `docker info`의 `SecurityOptions` 및 `DOCKER_HOST`를 검사하여 실행 모드를 자동 판별합니다.
-   * Rootful 환경에서는 호스트 `/proc/net/dev`를 직접 읽고, Rootless 환경에서는 `rootlesskit` 자식 프로세스 PID를 탐색해 `nsenter`로 네트워크 네임스페이스의 `/proc/net/dev` 통계를 실시간 수집합니다.
+   * Rootful 환경에서는 호스트 `/proc/net/dev`를 직접 읽고, Rootless 환경에서는 `dockerd-rootless/child_pid` 및 `dockerd` PID를 탐색해 `/proc/<pid>/net/dev` 직접 읽기(`nsenter` 폴백)로 네트워크 네임스페이스 통계를 실시간 수집합니다.
 2. **Zero-Dependency 순수 Python 3 표준 라이브러리 구현**
    * 외부 `pip` 패키지 없이 Python 3.8+ 내장 라이브러리(`curses`, `subprocess`, `threading`, `json` 등)만으로 폐쇄망 및 최소 설치 서버에서 즉시 실행됩니다.
 3. **3-패널 실시간 TUI 대시보드 및 비동기 데이터 수집**
@@ -18,8 +18,12 @@
    * 컬럼별 최소 폭과 가중치 기반 동적 컬럼 폭 분배
    * 가로 스크롤(`[ / ]` 또는 `h / l`)을 통한 긴 이미지명·다중 포트 바인딩 즉시 열람
    * `i` / `I` 키로 선택 항목의 전체 필드를 자동 줄바꿈으로 확인하는 상세 Inspect 모달
-5. **`htop` 스타일 컬럼 설정 모달 및 설정 영속화**
-   * `F2` 또는 `s` 키로 컨테이너/이미지 테이블의 컬럼 표시 여부와 출력 순서를 편집하고 `~/.config/dockmon/config.json`(또는 `$XDG_CONFIG_HOME/dockmon/config.json`)에 영속 저장합니다.
+5. **`htop` 스타일 컬럼 설정 모달 및 영속화 (`[1]`, `[2]`, `[3]` 전 패널)**
+   * `F2` 또는 `c` 키로 컨테이너, 이미지(`DISK USAGE`, `EXTRA(U)` 기본 포함), 브릿지 네트워크 테이블의 컬럼 표시 여부와 출력 순서를 편집하고 `~/.config/dockmon/config.json`(또는 `$XDG_CONFIG_HOME/dockmon/config.json`)에 영속 저장합니다.
+6. **실시간 리소스 제어 및 컬럼 정렬 (`Alt+1..9`)**
+   * **`[1] CONTAINERS` 제어**: `docker compose` / `systemd` / `docker` 실행 방식을 자동 감지하여 `[S/s] Start`, `[D/d] Down`(`compose` 전용), `[X/x] Stop` 명령을 2차 확인 팝업과 함께 안전하게 실행합니다.
+   * **`[3] BRIDGE NETWORKS` CRUD**: `[N/n] New`, `[E/e] Edit`, `[D/d] Delete` 명령으로 브릿지 네트워크를 관리하며, IPv4/CIDR/Gateway 유효성·기존 Docker 네트워크 및 시스템 라우팅 대역 중첩(Overlap)을 사전 검증합니다.
+   * **전 패널 정렬**: `[1]`, `[2]`, `[3]` 어디서나 `Alt+1`~`Alt+9`로 N번째 표시 컬럼 기준 오름차순/내림차순 정렬을 토글합니다.
 
 ---
 
@@ -49,9 +53,12 @@
 | `←` / `→` | `[1]`, `[2]` 포커스 시 Panel `[1]` ↔ `[2]` 전환 / `[3]` 포커스 시 브릿지 목록 넓이 조절 |
 | `Shift+↑` / `Shift+↓` | 상단/하단 패널 높이 조절 (`config.json` 자동 저장) |
 | `w` | 리사이즈 모드 토글 (일반 방향키 `↑/↓/←/→`로 높이·넓이 조절, `Esc`/`w` 종료) |
-| `[` / `]` 또는 `h` / `l` | 상단 테이블 가로 스크롤 |
+| `Alt+1` ~ `Alt+9` | 현재 포커스 패널(`[1]`, `[2]`, `[3]`)의 N번째 표시 컬럼 기준 정렬 토글 (▲/▼) |
+| `[` / `]` 또는 `h` / `l` | 현재 포커스 테이블(`[1]`, `[2]`, `[3]`) 가로 스크롤 |
 | `i` 또는 `I` | 선택된 컨테이너·이미지·브릿지 네트워크 전체 필드 Inspect 팝업 열기 |
-| `F2` 또는 `s` | `htop` 스타일 컬럼 표시/순서 설정 모달 열기 (`config.json` 저장) |
+| `F2` 또는 `c` | `htop` 스타일 컬럼 표시/순서 설정 모달 열기 (`[1]`, `[2]`, `[3]` 공통, `config.json` 저장) |
+| `[1] S/s`, `D/d`, `X/x` | 선택된 컨테이너 Start / Down(`compose` 전용) / Stop (실행방식 자동 감지 + 확인 팝업) |
+| `[3] N/n`, `E/e`, `D/d` | 브릿지 네트워크 Create / Modify(2차 확인) / Delete(2차 확인) 및 IPv4·Subnet 중첩 검증 |
 | `+` / `-` | 실시간 갱신 주기 증가 / 감소 |
 | `p` 또는 `Space` | 백그라운드 갱신 일시정지 / 재개 |
 | `r` | 즉시 수동 새로고침 |
