@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import copy
 import curses
 from dataclasses import asdict, dataclass, field
@@ -31,13 +32,14 @@ import sys
 import textwrap
 import threading
 import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.11.3"
+SCRIPT_FILE_VERSION = "2026.12.11.4"
 DISPLAY_VERSION = "v1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
+DOCS_URL = "https://github.com/parkjunhong/shellscripts/blob/main/docker/dockmon/README.md"
 
 MIN_REFRESH_INTERVAL = 0.5
 MAX_REFRESH_INTERVAL = 60.0
@@ -361,9 +363,13 @@ class ContainerRecord:
     size: str
     labels: str = ""
     launch: LaunchInfo = field(default_factory=LaunchInfo)
+    is_virtual_down: bool = False
+    registry_key: str = ""
 
     @property
     def is_running(self) -> bool:
+        if self.is_virtual_down:
+            return False
         st = self.state.lower()
         if st:
             return st in ("running", "restarting", "paused")
@@ -440,7 +446,7 @@ class BridgeNetworkRecord:
     containers: List[BridgeContainerEndpoint] = field(default_factory=list)
 
     def get_field(self, key: str) -> str:
-        iface = self.bridge_dev if self.name == "bridge" else self.name
+        iface = f"{self.name} ({self.bridge_dev})" if self.name == "bridge" else self.name
         ipv4 = self.gateway if self.gateway and self.gateway != "-" else self.subnet
         mapping = {
             "INTERFACE": iface,
@@ -1146,16 +1152,22 @@ def build_container_action_command(
                 cmd.extend(["-f", cf])
             if launch.compose_project:
                 cmd.extend(["-p", launch.compose_project])
-            cmd.append("start")
+            # down(컨테이너 미존재) 상태는 up -d로 재생성 기동, Exited/Stopped 상태는 start
+            if rec.is_virtual_down:
+                cmd.extend(["up", "-d"])
+            else:
+                cmd.append("start")
             if launch.compose_service:
                 cmd.append(launch.compose_service)
             cwd = launch.compose_workdir if (launch.compose_workdir and Path(launch.compose_workdir).is_dir()) else None
             return cmd, cwd, False, ""
+        if rec.is_virtual_down:
+            return None, None, False, "단독 docker down 항목은 재기동 명령을 복원할 수 없습니다."
         return ["docker", "start", rec.names], None, False, ""
 
     if action == "stop":
-        if not rec.is_running:
-            return None, None, False, "이미 중지된 컨테이너입니다."
+        if rec.is_virtual_down or not rec.is_running:
+            return None, None, False, "이미 중지(또는 down)된 컨테이너입니다."
         if launch.mode == "systemd" and launch.systemd_unit:
             if launch.systemd_scope == "user":
                 return ["systemctl", "--user", "stop", launch.systemd_unit], None, False, ""
@@ -1174,6 +1186,8 @@ def build_container_action_command(
         return ["docker", "stop", rec.names], None, False, ""
 
     if action == "down":
+        if rec.is_virtual_down:
+            return None, None, False, "이미 down 상태입니다."
         if launch.mode != "compose":
             return (
                 None,
@@ -1191,6 +1205,228 @@ def build_container_action_command(
         return cmd, cwd, False, ""
 
     return None, None, False, f"알 수 없는 제어 동작입니다: {action}"
+
+
+# ==============================================================================
+# [Core: Managed Container Registry (Persist & Reconcile down state)]
+# ==============================================================================
+
+def resolve_registry_path(config_path: Optional[Path] = None) -> Path:
+    """컨테이너 실행정보 영속 레지스트리(containers.json) 경로를 반환합니다."""
+    if config_path is not None:
+        return config_path.parent / "containers.json"
+    return resolve_default_config_path().parent / "containers.json"
+
+
+def make_container_registry_key(rec: ContainerRecord) -> str:
+    """compose 또는 systemd 관리 컨테이너의 고유 레지스트리 키를 생성합니다."""
+    launch = rec.launch
+    if launch.mode == "systemd" and launch.systemd_unit:
+        return f"systemd:{launch.systemd_scope or 'system'}:{launch.systemd_unit}:{rec.names}"
+    if launch.mode == "compose":
+        proj = launch.compose_project or rec.names
+        svc = launch.compose_service or rec.names
+        return f"compose:{proj}:{svc}:{rec.names}"
+    return ""
+
+
+def _is_systemd_unit_registered(unit_name: str, scope: str) -> bool:
+    if not unit_name:
+        return False
+    if scope == "user":
+        if (Path.home() / ".config" / "systemd" / "user" / unit_name).is_file():
+            return True
+        if shutil.which("systemctl"):
+            try:
+                res = run_cmd(["systemctl", "--user", "list-unit-files", unit_name, "--no-legend"], timeout=3.0)
+                return res.returncode == 0 and unit_name in res.stdout
+            except Exception:
+                return False
+        return False
+    for base in (Path("/etc/systemd/system"), Path("/lib/systemd/system"), Path("/usr/lib/systemd/system")):
+        if (base / unit_name).is_file():
+            return True
+    if shutil.which("systemctl"):
+        try:
+            res = run_cmd(["systemctl", "list-unit-files", unit_name, "--no-legend"], timeout=3.0)
+            return res.returncode == 0 and unit_name in res.stdout
+        except Exception:
+            return False
+    return False
+
+
+def _is_compose_source_valid(launch: LaunchInfo) -> bool:
+    for cf in launch.compose_files:
+        if cf and Path(cf).is_file():
+            return True
+    if launch.compose_workdir:
+        wd = Path(launch.compose_workdir)
+        if wd.is_dir():
+            for fname in ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"):
+                if (wd / fname).is_file():
+                    return True
+    return False
+
+
+class ContainerRegistry:
+    """compose/systemd 관리 컨테이너의 실행 정보를 영속 보존하고 down 상태 표시 및 현행화를 수행합니다."""
+
+    def __init__(self, registry_path: Optional[Path] = None, reconcile_interval_sec: float = 60.0) -> None:
+        self.registry_path = registry_path or resolve_registry_path()
+        self.reconcile_interval_sec = reconcile_interval_sec
+        self._lock = threading.Lock()
+        self._entries: Dict[str, Dict[str, Any]] = {}
+        self._last_reconcile: float = 0.0
+        self.load()
+        self.reconcile(force=True)
+
+    def load(self) -> None:
+        if not self.registry_path.is_file():
+            return
+        try:
+            data = json.loads(self.registry_path.read_text(encoding="utf-8"))
+        except Exception:
+            return
+        if not isinstance(data, dict):
+            return
+        entries = data.get("containers", {})
+        if isinstance(entries, dict):
+            with self._lock:
+                self._entries = {
+                    str(k): v for k, v in entries.items() if isinstance(v, dict)
+                }
+
+    def save(self) -> None:
+        with self._lock:
+            payload = {
+                "version": 1,
+                "containers": copy.deepcopy(self._entries),
+            }
+        try:
+            self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.registry_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, self.registry_path)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _entry_to_launch(entry: Dict[str, Any]) -> LaunchInfo:
+        l_raw = entry.get("launch", {})
+        if not isinstance(l_raw, dict):
+            return LaunchInfo()
+        cfiles = l_raw.get("compose_files", [])
+        if not isinstance(cfiles, list):
+            cfiles = []
+        return LaunchInfo(
+            mode=str(l_raw.get("mode", "docker")),
+            compose_project=str(l_raw.get("compose_project", "")),
+            compose_service=str(l_raw.get("compose_service", "")),
+            compose_workdir=str(l_raw.get("compose_workdir", "")),
+            compose_files=[str(x) for x in cfiles if x],
+            systemd_unit=str(l_raw.get("systemd_unit", "")),
+            systemd_scope=str(l_raw.get("systemd_scope", "")),
+        )
+
+    def _is_entry_still_valid(self, entry: Dict[str, Any]) -> bool:
+        launch = self._entry_to_launch(entry)
+        if launch.mode == "systemd":
+            return _is_systemd_unit_registered(launch.systemd_unit, launch.systemd_scope)
+        if launch.mode == "compose":
+            return _is_compose_source_valid(launch)
+        return False
+
+    def reconcile(self, force: bool = False) -> int:
+        """등록된 compose 파일 및 systemd 유닛의 실존 여부를 검사해 소멸 항목을 제거합니다."""
+        now = time.monotonic()
+        if not force and (now - self._last_reconcile) < self.reconcile_interval_sec:
+            return 0
+        self._last_reconcile = now
+        removed = 0
+        with self._lock:
+            stale_keys = [
+                k for k, entry in self._entries.items() if not self._is_entry_still_valid(entry)
+            ]
+            for k in stale_keys:
+                del self._entries[k]
+                removed += 1
+        if removed:
+            self.save()
+        return removed
+
+    def remove_key(self, key: str) -> bool:
+        if not key:
+            return False
+        changed = False
+        with self._lock:
+            if key in self._entries:
+                del self._entries[key]
+                changed = True
+        if changed:
+            self.save()
+        return changed
+
+    def sync_and_merge(
+        self, live_containers: List[ContainerRecord], include_virtual_down: bool = True
+    ) -> List[ContainerRecord]:
+        """실시간 Docker 컨테이너로 레지스트리를 갱신하고, 사라진 관리 항목을 down 상태로 병합합니다."""
+        self.reconcile(force=False)
+        live_keys: Set[str] = set()
+        live_names: Set[str] = set()
+        changed = False
+
+        with self._lock:
+            for rec in live_containers:
+                live_names.add(rec.names)
+                rkey = make_container_registry_key(rec)
+                if not rkey:
+                    continue
+                rec.registry_key = rkey
+                live_keys.add(rkey)
+                new_entry = {
+                    "names": rec.names,
+                    "image": rec.image,
+                    "command": rec.command,
+                    "ports": rec.ports,
+                    "networks": rec.networks,
+                    "mounts": rec.mounts,
+                    "launch": asdict(rec.launch),
+                }
+                if self._entries.get(rkey) != new_entry:
+                    self._entries[rkey] = new_entry
+                    changed = True
+
+            merged = list(live_containers)
+            if include_virtual_down:
+                for rkey, entry in sorted(self._entries.items(), key=lambda kv: str(kv[1].get("names", ""))):
+                    name = str(entry.get("names", ""))
+                    if rkey in live_keys or (name and name in live_names):
+                        continue
+                    launch = self._entry_to_launch(entry)
+                    merged.append(
+                        ContainerRecord(
+                            id_short="-",
+                            id_full="-",
+                            names=name or rkey,
+                            image=str(entry.get("image", "")),
+                            command=str(entry.get("command", "")),
+                            created="-",
+                            status="down",
+                            state="down",
+                            ports=str(entry.get("ports", "")),
+                            networks=str(entry.get("networks", "")),
+                            mounts=str(entry.get("mounts", "")),
+                            size="-",
+                            labels="",
+                            launch=launch,
+                            is_virtual_down=True,
+                            registry_key=rkey,
+                        )
+                    )
+
+        if changed:
+            self.save()
+        return merged
 
 
 # ==============================================================================
@@ -1436,6 +1672,7 @@ class DockerCollector:
         show_all_containers: bool = True,
         show_all_images: bool = True,
         verbose: bool = False,
+        registry: Optional[ContainerRegistry] = None,
     ) -> None:
         self.show_all_containers = show_all_containers
         self.show_all_images = show_all_images
@@ -1444,6 +1681,7 @@ class DockerCollector:
         is_rl, rk_pid, _ = self.detector.detect()
         self.traffic_monitor = BridgeTrafficMonitor(is_rl, rk_pid)
         self.systemd_index = SystemdUnitIndex(ttl_sec=30.0)
+        self.registry = registry
         self._last_env_check = time.monotonic()
 
     def _log(self, msg: str) -> None:
@@ -1678,6 +1916,10 @@ class DockerCollector:
             )
 
         used_refs = {c.image for c in containers if c.image}
+        if self.registry is not None:
+            containers = self.registry.sync_and_merge(
+                containers, include_virtual_down=self.show_all_containers
+            )
         images, i_err = self._collect_images(used_refs)
         bridges, b_err = self._collect_bridges()
         err_msg = " | ".join(e for e in (i_err, b_err) if e)
@@ -1963,6 +2205,9 @@ class PanelRenderer:
 
     def __init__(self, colors: Dict[str, int]) -> None:
         self.c = colors
+        self.title_link_span: Tuple[int, int] = (1, 1 + display_width(f"{APP_NAME} {DISPLAY_VERSION}"))
+        self.tab1_span: Tuple[int, int] = (2, 22)
+        self.tab2_span: Tuple[int, int] = (25, 42)
 
     def render_header(
         self,
@@ -1978,8 +2223,9 @@ class PanelRenderer:
             if snapshot.is_rootless and snapshot.rootlesskit_pid
             else ""
         )
+        title_str = f"{APP_NAME} {DISPLAY_VERSION}"
         left = (
-            f" {APP_NAME} {DISPLAY_VERSION} | Mode: {snapshot.mode_label}{rk_suffix}"
+            f" {title_str} | Mode: {snapshot.mode_label}{rk_suffix}"
             f" | Refresh: {interval_sec:.1f}s [{run_state}]"
         )
         right = f"{snapshot.timestamp} "
@@ -1990,6 +2236,9 @@ class PanelRenderer:
         line = left + (" " * gap) + right
         attr = self.c["header_err"] if not snapshot.docker_ok else self.c["header"]
         safe_addstr(stdscr, rect.y, rect.x, pad_display(line, rect.w), attr)
+        # 최상단 타이틀 'dockmon v1.0' 밑줄 강조 (마우스 클릭 도움말 링크)
+        safe_addstr(stdscr, rect.y, rect.x + 1, title_str, attr | curses.A_UNDERLINE)
+        self.title_link_span = (rect.x + 1, rect.x + 1 + display_width(title_str))
 
     def render_footer(
         self, stdscr: Any, rect: PanelRect, status_note: str = "", resize_mode: bool = False
@@ -2004,7 +2253,7 @@ class PanelRenderer:
             text = f" {status_note}"
         else:
             text = (
-                " [Tab] Panel  [←/→] Tab/Width  [Shift+↑/↓|w] Resize  [Alt+1..9] Sort"
+                " [Tab/S-Tab|1-4|Click] Panel  [Shift+↑/↓|w] Resize  [Alt+1..9] Sort"
                 "  [i] Inspect  [F2/c] Cols  [[]/[]] H-Scroll  [q] Quit"
             )
         safe_addstr(stdscr, rect.y, rect.x, pad_display(text, rect.w), self.c["footer"])
@@ -2042,9 +2291,13 @@ class PanelRenderer:
             t1_attr = self.c["tab_unfocused_active"] if active_tab == "containers" else self.c["tab_inactive"]
             t2_attr = self.c["tab_unfocused_active"] if active_tab == "images" else self.c["tab_inactive"]
 
-        safe_addstr(stdscr, rect.y, x_cursor, f" {tab1} ", t1_attr)
-        x_cursor += display_width(tab1) + 3
-        safe_addstr(stdscr, rect.y, x_cursor, f" {tab2} ", t2_attr)
+        t1_text = f" {tab1} "
+        t2_text = f" {tab2} "
+        safe_addstr(stdscr, rect.y, x_cursor, t1_text, t1_attr)
+        self.tab1_span = (x_cursor, x_cursor + display_width(t1_text))
+        x_cursor += display_width(t1_text) + 1
+        safe_addstr(stdscr, rect.y, x_cursor, t2_text, t2_attr)
+        self.tab2_span = (x_cursor, x_cursor + display_width(t2_text))
 
         hint = "(←/→: View | Alt+1..9: Sort | F2/c: Cols)"
         if rect.w - display_width(hint) - 3 > x_cursor + display_width(tab2) + 2:
@@ -2132,7 +2385,9 @@ class PanelRenderer:
                     attr = self.c["row_selected_dim"]
                 elif active_tab == "containers":
                     st_lower = rec.status.lower()
-                    if st_lower.startswith("up"):
+                    if getattr(rec, "is_virtual_down", False) or st_lower == "down":
+                        attr = self.c["status_exited"]
+                    elif st_lower.startswith("up"):
                         attr = self.c["status_up"]
                     elif st_lower.startswith("exited") or st_lower.startswith("dead"):
                         attr = self.c["status_exited"]
@@ -2149,14 +2404,18 @@ class PanelRenderer:
             if isinstance(selected_rec, ContainerRecord):
                 can_start = not selected_rec.is_running
                 can_stop = selected_rec.is_running
-                can_down = selected_rec.launch.mode == "compose"
+                can_down = (selected_rec.launch.mode == "compose") or selected_rec.is_virtual_down
+                can_logs = not selected_rec.is_virtual_down
+                down_lbl = " [D/d] Forget " if selected_rec.is_virtual_down else " [D/d] Down "
                 mode_tag = selected_rec.launch.summary()
                 parts = [
                     (" [S/s] Start ", self.c["action_ok"] if can_start else self.c["dim"]),
                     ("  ", self.c["dim"]),
-                    (" [D/d] Down ", self.c["action_warn"] if can_down else self.c["dim"]),
+                    (down_lbl, self.c["action_warn"] if can_down else self.c["dim"]),
                     ("  ", self.c["dim"]),
                     (" [X/x] Stop ", self.c["action_err"] if can_stop else self.c["dim"]),
+                    ("  ", self.c["dim"]),
+                    (" [L/l] Logs ", self.c["col_header"] if can_logs else self.c["dim"]),
                     (f"   | Launch: {mode_tag}", self.c["dim"]),
                 ]
                 safe_addstr(stdscr, bar_y, rect.x + 1, " " * inner_w, self.c["action_bar"])
@@ -2172,7 +2431,7 @@ class PanelRenderer:
                     stdscr,
                     bar_y,
                     rect.x + 1,
-                    pad_display(" [S/s] Start   [D/d] Down   [X/x] Stop   (컨테이너 선택 필요)", inner_w),
+                    pad_display(" [S/s] Start   [D/d] Down   [X/x] Stop   [L/l] Logs   (컨테이너 선택 필요)", inner_w),
                     self.c["dim"],
                 )
 
@@ -2325,13 +2584,19 @@ class PanelRenderer:
         border_attr = self.c["border_focus"] if focused else self.c["border"]
         clear_rect(stdscr, rect)
         if network is None:
-            draw_box_border(stdscr, rect, border_attr, title="NETWORK DETAIL")
+            draw_box_border(
+                stdscr,
+                rect,
+                border_attr,
+                title="[4] NETWORK DETAIL",
+                title_attr=self.c["tab_active"] if focused else self.c["tab_inactive"],
+            )
             safe_addstr(
                 stdscr, rect.y + 2, rect.x + 3, "선택된 브릿지 네트워크가 없습니다.", self.c["dim"]
             )
             return 0
 
-        title = f"NETWORK: {network.name} ({network.id_short})"
+        title = f"[4] NETWORK: {network.name} ({network.id_short})"
         draw_box_border(
             stdscr,
             rect,
@@ -2851,6 +3116,150 @@ class BridgeFormModal:
         return True, None
 
 
+class ContainerLogModal:
+    """실시간 'docker logs -f --tail 200' 스트리밍 로그 모달입니다."""
+
+    def __init__(self, container_name: str, tail_lines: int = 200) -> None:
+        self.container_name = container_name
+        self.tail_lines = tail_lines
+        self._lock = threading.Lock()
+        self._lines: Deque[str] = deque(maxlen=2000)
+        self._stop_event = threading.Event()
+        self._proc: Optional[subprocess.Popen] = None
+        self._thread: Optional[threading.Thread] = None
+        self.follow: bool = True
+        self.scroll_y: int = 0
+        self.h_offset: int = 0
+        self._ended: bool = False
+        self.start()
+
+    def start(self) -> None:
+        cmd = ["docker", "logs", "-f", "--tail", str(self.tail_lines), self.container_name]
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                shell=False,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                errors="replace",
+                bufsize=1,
+            )
+        except Exception as exc:
+            with self._lock:
+                self._lines.append(f"[ERROR] 로그 실행 실패: {exc}")
+                self._ended = True
+            return
+
+        def _reader() -> None:
+            proc = self._proc
+            if proc is None or proc.stdout is None:
+                return
+            try:
+                for line in proc.stdout:
+                    if self._stop_event.is_set():
+                        break
+                    clean = line.rstrip("\r\n").replace("\t", "    ")
+                    with self._lock:
+                        self._lines.append(clean)
+            except Exception as exc:
+                with self._lock:
+                    self._lines.append(f"[ERROR] 로그 읽기 중단: {exc}")
+            finally:
+                with self._lock:
+                    self._ended = True
+
+        self._thread = threading.Thread(target=_reader, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop_event.set()
+        proc = self._proc
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+            except Exception:
+                pass
+            self._proc = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+
+    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+        max_y, max_x = stdscr.getmaxyx()
+        mh = max(12, max_y - 2)
+        mw = max(56, max_x - 4)
+        my = max(1, (max_y - mh) // 2)
+        mx = max(1, (max_x - mw) // 2)
+        rect = PanelRect(my, mx, mh, mw)
+
+        clear_rect(stdscr, rect, colors["modal_bg"])
+        with self._lock:
+            snapshot_lines = list(self._lines)
+            ended = self._ended
+
+        follow_tag = "FOLLOW: ON" if self.follow else "FOLLOW: OFF"
+        stream_tag = "ENDED" if ended else "LIVE"
+        title = f"LOGS (tail -f): {self.container_name} [{stream_tag} | {follow_tag} | {len(snapshot_lines)} lines]"
+        draw_box_border(stdscr, rect, colors["border_focus"], title=title, title_attr=colors["tab_active"])
+
+        inner_w = mw - 2
+        content_h = mh - 3
+        max_scroll = max(0, len(snapshot_lines) - content_h)
+        if self.follow:
+            self.scroll_y = max_scroll
+        else:
+            self.scroll_y = max(0, min(self.scroll_y, max_scroll))
+
+        if not snapshot_lines:
+            safe_addstr(
+                stdscr, my + 1, mx + 2, "(로그 대기 중...)", colors["dim"]
+            )
+        else:
+            for row_i in range(content_h):
+                idx = self.scroll_y + row_i
+                if idx >= len(snapshot_lines):
+                    break
+                line_vis = slice_display(snapshot_lines[idx], self.h_offset, inner_w)
+                safe_addstr(stdscr, my + 1 + row_i, mx + 1, pad_display(line_vis, inner_w), colors["normal"])
+
+        footer = " [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow  [Esc/q/l] Close "
+        safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
+
+    def handle_key(self, ch: int) -> bool:
+        if ch in (27, ord("q"), ord("Q"), ord("l"), ord("L")):
+            self.close()
+            return False
+        if ch in (curses.KEY_UP, ord("k")):
+            self.follow = False
+            self.scroll_y = max(0, self.scroll_y - 1)
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            self.follow = False
+            self.scroll_y += 1
+        elif ch == curses.KEY_PPAGE:
+            self.follow = False
+            self.scroll_y = max(0, self.scroll_y - 12)
+        elif ch == curses.KEY_NPAGE:
+            self.follow = False
+            self.scroll_y += 12
+        elif ch == curses.KEY_HOME:
+            self.follow = False
+            self.scroll_y = 0
+        elif ch in (curses.KEY_END, ord("f"), ord("F")):
+            self.follow = True
+        elif ch in (curses.KEY_LEFT, ord("h")):
+            self.h_offset = max(0, self.h_offset - 8)
+        elif ch == curses.KEY_RIGHT:
+            self.h_offset += 8
+        return True
+
+
 # ==============================================================================
 # [UI: Key Helpers & Main Curses TUI Application]
 # ==============================================================================
@@ -2916,6 +3325,7 @@ class TuiApp:
         self._col_modal: Optional[ColumnConfigModal] = None
         self._action_modal: Optional[ConfirmActionModal] = None
         self._bridge_modal: Optional[BridgeFormModal] = None
+        self._log_modal: Optional[ContainerLogModal] = None
         self._resize_mode: bool = False
         self._status_note: str = ""
         self._status_note_until: float = 0.0
@@ -3061,6 +3471,42 @@ class TuiApp:
         except Exception as exc:
             return False, str(exc)
 
+    def _open_docs_url(self) -> None:
+        """최상단 타이틀 클릭 시 GitHub README 도움말 URL을 열거나 헤드리스 환경에서 안내합니다."""
+        has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        opener = shutil.which("xdg-open") or shutil.which("open")
+        if has_gui and opener:
+            try:
+                subprocess.Popen(
+                    [opener, DOCS_URL],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                self._set_note(f"도움말 브라우저 열기: {DOCS_URL}", duration=5.0)
+                return
+            except Exception:
+                pass
+        # SSH/헤드리스 환경에서는 URL과 안내를 팝업으로 제공
+        self._inspect_modal = InspectModal(
+            "DOCKMON HELP & DOCUMENTATION",
+            [
+                ("README URL", DOCS_URL),
+                ("안내", "현재 환경에서 그래픽 브라우저를 직접 열 수 없어 링크를 표시합니다.\n터미널에서 위 URL을 클릭하거나 복사하여 브라우저에서 열어주세요."),
+            ],
+        )
+
+    def _open_log_modal(self, containers: Sequence[ContainerRecord]) -> None:
+        if not containers:
+            self._set_note("로그를 조회할 컨테이너가 없습니다.")
+            return
+        idx = min(self.sel_containers, len(containers) - 1)
+        rec = containers[idx]
+        if rec.is_virtual_down:
+            self._set_note(f"'{rec.names}' 컨테이너는 down 상태여서 로그를 조회할 수 없습니다.")
+            return
+        self._log_modal = ContainerLogModal(rec.names, tail_lines=200)
+
     def _trigger_container_action(
         self, containers: Sequence[ContainerRecord], action: str
     ) -> None:
@@ -3069,6 +3515,32 @@ class TuiApp:
             return
         idx = min(self.sel_containers, len(containers) - 1)
         rec = containers[idx]
+
+        # down 상태 항목에서 [D/d] 입력 시 레지스트리(containers.json)에서 수동 제거
+        if action == "down" and rec.is_virtual_down:
+            def _do_forget() -> None:
+                reg = getattr(self.store.collector, "registry", None)
+                if reg is not None and reg.remove_key(rec.registry_key):
+                    self._set_note(f"관리 목록에서 제거 완료: {rec.names}")
+                else:
+                    self._set_note(f"관리 목록 제거 실패: {rec.names}")
+                self.store.trigger_refresh()
+
+            self._action_modal = ConfirmActionModal(
+                title="REMOVE FROM MANAGED LIST",
+                lines=[
+                    f"컨테이너 이름 : {rec.names}",
+                    f"실행 방식     : {rec.launch.summary()}",
+                    "",
+                    "이미 down 상태인 항목입니다. dockmon 관리 목록(containers.json)에서 제거하시겠습니까?",
+                ],
+                confirm_label="목록에서 제거",
+                cancel_label="취소",
+                danger=True,
+                on_confirm=_do_forget,
+            )
+            return
+
         cmd, cwd, needs_sudo, err = build_container_action_command(rec, action)
         if cmd is None:
             self._set_note(err)
@@ -3386,6 +3858,84 @@ class TuiApp:
     def _toggle_top_tab(self) -> None:
         self.active_tab = "images" if self.active_tab == "containers" else "containers"
 
+    def _handle_mouse(
+        self,
+        mx: int,
+        my: int,
+        layout: DashboardLayout,
+        renderer: PanelRenderer,
+        containers: Sequence[ContainerRecord],
+        images: Sequence[ImageRecord],
+        bridges: Sequence[BridgeNetworkRecord],
+    ) -> None:
+        """마우스 좌클릭으로 타이틀 링크, 패널 포커스, 탭 및 행 선택을 처리합니다."""
+        # 모달이 열려 있을 때는 배경 패널 전환 방지
+        if (
+            self._action_modal is not None
+            or self._bridge_modal is not None
+            or self._inspect_modal is not None
+            or self._col_modal is not None
+            or self._log_modal is not None
+        ):
+            return
+
+        # 1) 최상단 헤더 'dockmon v1.0' 클릭 -> 도움말 링크 열기
+        if my == layout.header.y:
+            tx1, tx2 = renderer.title_link_span
+            if tx1 <= mx < tx2:
+                self._open_docs_url()
+            return
+
+        if layout.too_small:
+            return
+
+        # 2) 상단 [1]/[2] 패널 영역 클릭
+        tp = layout.top_panel
+        if tp.y <= my < tp.y + tp.h and tp.x <= mx < tp.x + tp.w:
+            self.focus_panel = 0
+            if my == tp.y:
+                t1a, t1b = renderer.tab1_span
+                t2a, t2b = renderer.tab2_span
+                if t1a <= mx < t1b:
+                    self.active_tab = "containers"
+                elif t2a <= mx < t2b:
+                    self.active_tab = "images"
+            else:
+                # 데이터 행 직접 클릭 시 선택 이동
+                row_offset = my - (tp.y + 2)
+                has_bar = (self.active_tab == "containers") and (tp.h - 2 >= 3)
+                max_rows = max(1, tp.h - 3 - (1 if has_bar else 0))
+                if 0 <= row_offset < max_rows:
+                    if self.active_tab == "containers":
+                        idx = self.scroll_containers + row_offset
+                        if 0 <= idx < len(containers):
+                            self.sel_containers = idx
+                    else:
+                        idx = self.scroll_images + row_offset
+                        if 0 <= idx < len(images):
+                            self.sel_images = idx
+            return
+
+        # 3) 하단 좌측 [3] BRIDGE NETWORKS 영역 클릭
+        bl = layout.bridge_list
+        if bl.y <= my < bl.y + bl.h and bl.x <= mx < bl.x + bl.w:
+            self.focus_panel = 1
+            row_offset = my - (bl.y + 2)
+            has_bar = (bl.h - 2) >= 3
+            max_rows = max(1, bl.h - 3 - (1 if has_bar else 0))
+            if 0 <= row_offset < max_rows:
+                idx = self.scroll_bridge + row_offset
+                if 0 <= idx < len(bridges):
+                    if self.sel_bridge != idx:
+                        self.sel_bridge = idx
+                        self.detail_scroll = 0
+            return
+
+        # 4) 하단 우측 [4] NETWORK DETAIL 영역 클릭
+        bd = layout.bridge_detail
+        if bd.y <= my < bd.y + bd.h and bd.x <= mx < bd.x + bd.w:
+            self.focus_panel = 2
+
     def _handle_key(
         self,
         ch: int,
@@ -3401,6 +3951,7 @@ class TuiApp:
                 and self._inspect_modal is None
                 and self._col_modal is None
                 and self._bridge_modal is None
+                and self._log_modal is None
             ):
                 self._toggle_sort_by_digit(alt_digit)
             return
@@ -3408,7 +3959,12 @@ class TuiApp:
         if ch == -1 or ch == curses.KEY_RESIZE:
             return
 
-        # 모달 키 라우팅 (우선순위: Action/Quit -> BridgeForm -> Inspect -> ColumnConfig)
+        # 모달 키 라우팅 (우선순위: Log -> Action/Quit -> BridgeForm -> Inspect -> ColumnConfig)
+        if self._log_modal is not None:
+            if not self._log_modal.handle_key(ch):
+                self._log_modal = None
+            return
+
         if self._action_modal is not None:
             keep_open, confirmed = self._action_modal.handle_key(ch)
             if not keep_open:
@@ -3494,6 +4050,9 @@ class TuiApp:
             if ch == 9:
                 self.focus_panel = (self.focus_panel + 1) % 3
                 return
+            if ch == getattr(curses, "KEY_BTAB", 353):
+                self.focus_panel = (self.focus_panel - 1) % 3
+                return
             if ch == ord("1"):
                 self.active_tab = "containers"
                 self.focus_panel = 0
@@ -3504,6 +4063,9 @@ class TuiApp:
                 return
             if ch == ord("3"):
                 self.focus_panel = 1
+                return
+            if ch == ord("4"):
+                self.focus_panel = 2
                 return
             if self.focus_panel == 0:
                 if ch in (curses.KEY_UP, ord("k")) or _is_shift_up(ch):
@@ -3534,6 +4096,9 @@ class TuiApp:
         if ch == 9:
             self.focus_panel = (self.focus_panel + 1) % 3
             return
+        if ch == getattr(curses, "KEY_BTAB", 353):
+            self.focus_panel = (self.focus_panel - 1) % 3
+            return
         if ch == ord("1"):
             self.active_tab = "containers"
             self.focus_panel = 0
@@ -3544,6 +4109,9 @@ class TuiApp:
             return
         if ch == ord("3"):
             self.focus_panel = 1
+            return
+        if ch == ord("4"):
+            self.focus_panel = 2
             return
         if ch in (curses.KEY_F2, ord("c"), ord("C")):
             self._open_column_modal()
@@ -3597,6 +4165,9 @@ class TuiApp:
                 if ch in (ord("x"), ord("X")):
                     self._trigger_container_action(containers, "stop")
                     return
+                if ch in (ord("l"), ord("L")):
+                    self._open_log_modal(containers)
+                    return
                 count = len(containers)
                 if ch in (curses.KEY_UP, ord("k")):
                     self.sel_containers = max(0, self.sel_containers - 1)
@@ -3612,7 +4183,7 @@ class TuiApp:
                     self.sel_containers = count - 1
                 elif ch in (ord("["), ord("h")):
                     self.h_offset_containers = max(0, self.h_offset_containers - 6)
-                elif ch in (ord("]"), ord("l")):
+                elif ch == ord("]"):
                     self.h_offset_containers = min(
                         self._last_max_h_top, self.h_offset_containers + 6
                     )
@@ -3703,6 +4274,13 @@ class TuiApp:
             pass
         stdscr.keypad(True)
         stdscr.timeout(150)
+        try:
+            curses.mousemask(
+                curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED
+            )
+            curses.mouseinterval(0)
+        except Exception:
+            pass
         colors = self._init_colors()
         renderer = PanelRenderer(colors)
 
@@ -3810,7 +4388,9 @@ class TuiApp:
                 stdscr, layout.footer, status_note=note, resize_mode=self._resize_mode
             )
 
-            if self._action_modal is not None:
+            if self._log_modal is not None:
+                self._log_modal.render(stdscr, colors)
+            elif self._action_modal is not None:
                 self._action_modal.render(stdscr, colors)
             elif self._bridge_modal is not None:
                 self._bridge_modal.render(stdscr, colors)
@@ -3825,9 +4405,17 @@ class TuiApp:
             except KeyboardInterrupt:
                 break
 
+            if ch == getattr(curses, "KEY_MOUSE", -999):
+                try:
+                    _, mx, my, _, bstate = curses.getmouse()
+                    if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                        self._handle_mouse(mx, my, layout, renderer, containers, images, bridges)
+                except curses.error:
+                    pass
+                continue
+
             alt_digit: Optional[int] = None
             if ch == 27:
-                # ESC 직후 논블로킹 1바이트를 읽어 Alt+1..9 와 순수 ESC를 즉시 구분
                 stdscr.nodelay(True)
                 try:
                     nxt = stdscr.getch()
@@ -3839,6 +4427,9 @@ class TuiApp:
 
             self._handle_key(ch, snapshot, containers, images, bridges, alt_digit=alt_digit)
 
+        if self._log_modal is not None:
+            self._log_modal.close()
+            self._log_modal = None
         return 0
 
 
@@ -3936,17 +4527,18 @@ def print_help() -> None:
   --help                   이 도움말을 출력하고 종료
 
 TUI 단축키:
-  Tab                      패널 포커스 전환 (상단 테이블 -> 브릿지 목록 -> 브릿지 상세)
-  1 / 2 / 3                [1] 컨테이너 / [2] 이미지 / [3] 브릿지 네트워크 바로 이동
+  Tab / Shift+Tab          패널 포커스 정방향 / 역방향 전환 ([1/2] <-> [3] <-> [4])
+  1 / 2 / 3 / 4            [1] 컨테이너 / [2] 이미지 / [3] 브릿지 목록 / [4] 브릿지 상세 바로 이동
+  마우스 좌클릭             패널·탭·행 직접 선택 및 최상단 'dockmon v1.0' 클릭 시 도움말 링크 열기
   ↑ / ↓ / PgUp / PgDn      행 선택 및 스크롤 이동
-  ← / →                    [1],[2] 포커스 시 Panel [1]<->[2] 전환 / [3] 포커스 시 넓이 조절
+  ← / →                    [1],[2] 포커스 시 Panel [1]<->[2] 전환 / [3],[4] 포커스 시 넓이 조절
   Shift+↑ / Shift+↓        상단/하단 패널 높이 조절 (config.json 자동 저장)
   w                        리사이즈 모드 토글 (일반 방향키 ↑/↓/←/→ 로 높이·넓이 조절)
   Alt+1 ~ Alt+9            현재 포커스 패널의 N번째 컬럼 기준 정렬 (오름차순/내림차순 토글)
-  [ / ] 또는 h / l         긴 컬럼 텍스트 가로 스크롤 ([1], [2], [3] 공통)
+  [ / ]                    긴 컬럼 텍스트 가로 스크롤 ([1], [2], [3] 공통)
   i 또는 I                 선택 항목 전체 필드 Inspect 상세 팝업 열기
   F2 또는 c                htop 스타일 컬럼 표시/순서 설정 모달 열기 ([1], [2], [3] 공통)
-  [1] S/s, D/d, X/x        컨테이너 Start / Down(compose 전용) / Stop (실행방식 자동 감지)
+  [1] S/s, D/d, X/x, L/l   컨테이너 Start(down 재기동 포함) / Down / Stop / 실시간 로그(tail -f)
   [3] N/n, E/e, D/d        브릿지 네트워크 Create / Modify / Delete (IPv4/Subnet/중첩 검증)
   + / -                    실시간 갱신 주기 증가 / 감소
   p 또는 Space             모니터링 일시정지 / 재개
@@ -4019,10 +4611,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         False if args.no_dangling_images else col_mgr.general.show_all_images
     )
 
+    registry = ContainerRegistry(registry_path=resolve_registry_path(config_path))
     collector = DockerCollector(
         show_all_containers=show_all_containers,
         show_all_images=show_all_images,
         verbose=args.verbose,
+        registry=registry,
     )
 
     if args.once:
