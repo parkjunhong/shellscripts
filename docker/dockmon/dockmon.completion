@@ -7,7 +7,7 @@
 # @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Linux (Rootful & Rootless Docker)
 # @installation : sciectl install --tool docker/dockmon --target local
 # ==============================================================================
-# readonly SCRIPT_FILE_VERSION="2026.12.11.6"
+# readonly SCRIPT_FILE_VERSION="2026.12.11.7"
 
 # ------------------------------------------------------------------------------
 # Bash Completion Parameter Description:
@@ -40,9 +40,13 @@ _dockmon_completion() {
       COMPREPLY=( $(compgen -W "0.5 1.0 2.0 3.0 5.0 10.0" -- "${cur}") )
       return 0
       ;;
+    --mouse-scroll-lines)
+      COMPREPLY=( $(compgen -W "1 2 3 5 10" -- "${cur}") )
+      return 0
+      ;;
   esac
 
-  local opts="--interval --config --running-only --no-dangling-images --once --format --verbose --version --help"
+  local opts="--interval --mouse-scroll-lines --config --running-only --no-dangling-images --once --format --verbose --version --help"
   COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
   return 0
 }

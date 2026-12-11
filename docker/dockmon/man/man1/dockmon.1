@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.6" "User Commands"
+.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.7" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -40,9 +40,11 @@ UI 입력 블로킹을 방지합니다.
 \fBdown\fR 또는 \fBsystemctl stop\fR으로 컨테이너가 제거되어도 \fBSTATUS=down\fR으로 유지하고
 \fB[S/s]\fR로 즉시 재기동(\fBcompose up \-d\fR / \fBsystemctl start\fR)할 수 있습니다.
 \fB[L/l]\fR로 \fBdocker logs \-f\fR ANSI 컬러 실시간 스트리밍 로그를 조회하며,
-\fB[2] IMAGES\fR에서 동일 Repository 다중 태그 트리 시각화(\fBt\fR 토글, \fBEnter/Space\fR 접기/펼치기),
+\fB[2] IMAGES\fR에서 동일 Repository 다중 태그 트리 시각화(\fBt\fR 토글, \fBEnter/Space\fR 접기/펼치기, 기본 \fBREPOSITORY\fR→\fBTAG\fR 알파벳 오름차순 정렬),
 \fB[G/g]\fR 이미지 다운로드(로컬 중복 검증 + 실시간 Pull), \fB[D/d]\fR 미사용 이미지 삭제를 지원합니다.
-마우스 좌클릭으로 패널 이동 및 최상단 \fBdockmon v1.0\fR 도움말 링크 열기를 지원합니다.
+마우스 좌클릭(패널·탭·행 선택, 컬럼 헤더 클릭 정렬 토글, \fBdockmon v1.0\fR 도움말 링크),
+마우스 휠 상/하 스크롤(패널·모달 공통, 포커스 유지, 기본 3줄),
+마우스 우클릭 컨텍스트 메뉴 및 \fBF3\fR/\fBo\fR 전체 설정 모달을 지원합니다.
 .IP \(bu 2
 \fBZero\-Dependency 순수 Python 3 표준 라이브러리 구현\fR:
 외부 패키지 설치 없이 Python 3.8+ 표준 라이브러리(\fBcurses\fR, \fBsubprocess\fR, \fBthreading\fR 등)만으로
@@ -53,6 +55,9 @@ UI 입력 블로킹을 방지합니다.
 .TP
 .B \-\-interval \fISEC\fR
 [선택, 기본값: 1.0] 데이터 및 화면 갱신 주기를 초 단위로 지정합니다 (허용 범위: 0.5 ~ 60.0).
+.TP
+.B \-\-mouse\-scroll\-lines \fIN\fR
+[선택, 기본값: 3] 마우스 휠 1틱당 상/하 스크롤 이동 줄 수를 지정합니다 (허용 범위: 1 ~ 20).
 .TP
 .B \-\-config \fIPATH\fR
 [선택] 사용자 지정 설정 파일(\fIconfig.json\fR) 경로를 지정합니다.
@@ -88,7 +93,17 @@ UI 입력 블로킹을 방지합니다.
 컨테이너 탭(\fB1\fR), 이미지 탭(\fB2\fR), 브릿지 목록(\fB3\fR), 브릿지 상세(\fB4\fR)로 즉시 이동.
 .TP
 .B 마우스 좌클릭
-각 패널 타이틀/본문 클릭 시 포커스·탭·행 즉시 선택, 최상단 \fBdockmon v1.0\fR 클릭 시 GitHub README 도움말 열기.
+각 패널 타이틀/본문 클릭 시 포커스·탭·행 즉시 선택,
+\fB[1]\fR/\fB[2]\fR/\fB[3]\fR 컬럼 헤더 이름 클릭 시 해당 컬럼 기준 오름차순(\fB▲\fR)/내림차순(\fB▼\fR) 정렬 토글,
+최상단 \fBdockmon v1.0\fR 클릭 시 GitHub README 도움말 열기.
+.TP
+.B 마우스 휠 상/하
+마우스 커서가 위치한 패널(\fB[1]\fR~\fB[4]\fR) 및 모달 화면을 상/하 스크롤합니다
+(기본 3줄, \fBF3\fR/\fBo\fR 전체 설정 또는 \fBconfig.json\fR에서 변경 가능, 휠 동작으로는 포커스 패널이 이동하지 않음).
+.TP
+.B 마우스 우클릭
+\fB[1]\fR/\fB[2]\fR/\fB[3]\fR 대상 행을 선택하고 해당 패널 명령줄 기능을 실행 가능한 컨텍스트 메뉴 팝업으로 표시합니다
+(터미널 자체 우클릭 메뉴는 \fBShift+우클릭\fR 사용).
 .TP
 .B ↑ / ↓ / PgUp / PgDn / Home / End
 현재 포커스된 패널의 행 선택 또는 상세 패널 스크롤.
@@ -103,9 +118,6 @@ UI 입력 블로킹을 방지합니다.
 .B w
 리사이즈 모드 토글 (일반 방향키 \fB↑/↓/←/→\fR로 패널 높이·넓이 조절 및 \fBEsc/w\fR 종료).
 .TP
-.B Alt+1 ~ Alt+9
-현재 포커스된 패널(\fB[1]\fR, \fB[2]\fR, \fB[3]\fR)의 N번째 표시 컬럼 기준으로 정렬 (오름차순/내림차순 토글).
-.TP
 .B [ / ] 또는 h / l
 현재 포커스 테이블(\fB[1]\fR, \fB[2]\fR, \fB[3]\fR)의 가로 스크롤 이동.
 .TP
@@ -114,6 +126,9 @@ UI 입력 블로킹을 방지합니다.
 .TP
 .B F2 / c
 \fBhtop\fR 스타일 컬럼 표시 및 순서 설정 모달 열기 (\fB[1]\fR, \fB[2]\fR, \fB[3]\fR 공통).
+.TP
+.B F3 / o
+프로그램 전체 설정 모달 열기 (마우스 휠 스크롤 줄 수, 갱신 주기, 필터, 패널 분할 비율 편집 및 \fIconfig.json\fR 저장).
 .TP
 .B [1] S/s, D/d, X/x, L/l
 선택된 컨테이너의 실행 방식(\fBcompose\fR / \fBsystemd\fR / \fBdocker\fR)에 따른 Start(\fBdown\fR 재기동 포함),

@@ -1,4 +1,4 @@
-.TH DOCKMON.CONF 5 "2026-12-11" "dockmon 2026.12.11.6" "File Formats"
+.TH DOCKMON.CONF 5 "2026-12-11" "dockmon 2026.12.11.7" "File Formats"
 .SH NAME
 dockmon.conf \- configuration file format for dockmon
 
@@ -12,7 +12,7 @@ dockmon.conf \- configuration file format for dockmon
 은
 .BR dockmon (1)
 에서 사용하는 일반 동작 옵션 및 컨테이너/이미지 테이블 컬럼 구성을 저장하는 JSON 설정 파일입니다.
-TUI 내에서 \fBF2\fR 또는 \fBc\fR 키로 컬럼 설정 모달을 열어 변경 후 \fBEnter\fR로 저장하면 자동으로 갱신됩니다.
+TUI 내에서 \fBF2\fR 또는 \fBc\fR 키(컬럼 설정 모달), \fBF3\fR 또는 \fBo\fR 키(전체 설정 모달)를 열어 변경 후 \fBEnter\fR로 저장하면 자동으로 갱신됩니다.
 
 .SH LOCATION
 기본 설정 파일 경로는 XDG Base Directory 규격을 따릅니다:
@@ -45,6 +45,9 @@ TUI 내에서 \fBF2\fR 또는 \fBc\fR 키로 컬럼 설정 모달을 열어 변�
 .B general.split_ratio_horizontal (number)
 [선택, 기본값: 0.44] 하단 좌측(Bridge List) 패널과 우측(Network Detail) 패널의 수평 분할 비율 (0.25 ~ 0.75).
 .TP
+.B general.mouse_scroll_lines (integer)
+[선택, 기본값: 3] 마우스 휠 1틱당 상/하 스크롤 이동 줄 수 (허용 범위: 1 ~ 20).
+.TP
 .B tables.containers.columns / tables.images.columns / tables.bridges.columns (array of objects)
 [선택] 각 테이블(컨테이너, 이미지, 브릿지 네트워크)의 컬럼 정의 목록입니다.
 각 원소는 \fBkey\fR(식별자), \fBlabel\fR(표시 헤더), \fBvisible\fR(노출 여부), \fBorder\fR(출력 순서),
@@ -61,7 +64,8 @@ TUI 내에서 \fBF2\fR 또는 \fBc\fR 키로 컬럼 설정 모달을 열어 변�
     "show_all_containers": true,
     "show_all_images": true,
     "split_ratio_vertical": 0.55,
-    "split_ratio_horizontal": 0.44
+    "split_ratio_horizontal": 0.44,
+    "mouse_scroll_lines": 3
   },
   "tables": {
     "containers": {

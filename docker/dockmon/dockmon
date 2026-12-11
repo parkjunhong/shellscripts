@@ -35,7 +35,7 @@ import time
 from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.11.6"
+SCRIPT_FILE_VERSION = "2026.12.11.7"
 DISPLAY_VERSION = "v1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
@@ -44,6 +44,9 @@ DOCS_URL = "https://github.com/parkjunhong/shellscripts/blob/main/docker/dockmon
 MIN_REFRESH_INTERVAL = 0.5
 MAX_REFRESH_INTERVAL = 60.0
 DEFAULT_REFRESH_INTERVAL = 1.0
+MIN_MOUSE_SCROLL_LINES = 1
+MAX_MOUSE_SCROLL_LINES = 20
+DEFAULT_MOUSE_SCROLL_LINES = 3
 
 
 # ==============================================================================
@@ -324,6 +327,7 @@ class GeneralConfig:
     show_all_images: bool = True
     split_ratio_vertical: float = 0.55
     split_ratio_horizontal: float = 0.44
+    mouse_scroll_lines: int = DEFAULT_MOUSE_SCROLL_LINES
 
 
 @dataclass
@@ -634,6 +638,13 @@ class ColumnManager:
             try:
                 h_ratio = float(gen.get("split_ratio_horizontal", 0.44))
                 self.general.split_ratio_horizontal = round(min(0.75, max(0.25, h_ratio)), 2)
+            except (TypeError, ValueError):
+                pass
+            try:
+                ms_lines = int(gen.get("mouse_scroll_lines", DEFAULT_MOUSE_SCROLL_LINES))
+                self.general.mouse_scroll_lines = min(
+                    MAX_MOUSE_SCROLL_LINES, max(MIN_MOUSE_SCROLL_LINES, ms_lines)
+                )
             except (TypeError, ValueError):
                 pass
 
@@ -2268,7 +2279,9 @@ def build_image_display_rows(
     sort_asc: bool,
 ) -> List[ImageDisplayRow]:
     """이미지 목록을 트리 모드(동일 Repository 다중 태그 그룹화) 또는 플랫 모드로 구성합니다."""
-    sorted_imgs = sort_records("images", images, sort_key, sort_asc)
+    eff_sort_key = sort_key or "REPOSITORY"
+    eff_sort_asc = sort_asc if sort_key is not None else True
+    sorted_imgs = sort_records("images", images, eff_sort_key, eff_sort_asc)
     if not tree_mode:
         return [ImageDisplayRow(is_group_header=False, image=img) for img in sorted_imgs]
 
@@ -2403,7 +2416,7 @@ def build_image_delete_cmd(img: ImageRecord) -> Tuple[Optional[List[str]], str]:
 
 
 # ==============================================================================
-# [Core: Table Sorting (Alt + Digit)]
+# [Core: Table Sorting (Header Click)]
 # ==============================================================================
 
 def sort_records(
@@ -2416,6 +2429,17 @@ def sort_records(
     items = list(records)
     if not sort_key or not items:
         return items
+
+    if table_name == "images" and sort_key == "REPOSITORY":
+        normal = [r for r in items if r.repository and r.repository != "<none>"]
+        dangling = [r for r in items if not r.repository or r.repository == "<none>"]
+        if ascending:
+            normal.sort(key=lambda r: (r.repository.lower(), r.tag.lower(), r.id_short))
+        else:
+            normal.sort(key=lambda r: (r.tag.lower(), r.id_short))
+            normal.sort(key=lambda r: r.repository.lower(), reverse=True)
+        dangling.sort(key=lambda r: (r.tag.lower(), r.id_short))
+        return normal + dangling
 
     def key_fn(rec: Any) -> Any:
         if table_name == "images" and sort_key in ("DISK_USAGE", "SIZE"):
@@ -2583,13 +2607,36 @@ def clear_rect(stdscr: Any, rect: PanelRect, attr: int = 0) -> None:
 
 
 def _format_col_header_label(
-    col: ColumnSpec, idx_1based: int, sort_key: Optional[str], sort_asc: bool
+    col: ColumnSpec, sort_key: Optional[str], sort_asc: bool
 ) -> str:
-    prefix = f"{idx_1based}." if idx_1based <= 9 else ""
     if sort_key == col.key:
         arrow = " ▲" if sort_asc else " ▼"
-        return f"{prefix}{col.label}{arrow}"
-    return f"{prefix}{col.label}"
+        return f"{col.label}{arrow}"
+    return col.label
+
+
+def _compute_header_spans(
+    columns: Sequence[ColumnSpec],
+    col_widths: Sequence[int],
+    start_x: int,
+    eff_h_offset: int,
+    table_avail: int,
+    gap: int = 2,
+) -> List[Tuple[int, int, str, str]]:
+    """가로 스크롤 오프셋을 반영하여 화면상 클릭 가능한 컬럼 헤더 좌표 범위를 계산합니다."""
+    spans: List[Tuple[int, int, str, str]] = []
+    pos = 0
+    for idx, (col, w) in enumerate(zip(columns, col_widths)):
+        col_start = pos
+        col_end = pos + w
+        vis_start = max(col_start, eff_h_offset)
+        vis_end = min(col_end, eff_h_offset + table_avail)
+        if vis_start < vis_end:
+            sx1 = start_x + (vis_start - eff_h_offset)
+            sx2 = start_x + (vis_end - eff_h_offset)
+            spans.append((sx1, sx2, col.key, col.label))
+        pos = col_end + (gap if idx < len(columns) - 1 else 0)
+    return spans
 
 
 class PanelRenderer:
@@ -2600,6 +2647,12 @@ class PanelRenderer:
         self.title_link_span: Tuple[int, int] = (1, 1 + display_width(f"{APP_NAME} {DISPLAY_VERSION}"))
         self.tab1_span: Tuple[int, int] = (2, 22)
         self.tab2_span: Tuple[int, int] = (25, 42)
+        self.top_header_y: int = -1
+        self.top_header_spans: List[Tuple[int, int, str, str]] = []
+        self.top_rows_h: int = 1
+        self.bridge_header_y: int = -1
+        self.bridge_header_spans: List[Tuple[int, int, str, str]] = []
+        self.bridge_rows_h: int = 1
 
     def render_header(
         self,
@@ -2645,8 +2698,8 @@ class PanelRenderer:
             text = f" {status_note}"
         else:
             text = (
-                " [Tab/S-Tab|1-4|Click] Panel  [Shift+↑/↓|w] Resize  [Alt+1..9] Sort"
-                "  [i] Inspect  [F2/c] Cols  [[]/[]] H-Scroll  [q] Quit"
+                " [Tab/S-Tab|1-4|Click] Panel  [Header Click] Sort  [R-Click] Menu"
+                "  [i] Inspect  [F2/c] Cols  [F3/o] Settings  [q] Quit"
             )
         safe_addstr(stdscr, rect.y, rect.x, pad_display(text, rect.w), self.c["footer"])
 
@@ -2691,7 +2744,7 @@ class PanelRenderer:
         safe_addstr(stdscr, rect.y, x_cursor, t2_text, t2_attr)
         self.tab2_span = (x_cursor, x_cursor + display_width(t2_text))
 
-        hint = "(←/→: View | Alt+1..9: Sort | F2/c: Cols)"
+        hint = "(←/→: View | Header Click: Sort | R-Click: Menu | F2/c: Cols)"
         if rect.w - display_width(hint) - 3 > x_cursor + display_width(tab2) + 2:
             safe_addstr(
                 stdscr, rect.y, rect.x + rect.w - display_width(hint) - 2, hint, self.c["dim"]
@@ -2700,11 +2753,15 @@ class PanelRenderer:
         inner_w = max(1, rect.w - 2)
         inner_h = max(1, rect.h - 2)
         if inner_h < 2:
+            self.top_header_y = -1
+            self.top_header_spans = []
+            self.top_rows_h = 1
             return scroll_y, 0
 
         # [1] CONTAINERS / [2] IMAGES 하단 명령어 바 1줄 예약
         has_action_bar = inner_h >= 3
         rows_area_h = max(1, inner_h - 1 - (1 if has_action_bar else 0))
+        self.top_rows_h = rows_area_h
 
         table_avail = max(1, inner_w - 2)
         col_widths = LayoutEngine.compute_column_widths(columns, table_avail, gap=2)
@@ -2714,13 +2771,18 @@ class PanelRenderer:
             return "  ".join(parts)
 
         hdr_labels = [
-            _format_col_header_label(col, idx + 1, sort_key, sort_asc)
-            for idx, col in enumerate(columns)
+            _format_col_header_label(col, sort_key, sort_asc)
+            for col in columns
         ]
         header_full = build_row_text(hdr_labels)
         full_row_width = display_width(header_full)
         max_h_offset = max(0, full_row_width - table_avail)
         eff_h_offset = min(h_offset, max_h_offset)
+
+        self.top_header_y = rect.y + 1
+        self.top_header_spans = _compute_header_spans(
+            columns, col_widths, rect.x + 3, eff_h_offset, table_avail, gap=2
+        )
 
         header_vis = "  " + slice_display(header_full, eff_h_offset, table_avail)
         safe_addstr(
@@ -2895,10 +2957,14 @@ class PanelRenderer:
         inner_w = max(1, rect.w - 2)
         inner_h = max(1, rect.h - 2)
         if inner_h < 2:
+            self.bridge_header_y = -1
+            self.bridge_header_spans = []
+            self.bridge_rows_h = 1
             return scroll_y, 0
 
         has_action_bar = inner_h >= 3
         rows_h = max(1, inner_h - 1 - (1 if has_action_bar else 0))
+        self.bridge_rows_h = rows_h
 
         table_avail = max(1, inner_w - 2)
         col_widths = LayoutEngine.compute_column_widths(columns, table_avail, gap=2)
@@ -2908,13 +2974,18 @@ class PanelRenderer:
             return "  ".join(parts)
 
         hdr_labels = [
-            _format_col_header_label(col, idx + 1, sort_key, sort_asc)
-            for idx, col in enumerate(columns)
+            _format_col_header_label(col, sort_key, sort_asc)
+            for col in columns
         ]
         header_full = build_row_text(hdr_labels)
         full_row_width = display_width(header_full)
         max_h_offset = max(0, full_row_width - table_avail)
         eff_h_offset = min(h_offset, max_h_offset)
+
+        self.bridge_header_y = rect.y + 1
+        self.bridge_header_spans = _compute_header_spans(
+            columns, col_widths, rect.x + 3, eff_h_offset, table_avail, gap=2
+        )
 
         hdr_vis = "  " + slice_display(header_full, eff_h_offset, table_avail)
         safe_addstr(
@@ -3089,6 +3160,7 @@ class InspectModal:
         self.title = title
         self.fields = fields
         self.scroll_y = 0
+        self._last_max_scroll = 0
 
     def _build_wrapped_lines(self, inner_w: int) -> List[Tuple[str, bool]]:
         lines: List[Tuple[str, bool]] = []
@@ -3120,6 +3192,7 @@ class InspectModal:
         content_h = mh - 3
         wrapped = self._build_wrapped_lines(inner_w)
         max_scroll = max(0, len(wrapped) - content_h)
+        self._last_max_scroll = max_scroll
         self.scroll_y = max(0, min(self.scroll_y, max_scroll))
 
         for i in range(content_h):
@@ -3154,6 +3227,9 @@ class InspectModal:
             self.scroll_y = 0
         return True
 
+    def handle_wheel(self, delta: int) -> None:
+        self.scroll_y = max(0, min(self._last_max_scroll, self.scroll_y + delta))
+
 
 class ColumnConfigModal:
     """htop 스타일의 컬럼 노출 및 출력 순서 커스터마이징 모달입니다."""
@@ -3165,6 +3241,10 @@ class ColumnConfigModal:
         self.side: int = 0  # 0: ACTIVE, 1: AVAILABLE
         self.idx_active: int = 0
         self.idx_avail: int = 0
+        self.scroll_active: int = 0
+        self.scroll_avail: int = 0
+        self._last_split_x: int = 0
+        self._last_list_h: int = 1
         self.saved: bool = False
 
     def _active_list(self) -> List[ColumnSpec]:
@@ -3226,15 +3306,31 @@ class ColumnConfigModal:
         self.idx_active = max(0, min(self.idx_active, max(0, len(active) - 1)))
         self.idx_avail = max(0, min(self.idx_avail, max(0, len(avail) - 1)))
 
-        list_h = mh - 5
+        list_h = max(1, mh - 5)
+        self._last_split_x = mx + 1 + half_w
+        self._last_list_h = list_h
+
+        if self.idx_active < self.scroll_active:
+            self.scroll_active = self.idx_active
+        elif self.idx_active >= self.scroll_active + list_h:
+            self.scroll_active = self.idx_active - list_h + 1
+        self.scroll_active = max(0, min(self.scroll_active, max(0, len(active) - list_h)))
+
+        if self.idx_avail < self.scroll_avail:
+            self.scroll_avail = self.idx_avail
+        elif self.idx_avail >= self.scroll_avail + list_h:
+            self.scroll_avail = self.idx_avail - list_h + 1
+        self.scroll_avail = max(0, min(self.scroll_avail, max(0, len(avail) - list_h)))
+
         for row in range(list_h):
             y = my + 3 + row
-            if row < len(active):
-                col = active[row]
-                txt = f" [x] {row + 1}. {col.label}"
+            a_idx = self.scroll_active + row
+            if a_idx < len(active):
+                col = active[a_idx]
+                txt = f" [x] {a_idx + 1}. {col.label}"
                 attr = (
                     colors["row_selected"]
-                    if (self.side == 0 and row == self.idx_active)
+                    if (self.side == 0 and a_idx == self.idx_active)
                     else colors["normal"]
                 )
                 safe_addstr(stdscr, y, mx + 1, pad_display(txt, half_w), attr)
@@ -3243,12 +3339,13 @@ class ColumnConfigModal:
 
             safe_addstr(stdscr, y, mx + 1 + half_w, "│", colors["border"])
 
-            if row < len(avail):
-                col = avail[row]
+            v_idx = self.scroll_avail + row
+            if v_idx < len(avail):
+                col = avail[v_idx]
                 txt = f" [ ] {col.label}"
                 attr = (
                     colors["row_selected"]
-                    if (self.side == 1 and row == self.idx_avail)
+                    if (self.side == 1 and v_idx == self.idx_avail)
                     else colors["dim"]
                 )
                 safe_addstr(stdscr, y, mx + 2 + half_w, pad_display(txt, right_w), attr)
@@ -3320,8 +3417,25 @@ class ColumnConfigModal:
             self.columns = copy.deepcopy(defaults)
             self.idx_active = 0
             self.idx_avail = 0
+            self.scroll_active = 0
+            self.scroll_avail = 0
             return True, False
         return True, False
+
+    def handle_wheel(self, delta: int, mx: Optional[int] = None) -> None:
+        """마우스 휠로 좌/우 리스트를 스크롤합니다 (side 포커스는 변경하지 않음)."""
+        active = self._active_list()
+        avail = self._avail_list()
+        target_side = self.side
+        if mx is not None and self._last_split_x > 0:
+            if mx < self._last_split_x:
+                target_side = 0
+            elif mx > self._last_split_x:
+                target_side = 1
+        if target_side == 0 and active:
+            self.idx_active = max(0, min(len(active) - 1, self.idx_active + delta))
+        elif target_side == 1 and avail:
+            self.idx_avail = max(0, min(len(avail) - 1, self.idx_avail + delta))
 
 
 class ConfirmActionModal:
@@ -3557,6 +3671,7 @@ class CommandStreamModal:
         self._thread: Optional[threading.Thread] = None
         self.follow: bool = True
         self.scroll_y: int = 0
+        self._last_max_scroll: int = 0
         self.h_offset: int = 0
         self._ended: bool = False
         self._returncode: Optional[int] = None
@@ -3662,6 +3777,7 @@ class CommandStreamModal:
         inner_w = mw - 2
         content_h = mh - 3
         max_scroll = max(0, len(snapshot_lines) - content_h)
+        self._last_max_scroll = max_scroll
         if self.follow:
             self.scroll_y = max_scroll
         else:
@@ -3713,6 +3829,18 @@ class CommandStreamModal:
         elif ch == curses.KEY_RIGHT:
             self.h_offset += 8
         return True
+
+    def handle_wheel(self, delta: int) -> None:
+        if delta < 0:
+            self.follow = False
+            self.scroll_y = max(0, self.scroll_y + delta)
+        elif delta > 0:
+            new_y = min(self._last_max_scroll, self.scroll_y + delta)
+            self.scroll_y = max(0, new_y)
+            if self.scroll_y >= self._last_max_scroll:
+                self.follow = True
+            else:
+                self.follow = False
 
 
 class ContainerLogModal(CommandStreamModal):
@@ -3792,6 +3920,290 @@ class ImagePullModal:
         return True, None
 
 
+class GeneralSettingsModal:
+    """프로그램 전체 설정(GeneralConfig)을 실시간 조회·편집·저장하는 모달입니다."""
+
+    ITEMS: List[Tuple[str, str, str]] = [
+        ("mouse_scroll_lines", "마우스 휠 스크롤 줄 수", "1 ~ 20 줄 (기본: 3)"),
+        ("refresh_interval_sec", "화면 갱신 주기 (초)", "0.5 ~ 60.0 초 (기본: 1.0)"),
+        ("show_all_containers", "중지 컨테이너 포함 표시", "True: 전체 / False: 실행 중만"),
+        ("show_all_images", "중간 레이어(<none>) 이미지 표시", "True: 전체 / False: 제외"),
+        ("split_ratio_vertical", "상/하 패널 분할 비율", "0.25 ~ 0.80 (기본: 0.55)"),
+        ("split_ratio_horizontal", "좌/우 하단 패널 분할 비율", "0.25 ~ 0.75 (기본: 0.44)"),
+    ]
+
+    def __init__(self, current: GeneralConfig, config_path: Path) -> None:
+        self.draft = copy.deepcopy(current)
+        self.config_path = config_path
+        self.idx: int = 0
+        self._last_rect: Optional[PanelRect] = None
+        self._list_start_y: int = 0
+
+    def _format_value(self, key: str) -> str:
+        if key == "mouse_scroll_lines":
+            return f"< {self.draft.mouse_scroll_lines} lines >"
+        if key == "refresh_interval_sec":
+            return f"< {self.draft.refresh_interval_sec:.1f}s >"
+        if key == "show_all_containers":
+            return "< ON (전체) >" if self.draft.show_all_containers else "< OFF (실행 중만) >"
+        if key == "show_all_images":
+            return "< ON (전체) >" if self.draft.show_all_images else "< OFF (<none> 제외) >"
+        if key == "split_ratio_vertical":
+            return f"< {int(round(self.draft.split_ratio_vertical * 100))}% ({self.draft.split_ratio_vertical:.2f}) >"
+        if key == "split_ratio_horizontal":
+            return f"< {int(round(self.draft.split_ratio_horizontal * 100))}% ({self.draft.split_ratio_horizontal:.2f}) >"
+        return "-"
+
+    def _adjust(self, direction: int) -> None:
+        key = self.ITEMS[self.idx][0]
+        if key == "mouse_scroll_lines":
+            self.draft.mouse_scroll_lines = min(
+                MAX_MOUSE_SCROLL_LINES,
+                max(MIN_MOUSE_SCROLL_LINES, self.draft.mouse_scroll_lines + direction),
+            )
+        elif key == "refresh_interval_sec":
+            cur = self.draft.refresh_interval_sec
+            step = 0.5 if (cur < 5.0 or (cur == 5.0 and direction < 0)) else 1.0
+            self.draft.refresh_interval_sec = round(
+                min(MAX_REFRESH_INTERVAL, max(MIN_REFRESH_INTERVAL, cur + (step * direction))), 1
+            )
+        elif key == "show_all_containers":
+            self.draft.show_all_containers = not self.draft.show_all_containers
+        elif key == "show_all_images":
+            self.draft.show_all_images = not self.draft.show_all_images
+        elif key == "split_ratio_vertical":
+            self.draft.split_ratio_vertical = round(
+                min(0.80, max(0.25, self.draft.split_ratio_vertical + (0.05 * direction))), 2
+            )
+        elif key == "split_ratio_horizontal":
+            self.draft.split_ratio_horizontal = round(
+                min(0.75, max(0.25, self.draft.split_ratio_horizontal + (0.04 * direction))), 2
+            )
+
+    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+        max_y, max_x = stdscr.getmaxyx()
+        mh = max(13, min(max_y - 4, len(self.ITEMS) + 7))
+        mw = max(62, min(max_x - 4, 80))
+        my = max(1, (max_y - mh) // 2)
+        mx = max(1, (max_x - mw) // 2)
+        rect = PanelRect(my, mx, mh, mw)
+        self._last_rect = rect
+
+        clear_rect(stdscr, rect, colors["modal_bg"])
+        draw_box_border(
+            stdscr,
+            rect,
+            colors["border_focus"],
+            title="GENERAL SETTINGS (프로그램 전체 설정)",
+            title_attr=colors["tab_active"],
+        )
+
+        inner_w = mw - 2
+        safe_addstr(
+            stdscr,
+            my + 1,
+            mx + 1,
+            pad_display(f" Config: {self.config_path}", inner_w),
+            colors["dim"],
+        )
+
+        self._list_start_y = my + 3
+        label_w = 32
+        val_w = 24
+        for i, (key, label, desc) in enumerate(self.ITEMS):
+            y = self._list_start_y + i
+            if y >= my + mh - 3:
+                break
+            is_sel = i == self.idx
+            prefix = "> " if is_sel else "  "
+            val_str = self._format_value(key)
+            line = f"{prefix}{pad_display(label, label_w)} {pad_display(val_str, val_w)}"
+            attr = colors["row_selected"] if is_sel else colors["normal"]
+            safe_addstr(stdscr, y, mx + 1, pad_display(line, inner_w), attr)
+
+        sel_desc = self.ITEMS[self.idx][2]
+        safe_addstr(
+            stdscr,
+            my + mh - 3,
+            mx + 1,
+            pad_display(f" 설명: {sel_desc}", inner_w),
+            colors["dim"],
+        )
+        footer = " [↑/↓] 항목  [←/→/+/-/Space] 값 변경  [r] 기본값 복원  [Enter] 저장  [Esc] 취소 "
+        safe_addstr(
+            stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"]
+        )
+
+    def handle_key(self, ch: int) -> Tuple[bool, Optional[GeneralConfig]]:
+        if ch == 27:
+            return False, None
+        if ch in (10, 13, curses.KEY_ENTER):
+            return False, self.draft
+        if ch in (curses.KEY_UP, ord("k")):
+            self.idx = max(0, self.idx - 1)
+            return True, None
+        if ch in (curses.KEY_DOWN, ord("j")):
+            self.idx = min(len(self.ITEMS) - 1, self.idx + 1)
+            return True, None
+        if ch in (curses.KEY_LEFT, ord("-"), ord("_"), ord("h")):
+            self._adjust(-1)
+            return True, None
+        if ch in (curses.KEY_RIGHT, ord("+"), ord("="), ord("l"), ord(" ")):
+            self._adjust(1)
+            return True, None
+        if ch in (ord("r"), ord("R")):
+            self.draft = GeneralConfig()
+            return True, None
+        return True, None
+
+    def handle_wheel(self, delta: int) -> None:
+        step = -1 if delta < 0 else 1
+        self.idx = max(0, min(len(self.ITEMS) - 1, self.idx + step))
+
+    def handle_click(self, mx: int, my: int) -> bool:
+        """모달 내부 항목 클릭 시 선택 이동. 모달 내부 클릭이면 True 반환."""
+        if self._last_rect is None:
+            return False
+        r = self._last_rect
+        if not (r.y <= my < r.y + r.h and r.x <= mx < r.x + r.w):
+            return False
+        row_idx = my - self._list_start_y
+        if 0 <= row_idx < len(self.ITEMS):
+            self.idx = row_idx
+        return True
+
+
+@dataclass
+class ContextMenuItem:
+    """마우스 우클릭 컨텍스트 메뉴 단일 항목입니다."""
+
+    key: str
+    label: str
+    enabled: bool
+    action: Optional[Callable[[], None]] = None
+    danger: bool = False
+
+
+class ContextMenuModal:
+    """마우스 우클릭 위치 인근에 표시되는 플로팅 컨텍스트 메뉴입니다."""
+
+    def __init__(
+        self,
+        title: str,
+        items: List[ContextMenuItem],
+        anchor_x: int,
+        anchor_y: int,
+    ) -> None:
+        self.title = title
+        self.items = items
+        self.anchor_x = anchor_x
+        self.anchor_y = anchor_y
+        self.selected_idx: int = self._first_enabled_index()
+        self._last_rect: Optional[PanelRect] = None
+
+    def _first_enabled_index(self) -> int:
+        for i, item in enumerate(self.items):
+            if item.enabled:
+                return i
+        return 0
+
+    def _move_cursor(self, direction: int) -> None:
+        if not self.items:
+            return
+        n = len(self.items)
+        for step in range(1, n + 1):
+            cand = (self.selected_idx + direction * step) % n
+            if self.items[cand].enabled:
+                self.selected_idx = cand
+                return
+
+    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+        max_y, max_x = stdscr.getmaxyx()
+        content_w = max(
+            [display_width(self.title) + 4]
+            + [display_width(f"  {it.label}  ") for it in self.items]
+            + [26]
+        )
+        mw = min(max_x - 2, max(28, content_w + 2))
+        mh = min(max_y - 2, len(self.items) + 2)
+        if mw < 10 or mh < 3:
+            return
+
+        mx = min(max(0, self.anchor_x), max(0, max_x - mw))
+        my = min(max(1, self.anchor_y), max(1, max_y - mh - 1))
+        rect = PanelRect(my, mx, mh, mw)
+        self._last_rect = rect
+
+        clear_rect(stdscr, rect, colors["modal_bg"])
+        draw_box_border(
+            stdscr,
+            rect,
+            colors["border_focus"],
+            title=self.title,
+            title_attr=colors["tab_active"],
+        )
+
+        inner_w = mw - 2
+        for i, item in enumerate(self.items):
+            y = my + 1 + i
+            if y >= my + mh - 1:
+                break
+            is_sel = i == self.selected_idx and item.enabled
+            prefix = "> " if is_sel else "  "
+            line = pad_display(f"{prefix}{item.label}", inner_w)
+            if is_sel:
+                attr = colors["row_selected"]
+            elif not item.enabled:
+                attr = colors["dim"]
+            elif item.danger:
+                attr = colors["action_err"]
+            else:
+                attr = colors["normal"]
+            safe_addstr(stdscr, y, mx + 1, line, attr)
+
+    def handle_key(self, ch: int) -> Tuple[bool, Optional[Callable[[], None]]]:
+        if ch in (27, ord("q"), ord("Q")):
+            return False, None
+        if ch in (curses.KEY_UP, ord("k")):
+            self._move_cursor(-1)
+            return True, None
+        if ch in (curses.KEY_DOWN, ord("j")):
+            self._move_cursor(1)
+            return True, None
+        if ch in (10, 13, curses.KEY_ENTER, ord(" ")):
+            if 0 <= self.selected_idx < len(self.items):
+                item = self.items[self.selected_idx]
+                if item.enabled and item.action is not None:
+                    return False, item.action
+            return True, None
+        if 32 <= ch <= 126:
+            ch_lower = chr(ch).lower()
+            for item in self.items:
+                if item.key and item.key.lower() == ch_lower:
+                    if item.enabled and item.action is not None:
+                        return False, item.action
+                    return True, None
+        return True, None
+
+    def handle_click(self, mx: int, my: int) -> Tuple[bool, Optional[Callable[[], None]]]:
+        """좌클릭 처리: 활성 항목이면 실행 후 닫기, 비활성 항목이면 유지, 외부면 닫기."""
+        if self._last_rect is None:
+            return False, None
+        r = self._last_rect
+        if not (r.y <= my < r.y + r.h and r.x <= mx < r.x + r.w):
+            return False, None
+        idx = my - (r.y + 1)
+        if 0 <= idx < len(self.items):
+            item = self.items[idx]
+            if item.enabled and item.action is not None:
+                self.selected_idx = idx
+                return False, item.action
+        return True, None
+
+    def handle_wheel(self, delta: int) -> None:
+        self._move_cursor(-1 if delta < 0 else 1)
+
+
 # ==============================================================================
 # [UI: Key Helpers & Main Curses TUI Application]
 # ==============================================================================
@@ -3828,6 +4240,17 @@ def _is_shift_right(ch: int) -> bool:
     return _keyname_str(ch) in ("kRIT", "kRIT3", "kRIT5")
 
 
+def _parse_mouse_wheel_direction(bstate: int) -> int:
+    """curses 마우스 bstate에서 휠 방향을 판별합니다 (-1: 위, +1: 아래, 0: 아님)."""
+    wheel_up = getattr(curses, "BUTTON4_PRESSED", 0)
+    wheel_down = getattr(curses, "BUTTON5_PRESSED", 0x200000)
+    if wheel_up and (bstate & wheel_up):
+        return -1
+    if wheel_down and (bstate & wheel_down):
+        return 1
+    return 0
+
+
 class TuiApp:
     """curses 기반 dockmon 메인 TUI 애플리케이션입니다."""
 
@@ -3850,11 +4273,13 @@ class TuiApp:
         self._last_max_h_bridge: int = 0
         self.sort_state: Dict[str, Tuple[Optional[str], bool]] = {
             "containers": (None, True),
-            "images": (None, True),
+            "images": ("REPOSITORY", True),
             "bridges": (None, True),
         }
         self._inspect_modal: Optional[InspectModal] = None
         self._col_modal: Optional[ColumnConfigModal] = None
+        self._settings_modal: Optional[GeneralSettingsModal] = None
+        self._context_menu: Optional[ContextMenuModal] = None
         self._action_modal: Optional[ConfirmActionModal] = None
         self._bridge_modal: Optional[BridgeFormModal] = None
         self._image_pull_modal: Optional[ImagePullModal] = None
@@ -3983,25 +4408,36 @@ class TuiApp:
             sort_records("bridges", snapshot.networks, bk, ba),
         )
 
-    def _toggle_sort_by_digit(self, digit: int) -> None:
-        if self.focus_panel == 0:
-            table_name = self.active_tab
-        else:
-            table_name = "bridges"
-        cols = self.col_mgr.get_visible_columns(table_name)
-        idx = digit - 1
-        if idx < 0 or idx >= len(cols):
-            self._set_note(f"정렬 대상 컬럼 #{digit}이(가) 없습니다 (표시 컬럼 {len(cols)}개).")
-            return
-        col = cols[idx]
+    def _toggle_sort_by_column(self, table_name: str, col_key: str, col_label: str) -> None:
+        """컬럼 헤더 클릭 시 해당 컬럼 기준 오름차순/내림차순 정렬을 토글합니다."""
         cur_key, cur_asc = self.sort_state[table_name]
-        if cur_key == col.key:
+        if cur_key == col_key:
             new_asc = not cur_asc
         else:
             new_asc = True
-        self.sort_state[table_name] = (col.key, new_asc)
+        self.sort_state[table_name] = (col_key, new_asc)
         arrow = "오름차순(▲)" if new_asc else "내림차순(▼)"
-        self._set_note(f"[{table_name.upper()}] '{col.label}' 기준 {arrow} 정렬")
+        self._set_note(f"[{table_name.upper()}] '{col_label}' 기준 {arrow} 정렬")
+
+    def _open_settings_modal(self) -> None:
+        self._settings_modal = GeneralSettingsModal(
+            current=self.col_mgr.general,
+            config_path=self.col_mgr.config_path,
+        )
+
+    def _apply_general_settings(self, new_cfg: GeneralConfig) -> None:
+        self.col_mgr.general = copy.deepcopy(new_cfg)
+        self.store.set_interval(new_cfg.refresh_interval_sec)
+        self.store.collector.show_all_containers = new_cfg.show_all_containers
+        self.store.collector.show_all_images = new_cfg.show_all_images
+        self.store.trigger_refresh()
+        ok, msg = self.col_mgr.save()
+        if ok:
+            self._set_note(
+                f"전체 설정 저장 완료 (휠={new_cfg.mouse_scroll_lines}줄, 주기={new_cfg.refresh_interval_sec:.1f}s)"
+            )
+        else:
+            self._set_note(f"전체 설정 저장 실패: {msg}", duration=6.0)
 
     def _run_external_action(
         self, cmd: List[str], cwd: Optional[str] = None, needs_sudo: bool = False
@@ -4497,6 +4933,364 @@ class TuiApp:
     def _toggle_top_tab(self) -> None:
         self.active_tab = "images" if self.active_tab == "containers" else "containers"
 
+    def _toggle_image_group_collapse(self, repo: str) -> None:
+        if repo in self.collapsed_image_repos:
+            self.collapsed_image_repos.remove(repo)
+        else:
+            self.collapsed_image_repos.add(repo)
+
+    def _handle_mouse_wheel(
+        self,
+        mx: int,
+        my: int,
+        direction: int,
+        layout: DashboardLayout,
+        renderer: PanelRenderer,
+        containers: Sequence[ContainerRecord],
+        images: Sequence[ImageDisplayRow],
+        bridges: Sequence[BridgeNetworkRecord],
+    ) -> None:
+        """마우스 휠 상/하 스크롤을 처리합니다 (포커스 패널 이동 없음)."""
+        step = max(
+            MIN_MOUSE_SCROLL_LINES,
+            min(MAX_MOUSE_SCROLL_LINES, self.col_mgr.general.mouse_scroll_lines),
+        )
+        delta = direction * step
+
+        # 1) 모달 우선 스크롤 라우팅 (배경 패널 스크롤 차단)
+        if self._context_menu is not None:
+            self._context_menu.handle_wheel(delta)
+            return
+        if self._log_modal is not None:
+            self._log_modal.handle_wheel(delta)
+            return
+        if self._action_modal is not None:
+            return
+        if self._image_pull_modal is not None:
+            return
+        if self._bridge_modal is not None:
+            return
+        if self._settings_modal is not None:
+            self._settings_modal.handle_wheel(delta)
+            return
+        if self._inspect_modal is not None:
+            self._inspect_modal.handle_wheel(delta)
+            return
+        if self._col_modal is not None:
+            self._col_modal.handle_wheel(delta, mx=mx)
+            return
+
+        if layout.too_small:
+            return
+
+        # 2) 상단 [1]/[2] 패널 영역 스크롤 (focus_panel 미변경)
+        tp = layout.top_panel
+        if tp.y <= my < tp.y + tp.h and tp.x <= mx < tp.x + tp.w:
+            rows_h = max(1, renderer.top_rows_h)
+            if self.active_tab == "containers":
+                count = len(containers)
+                if count > 0:
+                    max_scroll = max(0, count - rows_h)
+                    new_scroll = max(0, min(max_scroll, self.scroll_containers + delta))
+                    self.scroll_containers = new_scroll
+                    self.sel_containers = max(
+                        new_scroll, min(min(count - 1, new_scroll + rows_h - 1), self.sel_containers)
+                    )
+            else:
+                count = len(images)
+                if count > 0:
+                    max_scroll = max(0, count - rows_h)
+                    new_scroll = max(0, min(max_scroll, self.scroll_images + delta))
+                    self.scroll_images = new_scroll
+                    self.sel_images = max(
+                        new_scroll, min(min(count - 1, new_scroll + rows_h - 1), self.sel_images)
+                    )
+            return
+
+        # 3) 하단 좌측 [3] BRIDGE NETWORKS 영역 스크롤 (focus_panel 미변경)
+        bl = layout.bridge_list
+        if bl.y <= my < bl.y + bl.h and bl.x <= mx < bl.x + bl.w:
+            rows_h = max(1, renderer.bridge_rows_h)
+            count = len(bridges)
+            if count > 0:
+                max_scroll = max(0, count - rows_h)
+                new_scroll = max(0, min(max_scroll, self.scroll_bridge + delta))
+                self.scroll_bridge = new_scroll
+                prev_sel = self.sel_bridge
+                self.sel_bridge = max(
+                    new_scroll, min(min(count - 1, new_scroll + rows_h - 1), self.sel_bridge)
+                )
+                if self.sel_bridge != prev_sel:
+                    self.detail_scroll = 0
+            return
+
+        # 4) 하단 우측 [4] NETWORK DETAIL 영역 스크롤 (focus_panel 미변경)
+        bd = layout.bridge_detail
+        if bd.y <= my < bd.y + bd.h and bd.x <= mx < bd.x + bd.w:
+            self.detail_scroll = max(0, self.detail_scroll + delta)
+
+    def _handle_right_click(
+        self,
+        mx: int,
+        my: int,
+        layout: DashboardLayout,
+        snapshot: MonitorSnapshot,
+        containers: Sequence[ContainerRecord],
+        images: Sequence[ImageDisplayRow],
+        bridges: Sequence[BridgeNetworkRecord],
+    ) -> None:
+        """마우스 우클릭 시 대상 행을 선택하고 패널 명령줄 기반 컨텍스트 메뉴를 표시합니다."""
+        if (
+            self._action_modal is not None
+            or self._bridge_modal is not None
+            or self._image_pull_modal is not None
+            or self._inspect_modal is not None
+            or self._col_modal is not None
+            or self._settings_modal is not None
+            or self._log_modal is not None
+        ):
+            return
+
+        self._context_menu = None
+        if layout.too_small:
+            return
+
+        # 1) 상단 [1] CONTAINERS / [2] IMAGES 우클릭
+        tp = layout.top_panel
+        if tp.y < my < tp.y + tp.h - 1 and tp.x < mx < tp.x + tp.w - 1:
+            self.focus_panel = 0
+            row_offset = my - (tp.y + 2)
+            has_bar = (tp.h - 2) >= 3
+            max_rows = max(1, tp.h - 3 - (1 if has_bar else 0))
+
+            if self.active_tab == "containers":
+                if 0 <= row_offset < max_rows:
+                    idx = self.scroll_containers + row_offset
+                    if 0 <= idx < len(containers):
+                        self.sel_containers = idx
+                        rec = containers[idx]
+                        c_snap = list(containers)
+                        i_snap = list(images)
+                        b_snap = list(bridges)
+                        can_start = not rec.is_running
+                        can_down = rec.launch.mode == "compose" and not rec.is_virtual_down
+                        can_stop = rec.is_running
+                        can_logs = not rec.is_virtual_down
+                        items = [
+                            ContextMenuItem(
+                                key="s",
+                                label="[S] Start",
+                                enabled=can_start,
+                                action=lambda cs=c_snap: self._trigger_container_action(cs, "start"),
+                            ),
+                            ContextMenuItem(
+                                key="d",
+                                label="[D] Down" + ("" if can_down else " (compose 전용)"),
+                                enabled=can_down,
+                                danger=True,
+                                action=lambda cs=c_snap: self._trigger_container_action(cs, "down"),
+                            ),
+                            ContextMenuItem(
+                                key="x",
+                                label="[X] Stop",
+                                enabled=can_stop,
+                                danger=True,
+                                action=lambda cs=c_snap: self._trigger_container_action(cs, "stop"),
+                            ),
+                            ContextMenuItem(
+                                key="l",
+                                label="[L] Logs (tail -f)",
+                                enabled=can_logs,
+                                action=lambda cs=c_snap: self._open_log_modal(cs),
+                            ),
+                            ContextMenuItem(
+                                key="i",
+                                label="[I] Inspect",
+                                enabled=True,
+                                action=lambda cs=c_snap, is_=i_snap, bs=b_snap: self._open_inspect_modal(
+                                    cs, is_, bs
+                                ),
+                            ),
+                        ]
+                        self._context_menu = ContextMenuModal(
+                            title=f"CONTAINER: {truncate_display(rec.names, 22)}",
+                            items=items,
+                            anchor_x=mx,
+                            anchor_y=my,
+                        )
+                return
+
+            # [2] IMAGES 우클릭
+            c_snap = list(containers)
+            i_snap = list(images)
+            b_snap = list(bridges)
+            if 0 <= row_offset < max_rows:
+                idx = self.scroll_images + row_offset
+                if 0 <= idx < len(images):
+                    self.sel_images = idx
+                    row = images[idx]
+                    if row.is_group_header:
+                        toggle_lbl = (
+                            "[Enter] 펼치기 (Expand)"
+                            if row.collapsed
+                            else "[Enter] 접기 (Collapse)"
+                        )
+                        items = [
+                            ContextMenuItem(
+                                key="",
+                                label=toggle_lbl,
+                                enabled=True,
+                                action=lambda repo=row.group_repo: self._toggle_image_group_collapse(
+                                    repo
+                                ),
+                            ),
+                            ContextMenuItem(
+                                key="g",
+                                label="[G] Get (Pull Image)",
+                                enabled=True,
+                                action=lambda s=snapshot: self._open_image_pull(s),
+                            ),
+                            ContextMenuItem(
+                                key="i",
+                                label="[I] Inspect",
+                                enabled=True,
+                                action=lambda cs=c_snap, is_=i_snap, bs=b_snap: self._open_inspect_modal(
+                                    cs, is_, bs
+                                ),
+                            ),
+                        ]
+                        self._context_menu = ContextMenuModal(
+                            title=f"GROUP: {truncate_display(row.group_repo, 24)}",
+                            items=items,
+                            anchor_x=mx,
+                            anchor_y=my,
+                        )
+                        return
+
+                    if row.image is not None:
+                        img = row.image
+                        in_use = img.extra == "U" or (
+                            img.containers.isdigit() and int(img.containers) > 0
+                        )
+                        items = [
+                            ContextMenuItem(
+                                key="g",
+                                label="[G] Get (Pull Image)",
+                                enabled=True,
+                                action=lambda s=snapshot: self._open_image_pull(s),
+                            ),
+                            ContextMenuItem(
+                                key="d",
+                                label="[D] Delete" + (" (사용 중)" if in_use else ""),
+                                enabled=(not in_use),
+                                danger=True,
+                                action=lambda is_=i_snap: self._trigger_image_delete(is_),
+                            ),
+                            ContextMenuItem(
+                                key="i",
+                                label="[I] Inspect",
+                                enabled=True,
+                                action=lambda cs=c_snap, is_=i_snap, bs=b_snap: self._open_inspect_modal(
+                                    cs, is_, bs
+                                ),
+                            ),
+                        ]
+                        ref_title = f"{img.repository}:{img.tag}"
+                        self._context_menu = ContextMenuModal(
+                            title=f"IMAGE: {truncate_display(ref_title, 24)}",
+                            items=items,
+                            anchor_x=mx,
+                            anchor_y=my,
+                        )
+                        return
+
+            # 이미지 목록 빈 영역 우클릭 시 Get 메뉴 제공
+            self._context_menu = ContextMenuModal(
+                title="IMAGES",
+                items=[
+                    ContextMenuItem(
+                        key="g",
+                        label="[G] Get (Pull Image)",
+                        enabled=True,
+                        action=lambda s=snapshot: self._open_image_pull(s),
+                    )
+                ],
+                anchor_x=mx,
+                anchor_y=my,
+            )
+            return
+
+        # 2) 하단 좌측 [3] BRIDGE NETWORKS 우클릭
+        bl = layout.bridge_list
+        if bl.y < my < bl.y + bl.h - 1 and bl.x < mx < bl.x + bl.w - 1:
+            self.focus_panel = 1
+            row_offset = my - (bl.y + 2)
+            has_bar = (bl.h - 2) >= 3
+            max_rows = max(1, bl.h - 3 - (1 if has_bar else 0))
+            c_snap = list(containers)
+            i_snap = list(images)
+            b_snap = list(bridges)
+
+            if 0 <= row_offset < max_rows:
+                idx = self.scroll_bridge + row_offset
+                if 0 <= idx < len(bridges):
+                    if self.sel_bridge != idx:
+                        self.sel_bridge = idx
+                        self.detail_scroll = 0
+                    net = bridges[idx]
+                    is_default = net.name == "bridge"
+                    items = [
+                        ContextMenuItem(
+                            key="n",
+                            label="[N] New Bridge",
+                            enabled=True,
+                            action=lambda s=snapshot: self._open_bridge_create(s),
+                        ),
+                        ContextMenuItem(
+                            key="e",
+                            label="[E] Edit Bridge" + (" (기본 불가)" if is_default else ""),
+                            enabled=(not is_default),
+                            action=lambda s=snapshot, bs=b_snap: self._open_bridge_edit(s, bs),
+                        ),
+                        ContextMenuItem(
+                            key="d",
+                            label="[D] Delete Bridge" + (" (기본 불가)" if is_default else ""),
+                            enabled=(not is_default),
+                            danger=True,
+                            action=lambda bs=b_snap: self._open_bridge_delete(bs),
+                        ),
+                        ContextMenuItem(
+                            key="i",
+                            label="[I] Inspect",
+                            enabled=True,
+                            action=lambda cs=c_snap, is_=i_snap, bs=b_snap: self._open_inspect_modal(
+                                cs, is_, bs
+                            ),
+                        ),
+                    ]
+                    self._context_menu = ContextMenuModal(
+                        title=f"BRIDGE: {truncate_display(net.name, 22)}",
+                        items=items,
+                        anchor_x=mx,
+                        anchor_y=my,
+                    )
+                    return
+
+            # 브릿지 목록 빈 영역 우클릭 시 New Bridge 제공
+            self._context_menu = ContextMenuModal(
+                title="BRIDGE NETWORKS",
+                items=[
+                    ContextMenuItem(
+                        key="n",
+                        label="[N] New Bridge",
+                        enabled=True,
+                        action=lambda s=snapshot: self._open_bridge_create(s),
+                    )
+                ],
+                anchor_x=mx,
+                anchor_y=my,
+            )
+
     def _handle_mouse(
         self,
         mx: int,
@@ -4507,7 +5301,19 @@ class TuiApp:
         images: Sequence[ImageDisplayRow],
         bridges: Sequence[BridgeNetworkRecord],
     ) -> None:
-        """마우스 좌클릭으로 타이틀 링크, 패널 포커스, 탭 및 행 선택을 처리합니다."""
+        """마우스 좌클릭으로 컨텍스트 메뉴, 타이틀 링크, 헤더 정렬, 패널·탭·행 선택을 처리합니다."""
+        if self._context_menu is not None:
+            keep_open, action = self._context_menu.handle_click(mx, my)
+            if not keep_open:
+                self._context_menu = None
+                if action is not None:
+                    action()
+            return
+
+        if self._settings_modal is not None:
+            self._settings_modal.handle_click(mx, my)
+            return
+
         if (
             self._action_modal is not None
             or self._bridge_modal is not None
@@ -4539,6 +5345,11 @@ class TuiApp:
                     self.active_tab = "containers"
                 elif t2a <= mx < t2b:
                     self.active_tab = "images"
+            elif my == renderer.top_header_y:
+                for sx1, sx2, ckey, clabel in renderer.top_header_spans:
+                    if sx1 <= mx < sx2:
+                        self._toggle_sort_by_column(self.active_tab, ckey, clabel)
+                        break
             else:
                 # 데이터 행 직접 클릭 시 선택 이동
                 row_offset = my - (tp.y + 2)
@@ -4559,6 +5370,12 @@ class TuiApp:
         bl = layout.bridge_list
         if bl.y <= my < bl.y + bl.h and bl.x <= mx < bl.x + bl.w:
             self.focus_panel = 1
+            if my == renderer.bridge_header_y:
+                for sx1, sx2, ckey, clabel in renderer.bridge_header_spans:
+                    if sx1 <= mx < sx2:
+                        self._toggle_sort_by_column("bridges", ckey, clabel)
+                        break
+                return
             row_offset = my - (bl.y + 2)
             has_bar = (bl.h - 2) >= 3
             max_rows = max(1, bl.h - 3 - (1 if has_bar else 0))
@@ -4582,24 +5399,19 @@ class TuiApp:
         containers: Sequence[ContainerRecord],
         images: Sequence[ImageDisplayRow],
         bridges: Sequence[BridgeNetworkRecord],
-        alt_digit: Optional[int] = None,
     ) -> None:
-        if alt_digit is not None:
-            if (
-                self._action_modal is None
-                and self._inspect_modal is None
-                and self._col_modal is None
-                and self._bridge_modal is None
-                and self._image_pull_modal is None
-                and self._log_modal is None
-            ):
-                self._toggle_sort_by_digit(alt_digit)
-            return
-
         if ch == -1 or ch == curses.KEY_RESIZE:
             return
 
-        # 모달 키 라우팅 (우선순위: Log/Stream -> Action/Quit -> ImagePull -> BridgeForm -> Inspect -> ColumnConfig)
+        # 모달 키 라우팅 (우선순위: ContextMenu -> Log/Stream -> Action/Quit -> ImagePull -> BridgeForm -> Settings -> Inspect -> ColumnConfig)
+        if self._context_menu is not None:
+            keep_open, action = self._context_menu.handle_key(ch)
+            if not keep_open:
+                self._context_menu = None
+                if action is not None:
+                    action()
+            return
+
         if self._log_modal is not None:
             if not self._log_modal.handle_key(ch):
                 self._log_modal = None
@@ -4678,6 +5490,14 @@ class TuiApp:
                             danger=True,
                             on_confirm=lambda o=old_net, f=submitted: self._apply_bridge_modify(o, f),
                         )
+            return
+
+        if self._settings_modal is not None:
+            keep_open, new_cfg = self._settings_modal.handle_key(ch)
+            if not keep_open:
+                self._settings_modal = None
+                if new_cfg is not None:
+                    self._apply_general_settings(new_cfg)
             return
 
         if self._inspect_modal is not None:
@@ -4780,6 +5600,9 @@ class TuiApp:
             return
         if ch in (curses.KEY_F2, ord("c"), ord("C")):
             self._open_column_modal()
+            return
+        if ch in (curses.KEY_F3, ord("o"), ord("O")):
+            self._open_settings_modal()
             return
         if ch in (ord("i"), ord("I")):
             self._open_inspect_modal(containers, images, bridges)
@@ -4972,8 +5795,16 @@ class TuiApp:
         stdscr.keypad(True)
         stdscr.timeout(150)
         try:
+            wheel_up = getattr(curses, "BUTTON4_PRESSED", 0)
+            wheel_down = getattr(curses, "BUTTON5_PRESSED", 0x200000)
             curses.mousemask(
-                curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED
+                curses.BUTTON1_CLICKED
+                | curses.BUTTON1_PRESSED
+                | curses.BUTTON1_RELEASED
+                | curses.BUTTON3_CLICKED
+                | curses.BUTTON3_PRESSED
+                | wheel_up
+                | wheel_down
             )
             curses.mouseinterval(0)
         except Exception:
@@ -5093,10 +5924,14 @@ class TuiApp:
                 self._image_pull_modal.render(stdscr, colors)
             elif self._bridge_modal is not None:
                 self._bridge_modal.render(stdscr, colors)
+            elif self._settings_modal is not None:
+                self._settings_modal.render(stdscr, colors)
             elif self._inspect_modal is not None:
                 self._inspect_modal.render(stdscr, colors)
             elif self._col_modal is not None:
                 self._col_modal.render(stdscr, colors)
+            elif self._context_menu is not None:
+                self._context_menu.render(stdscr, colors)
 
             stdscr.refresh()
             try:
@@ -5107,24 +5942,22 @@ class TuiApp:
             if ch == getattr(curses, "KEY_MOUSE", -999):
                 try:
                     _, mx, my, _, bstate = curses.getmouse()
-                    if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    wheel_dir = _parse_mouse_wheel_direction(bstate)
+                    if wheel_dir != 0:
+                        self._handle_mouse_wheel(
+                            mx, my, wheel_dir, layout, renderer, containers, images, bridges
+                        )
+                    elif bstate & (curses.BUTTON3_CLICKED | curses.BUTTON3_PRESSED):
+                        self._handle_right_click(
+                            mx, my, layout, snapshot, containers, images, bridges
+                        )
+                    elif bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
                         self._handle_mouse(mx, my, layout, renderer, containers, images, bridges)
                 except curses.error:
                     pass
                 continue
 
-            alt_digit: Optional[int] = None
-            if ch == 27:
-                stdscr.nodelay(True)
-                try:
-                    nxt = stdscr.getch()
-                finally:
-                    stdscr.nodelay(False)
-                    stdscr.timeout(150)
-                if ord("1") <= nxt <= ord("9"):
-                    alt_digit = nxt - ord("0")
-
-            self._handle_key(ch, snapshot, containers, images, bridges, alt_digit=alt_digit)
+            self._handle_key(ch, snapshot, containers, images, bridges)
 
         if self._log_modal is not None:
             self._log_modal.close()
@@ -5215,6 +6048,7 @@ def print_help() -> None:
 
 옵션 (Long Option 전용):
   --interval <초>          화면 및 데이터 갱신 주기 지정 (기본값: 1.0, 범위: 0.5 ~ 60.0)
+  --mouse-scroll-lines <N> 마우스 휠 1틱당 스크롤 줄 수 지정 (기본값: 3, 범위: 1 ~ 20)
   --config <경로>          사용자 지정 설정 파일(config.json) 경로 지정
                            (기본값: $XDG_CONFIG_HOME/dockmon/config.json 또는 ~/.config/dockmon/config.json)
   --running-only           실행 중인 컨테이너만 표시 (기본값: 중지 포함 전체 컨테이너 표시)
@@ -5228,15 +6062,17 @@ def print_help() -> None:
 TUI 단축키:
   Tab / Shift+Tab          패널 포커스 정방향 / 역방향 전환 ([1/2] <-> [3] <-> [4])
   1 / 2 / 3 / 4            [1] 컨테이너 / [2] 이미지 / [3] 브릿지 목록 / [4] 브릿지 상세 바로 이동
-  마우스 좌클릭             패널·탭·행 직접 선택 및 최상단 'dockmon v1.0' 클릭 시 도움말 링크 열기
+  마우스 좌클릭             패널·탭·행 선택, 컬럼 헤더 클릭 정렬 토글(▲/▼), 최상단 'dockmon v1.0' 도움말 링크 열기
+  마우스 휠 상/하           커서 위치 패널 및 모달 상/하 스크롤 (기본 3줄, 포커스 패널 변경 없음)
+  마우스 우클릭             [1]/[2]/[3] 대상 행 선택 및 패널 명령 컨텍스트 메뉴 열기 (터미널 메뉴: Shift+우클릭)
   ↑ / ↓ / PgUp / PgDn      행 선택 및 스크롤 이동
   ← / →                    [1],[2] 포커스 시 Panel [1]<->[2] 전환 / [3],[4] 포커스 시 넓이 조절
   Shift+↑ / Shift+↓        상단/하단 패널 높이 조절 (config.json 자동 저장)
   w                        리사이즈 모드 토글 (일반 방향키 ↑/↓/←/→ 로 높이·넓이 조절)
-  Alt+1 ~ Alt+9            현재 포커스 패널의 N번째 컬럼 기준 정렬 (오름차순/내림차순 토글)
   [ / ]                    긴 컬럼 텍스트 가로 스크롤 ([1], [2], [3] 공통)
   i 또는 I                 선택 항목 전체 필드 Inspect 상세 팝업 열기
   F2 또는 c                htop 스타일 컬럼 표시/순서 설정 모달 열기 ([1], [2], [3] 공통)
+  F3 또는 o                프로그램 전체 설정 모달 열기 (마우스 휠 줄 수·갱신 주기·필터·분할 비율 저장)
   [1] S/s, D/d, X/x, L/l   컨테이너 Start(down 재기동 포함) / Down / Stop / ANSI 컬러 실시간 로그(tail -f)
   [2] G/g, D/d, t, Enter   이미지 Get(Pull·중복검증) / 미사용 Delete / 트리·플랫 전환 / 그룹 접기·펼치기
   [3] N/n, E/e, D/d        브릿지 네트워크 Create / Modify / Delete (IPv4/Subnet/중첩 검증)
@@ -5256,6 +6092,7 @@ TUI 단축키:
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog=APP_NAME, add_help=False)
     parser.add_argument("--interval", type=float, default=None)
+    parser.add_argument("--mouse-scroll-lines", type=int, default=None)
     parser.add_argument("--config", type=str, default="")
     parser.add_argument("--running-only", action="store_true")
     parser.add_argument("--no-dangling-images", action="store_true")
@@ -5291,6 +6128,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         )
         sys.exit(1)
 
+    if args.mouse_scroll_lines is not None and not (
+        MIN_MOUSE_SCROLL_LINES <= args.mouse_scroll_lines <= MAX_MOUSE_SCROLL_LINES
+    ):
+        print(
+            f"[ERROR] --mouse-scroll-lines 값은 {MIN_MOUSE_SCROLL_LINES} ~ {MAX_MOUSE_SCROLL_LINES} 사이 정수여야 합니다.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     return args
 
 
@@ -5298,6 +6144,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     config_path = Path(args.config).expanduser() if args.config else None
     col_mgr = ColumnManager(config_path=config_path)
+
+    if args.mouse_scroll_lines is not None:
+        col_mgr.general.mouse_scroll_lines = args.mouse_scroll_lines
 
     interval = (
         args.interval
