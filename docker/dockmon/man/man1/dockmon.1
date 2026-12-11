@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.3" "User Commands"
+.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.4" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -34,10 +34,13 @@ UI 입력 블로킹을 방지합니다.
 \fBF2\fR 또는 \fBc\fR 키로 컨테이너, 이미지(\fBDISK USAGE\fR, \fBEXTRA(U)\fR 포함), 브릿지 네트워크 테이블의
 컬럼 표시 여부와 출력 순서를 대화형으로 편집하고 \fI~/.config/dockmon/config.json\fR에 즉시 저장합니다.
 .IP \(bu 2
-\fB컨테이너 제어([S/D/X]) 및 브릿지 CRUD([N/E/D]) · 컬럼 정렬(Alt+숫자)\fR:
-컨테이너 실행 방식(\fBdocker compose\fR / \fBsystemd\fR / \fBdocker\fR)을 자동 감지해 안전한 시작·중지·종료 명령을 제공하며,
-브릿지 생성·수정·삭제 시 IPv4/CIDR/Gateway/서브넷 중첩(Overlap) 사전 검증 및 2차 확인 팝업을 수행합니다.
-모든 패널에서 \fBAlt+1\fR~\fBAlt+9\fR로 표시 컬럼 기준 오름차순/내림차순 정렬을 토글합니다.
+\fB컨테이너 제어([S/D/X/L]), down 상태 영속 관리 및 브릿지 CRUD([N/E/D])\fR:
+컨테이너 실행 방식(\fBdocker compose\fR / \fBsystemd\fR / \fBdocker\fR)을 자동 감지하고
+\fBcompose\fR/\fBsystemd\fR 제어 정보를 \fI~/.config/dockmon/containers.json\fR에 영속 관리하여,
+\fBdown\fR 또는 \fBsystemctl stop\fR으로 컨테이너가 제거되어도 \fBSTATUS=down\fR으로 유지하고
+\fB[S/s]\fR로 즉시 재기동(\fBcompose up \-d\fR / \fBsystemctl start\fR)할 수 있습니다.
+\fB[L/l]\fR로 \fBdocker logs \-f\fR 실시간 스트리밍 로그를 조회하며, 마우스 좌클릭으로 패널 이동 및
+최상단 \fBdockmon v1.0\fR 도움말 링크 열기를 지원합니다.
 .IP \(bu 2
 \fBZero\-Dependency 순수 Python 3 표준 라이브러리 구현\fR:
 외부 패키지 설치 없이 Python 3.8+ 표준 라이브러리(\fBcurses\fR, \fBsubprocess\fR, \fBthreading\fR 등)만으로
@@ -76,11 +79,14 @@ UI 입력 블로킹을 방지합니다.
 
 .SH KEYBINDINGS
 .TP
-.B Tab
-패널 포커스 순환 전환 (상단 테이블 -> 브릿지 목록 -> 브릿지 상세).
+.B Tab / Shift+Tab
+패널 포커스 정방향 또는 역방향 순환 전환 (상단 테이블 <-> \fB[3]\fR 브릿지 목록 <-> \fB[4]\fR 브릿지 상세).
 .TP
-.B 1 / 2 / 3
-컨테이너 탭(\fB1\fR), 이미지 탭(\fB2\fR), 브릿지 네트워크 목록(\fB3\fR)으로 즉시 이동.
+.B 1 / 2 / 3 / 4
+컨테이너 탭(\fB1\fR), 이미지 탭(\fB2\fR), 브릿지 목록(\fB3\fR), 브릿지 상세(\fB4\fR)로 즉시 이동.
+.TP
+.B 마우스 좌클릭
+각 패널 타이틀/본문 클릭 시 포커스·탭·행 즉시 선택, 최상단 \fBdockmon v1.0\fR 클릭 시 GitHub README 도움말 열기.
 .TP
 .B ↑ / ↓ / PgUp / PgDn / Home / End
 현재 포커스된 패널의 행 선택 또는 상세 패널 스크롤.
@@ -107,8 +113,9 @@ UI 입력 블로킹을 방지합니다.
 .B F2 / c
 \fBhtop\fR 스타일 컬럼 표시 및 순서 설정 모달 열기 (\fB[1]\fR, \fB[2]\fR, \fB[3]\fR 공통).
 .TP
-.B [1] S/s, D/d, X/x
-선택된 컨테이너의 실행 방식(\fBcompose\fR / \fBsystemd\fR / \fBdocker\fR)에 따른 Start, Down(\fBcompose\fR 전용), Stop 제어 (실행 전 확인 팝업 표시).
+.B [1] S/s, D/d, X/x, L/l
+선택된 컨테이너의 실행 방식(\fBcompose\fR / \fBsystemd\fR / \fBdocker\fR)에 따른 Start(\fBdown\fR 재기동 포함),
+Down(\fBcompose\fR 전용, \fBdown\fR 항목은 관리 목록 제거), Stop 제어 및 실시간 로그(\fBtail \-f\fR) 모달 열기.
 .TP
 .B [3] N/n, E/e, D/d
 브릿지 네트워크 Create(생성), Modify(수정, 확인 팝업), Delete(삭제, 확인 팝업 및 연결 컨테이너 존재 시 2단계 최종 재확인 후 안전 분리·삭제) 수행 (IPv4/CIDR/Gateway/중첩 충돌 검증 포함).
@@ -129,6 +136,9 @@ UI 입력 블로킹을 방지합니다.
 .TP
 .I ~/.config/dockmon/config.json
 사용자 기본 설정 및 컬럼 구성 파일 (자세한 스키마는 \fBdockmon.conf\fR(5) 참조).
+.TP
+.I ~/.config/dockmon/containers.json
+\fBcompose\fR 및 \fBsystemd\fR 관리 컨테이너의 실행 정보 영속 레지스트리 (\fBdown\fR 상태 유지·재기동·현행화용).
 
 .SH EXAMPLES
 .nf
