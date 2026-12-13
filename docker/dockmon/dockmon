@@ -52,7 +52,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.12"
+SCRIPT_FILE_VERSION = "2026.12.13.13"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -3222,7 +3222,7 @@ class PanelRenderer:
     ) -> None:
         if terminal_focused:
             text = (
-                " [TERMINAL] 입력->쉘 | [F6/F7] 분할  [Ctrl+Alt+방향키/F8] 이동  [Ctrl+]] 복귀  [F4] 숨김"
+                " [TERMINAL] 입력->쉘 | [F6/F7] 분할  [Shift+Alt+방향키/F8] 이동  [Ctrl+]] 복귀  [F4] 숨김"
             )
             if status_note:
                 text = f" {status_note} | [Ctrl+]] 복귀"
@@ -6647,43 +6647,43 @@ def _is_ctrl_right(ch: int) -> bool:
 
 
 def _terminal_nav_direction_from_key(ch: int) -> Optional[str]:
-    """Ctrl+Alt+방향키(수정자 7) 및 Alt+방향키(수정자 3)를 내부 터미널 이동 방향으로 변환합니다."""
+    """Shift+Alt+방향키(수정자 4, 대표), Ctrl+Alt+방향키(수정자 7), Alt+방향키(수정자 3)를 내부 터미널 이동 방향으로 변환합니다."""
     kn = _keyname_str(ch)
-    if kn in ("kUP7", "kUP3"):
+    if kn in ("kUP4", "kUP7", "kUP3"):
         return "up"
-    if kn in ("kDN7", "kDN3"):
+    if kn in ("kDN4", "kDN7", "kDN3"):
         return "down"
-    if kn in ("kLFT7", "kLFT3"):
+    if kn in ("kLFT4", "kLFT7", "kLFT3"):
         return "left"
-    if kn in ("kRIT7", "kRIT3"):
+    if kn in ("kRIT4", "kRIT7", "kRIT3"):
         return "right"
     return None
 
 
 def _parse_esc_csi_nav_direction(seq: Sequence[int]) -> Optional[str]:
-    """ESC(27) 직후 쪼개져 들어온 Raw CSI(예: [1;7A~D, [1;3A~D) 또는 Meta+방향키를 파싱합니다."""
+    """ESC(27) 직후 쪼개져 들어온 Raw CSI/SS3(예: [1;4A~D, [1;7A~D, [1;3A~D) 또는 Meta+Shift/Ctrl+방향키를 파싱합니다."""
     if not seq:
         return None
     if len(seq) == 1:
         k = seq[0]
-        if k == curses.KEY_UP:
+        if k == curses.KEY_UP or _is_shift_up(k) or _keyname_str(k) in ("kUP5", "kUP6"):
             return "up"
-        if k == curses.KEY_DOWN:
+        if k == curses.KEY_DOWN or _is_shift_down(k) or _keyname_str(k) in ("kDN5", "kDN6"):
             return "down"
-        if k == curses.KEY_LEFT:
+        if k == curses.KEY_LEFT or _is_shift_left(k) or _is_ctrl_left(k):
             return "left"
-        if k == curses.KEY_RIGHT:
+        if k == curses.KEY_RIGHT or _is_shift_right(k) or _is_ctrl_right(k):
             return "right"
         return None
     if all(0 <= b < 128 for b in seq):
         text = "".join(chr(b) for b in seq)
-        if text in ("[1;7A", "[1;3A"):
+        if text in ("[1;4A", "[1;7A", "[1;3A", "[4A", "[7A", "[3A", "O4A", "O7A", "O3A"):
             return "up"
-        if text in ("[1;7B", "[1;3B"):
+        if text in ("[1;4B", "[1;7B", "[1;3B", "[4B", "[7B", "[3B", "O4B", "O7B", "O3B"):
             return "down"
-        if text in ("[1;7C", "[1;3C"):
+        if text in ("[1;4C", "[1;7C", "[1;3C", "[4C", "[7C", "[3C", "O4C", "O7C", "O3C"):
             return "right"
-        if text in ("[1;7D", "[1;3D"):
+        if text in ("[1;4D", "[1;7D", "[1;3D", "[4D", "[7D", "[3D", "O4D", "O7D", "O3D"):
             return "left"
     return None
 
@@ -7536,7 +7536,7 @@ class TuiApp:
 
     @staticmethod
     def _try_read_esc_nav_direction(stdscr: Any) -> Optional[str]:
-        """ESC(27) 직후 Raw CSI(\\x1b[1;7A~D 등) 시퀀스가 이어지는지 비차단으로 판별합니다."""
+        """ESC(27) 직후 Raw CSI/SS3(\\x1b[1;4A~D 등) 시퀀스가 이어지는지 비차단으로 판별합니다."""
         buf: List[int] = []
         stdscr.nodelay(True)
         try:
@@ -7547,7 +7547,7 @@ class TuiApp:
             direct = _parse_esc_csi_nav_direction(buf)
             if direct is not None:
                 return direct
-            if first == ord("["):
+            if first in (ord("["), ord("O")):
                 for _ in range(4):
                     nxt = stdscr.getch()
                     if nxt == -1:
@@ -8777,7 +8777,7 @@ class TuiApp:
                     self._adjust_horizontal_ratio(0.04)
             return
 
-        # 내부 터미널 포커스 중 키 라우팅 (Ctrl+]/F4/F6/F7/F8 및 Ctrl+Alt+방향키 최우선 처리 후 쉘 전달)
+        # 내부 터미널 포커스 중 키 라우팅 (Ctrl+]/F4/F6/F7/F8 및 Shift+Alt+방향키 최우선 처리 후 쉘 전달)
         if self.focus_panel == 3 and term_visible:
             if ch == 29:  # Ctrl+]
                 self.focus_panel = 0
@@ -9485,7 +9485,7 @@ TUI 단축키:
   F3 또는 o                프로그램 전체 설정 모달 열기 (휠 줄 수·갱신 주기·필터·분할 비율·터미널 임계값 저장)
   F4 / Ctrl+]              우측 내부 터미널([5]) 열기·숨김 토글(exit 시 즉시 닫기) / 터미널 포커스 탈출
   F6 / F7 (또는 [─]/[│])   내부 터미널 상/하 가로분할(F6) 및 좌/우 세로분할(F7)
-  Ctrl+Alt+↑↓←→ / F8       다중 분할 내부 터미널 방향 이동(Ctrl+Alt+방향키) 및 순환 이동(F8)
+  Shift+Alt+↑↓←→ / F8      다중 분할 내부 터미널 방향 이동(Shift+Alt+방향키) 및 순환 이동(F8)
   [1] S/s, R/r, D/d, X/x, L/l
                            컨테이너 Start(down 재기동 포함) / Restart / Down / Stop / ANSI 컬러 실시간 로그
   [2] G/g, D/d, t, Space   이미지 Get(Pull·중복검증) / 미사용 Delete / 트리·플랫 전환 / 그룹 접기·펼치기
