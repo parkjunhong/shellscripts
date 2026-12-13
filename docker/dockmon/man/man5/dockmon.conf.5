@@ -1,4 +1,4 @@
-.TH DOCKMON.CONF 5 "2026-12-11" "dockmon 2026.12.11.9" "File Formats"
+.TH DOCKMON.CONF 5 "2026-12-13" "dockmon v1.1.0 (2026.12.13.1)" "File Formats"
 .SH NAME
 dockmon.conf \- configuration file format for dockmon
 
@@ -49,10 +49,17 @@ TUI 내에서 \fBF2\fR 또는 \fBc\fR 키(컬럼 설정 모달), \fBF3\fR 또는
 .B general.mouse_scroll_lines (integer)
 [선택, 기본값: 3] 마우스 휠 1틱당 상/하 스크롤 이동 줄 수 (허용 범위: 1 ~ 20).
 .TP
+.B general.terminal_min_cols (integer)
+[선택, 기본값: 140] 우측 내부 터미널 창(\fB[5] TERMINAL\fR)을 활성화할 수 있는 분할 패인 최소 문자 폭(cols).
+\fB0\fR으로 설정 시 너비 임계값 제한을 해제합니다(단, 최소 안전 폭 90 cols 하한 보호).
+.TP
+.B general.split_ratio_terminal (number)
+[선택, 기본값: 0.56] 내부 터미널 창이 열려 있을 때 좌측 대시보드(\fB[1]\fR~\fB[4]\fR) 영역의 폭 비율 (0.35 ~ 0.75).
+.TP
 .B tables.containers.columns / tables.images.columns / tables.bridges.columns (array of objects)
 [선택] 각 테이블(컨테이너, 이미지, 브릿지 네트워크)의 컬럼 정의 목록입니다.
 각 원소는 \fBkey\fR(식별자), \fBlabel\fR(표시 헤더), \fBvisible\fR(노출 여부), \fBorder\fR(출력 순서),
-\fBmin_width\fR(최소 폭), \fBweight\fR(가중치)를 가집니다.
+\fBmin_width\fR(최소 폭), \fBmax_width\fR(상한 폭, 0은 무제한 가변), \fBweight\fR(가중치, 0.0은 고정폭)를 가집니다.
 이미지 테이블의 기본 노출 컬럼에는 \fBDISK_USAGE\fR 및 \fBEXTRA\fR(\fBU\fR: 사용 중)가 포함되며,
 브릿지 테이블의 기본 노출 컬럼은 \fBINTERFACE\fR, \fBIPV4\fR, \fBRX_TX\fR 입니다.
 
@@ -66,16 +73,18 @@ TUI 내에서 \fBF2\fR 또는 \fBc\fR 키(컬럼 설정 모달), \fBF3\fR 또는
     "show_all_images": true,
     "split_ratio_vertical": 0.55,
     "split_ratio_horizontal": 0.44,
-    "mouse_scroll_lines": 3
+    "mouse_scroll_lines": 3,
+    "terminal_min_cols": 140,
+    "split_ratio_terminal": 0.56
   },
   "tables": {
     "containers": {
       "columns": [
-        { "key": "NAMES", "label": "NAMES", "visible": true, "order": 1, "min_width": 16, "weight": 2.0 },
-        { "key": "STATUS", "label": "STATUS", "visible": true, "order": 2, "min_width": 14, "weight": 1.0 },
-        { "key": "IMAGE", "label": "IMAGE", "visible": true, "order": 3, "min_width": 20, "weight": 2.5 },
-        { "key": "PORTS", "label": "PORTS", "visible": true, "order": 4, "min_width": 18, "weight": 2.0 },
-        { "key": "ID", "label": "CONTAINER ID", "visible": true, "order": 5, "min_width": 12, "weight": 0.5 }
+        { "key": "NAMES", "label": "NAMES", "visible": true, "order": 1, "min_width": 18, "max_width": 0, "weight": 2.2 },
+        { "key": "STATUS", "label": "STATUS", "visible": true, "order": 2, "min_width": 16, "max_width": 26, "weight": 0.6 },
+        { "key": "IMAGE", "label": "IMAGE", "visible": true, "order": 3, "min_width": 24, "max_width": 0, "weight": 3.2 },
+        { "key": "PORTS", "label": "PORTS", "visible": true, "order": 4, "min_width": 20, "max_width": 0, "weight": 2.8 },
+        { "key": "ID", "label": "CONTAINER ID", "visible": true, "order": 5, "min_width": 12, "max_width": 14, "weight": 0.0 }
       ]
     }
   }

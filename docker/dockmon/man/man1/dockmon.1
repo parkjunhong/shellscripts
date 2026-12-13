@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-11" "dockmon 2026.12.11.9" "User Commands"
+.TH DOCKMON 1 "2026-12-13" "dockmon v1.1.0 (2026.12.13.1)" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -26,13 +26,15 @@ Rootless 환경에서는 \fBdockerd\-rootless/child_pid\fR 및 \fBdockerd\fR PID
 하단 우측(\fBNETWORK DETAIL\fR)으로 화면을 구성하며, 백그라운드 워커 스레드가 데이터를 비동기 갱신하여
 UI 입력 블로킹을 방지합니다.
 .IP \(bu 2
-\fB긴 텍스트 잘림(Truncation) 방지 3중 장치\fR:
-컬럼별 최소 폭과 가중치 기반 동적 폭 분배, 가로 스크롤(\fB[/]\fR 또는 \fBh/l\fR),
-그리고 선택 행의 전체 필드를 자동 줄바꿈으로 표시하는 \fBi\fR Inspect 모달을 제공합니다.
+\fB긴 텍스트 잘림(Truncation) 방지 3중 장치 및 고정/가변 컬럼 폭\fR:
+\fB[1]\fR/\fB[2]\fR/\fB[3]\fR 전 패널에 고정/준고정 상한(\fBmax_width\fR)과 가변 가중치 Water\-filling 분배를 적용하고,
+컨테이너 \fBIMAGE\fR 목록에서 \fB@sha256:...\fR 다이제스트 꼬리를 제외해 출력합니다.
+가로 스크롤(\fB[/]\fR 또는 \fBh/l\fR)과 선택 행 전체 필드를 표시하는 \fBEnter\fR Inspect 모달을 제공합니다.
 .IP \(bu 2
-\fBhtop 스타일 컬럼 설정 및 영속화 ([1], [2], [3] 전 패널)\fR:
-\fBF2\fR 또는 \fBc\fR 키로 컨테이너, 이미지(\fBDISK USAGE\fR, \fBEXTRA(U)\fR 포함), 브릿지 네트워크 테이블의
-컬럼 표시 여부와 출력 순서를 대화형으로 편집하고 \fI~/.config/dockmon/config.json\fR에 즉시 저장합니다.
+\fBhtop 스타일 컬럼 설정 및 우측 내부 터미널 창([5] TERMINAL)\fR:
+\fBF2\fR 또는 \fBc\fR 키로 컬럼 표시 여부와 출력 순서를 편집(마우스 좌클릭 선택·우클릭 설정/해제 지원)하며,
+\fBF4\fR 키로 외부 의존성 없는 순수 Python 3 PTY/VT100 기반 우측 내부 터미널(\fB[5] TERMINAL\fR)을 열고 닫을 수 있습니다
+(분할 패인 폭이 설정 임계값 미만으로 축소되면 쉘 세션을 유지한 채 자동 숨김).
 .IP \(bu 2
 \fB컨테이너 제어([S/D/X/L]), down 상태 영속 관리 및 브릿지 CRUD([N/E/D])\fR:
 컨테이너 실행 방식(\fBdocker compose\fR / \fBsystemd\fR(래퍼 스크립트 및 drop\-in 포함) / \fBdocker\fR)을 자동 감지하고
@@ -41,9 +43,9 @@ UI 입력 블로킹을 방지합니다.
 \fB[S/s]\fR로 즉시 재기동(\fBcompose up \-d\fR / \fBsystemctl start\fR)할 수 있습니다.
 \fB[L/l]\fR로 \fBdocker logs \-f\fR ANSI 컬러 실시간 스트리밍 로그를 조회하며(컨테이너 종료 시 \fBWAITING\fR 대기 및 재시작/재생성 시 자동 재연결),
 \fBsystemd\fR 관리자 권한이 필요한 경우 TUI 내부 마스킹 비밀번호 모달로 인증합니다.
-\fB[2] IMAGES\fR에서 동일 Repository 다중 태그 트리 시각화(\fBt\fR 토글, \fBEnter/Space\fR 접기/펼치기, 기본 \fBREPOSITORY\fR→\fBTAG\fR 알파벳 오름차순 정렬),
+\fB[2] IMAGES\fR에서 동일 Repository 다중 태그 트리 시각화(\fBt\fR 토글, \fBSpace\fR 접기/펼치기, 기본 \fBREPOSITORY\fR→\fBTAG\fR 알파벳 오름차순 정렬),
 \fB[G/g]\fR 이미지 다운로드(로컬 중복 검증 + 실시간 Pull), \fB[D/d]\fR 미사용 이미지 삭제를 지원합니다.
-마우스 좌클릭(패널·탭·행 선택, 컬럼 헤더 클릭 정렬 토글, \fBdockmon v1.0\fR 도움말 링크),
+마우스 좌클릭(패널·탭·행 선택, 컬럼 헤더 클릭 정렬 토글, 최상단 버전 타이틀 도움말 링크),
 마우스 휠 상/하 스크롤(패널·모달 공통, 포커스 유지, 기본 3줄),
 마우스 우클릭 컨텍스트 메뉴 및 \fBF3\fR/\fBo\fR 전체 설정 모달을 지원합니다.
 .IP \(bu 2
@@ -88,22 +90,24 @@ UI 입력 블로킹을 방지합니다.
 .SH KEYBINDINGS
 .TP
 .B Tab / Shift+Tab
-패널 포커스 정방향 또는 역방향 순환 전환 (상단 테이블 <-> \fB[3]\fR 브릿지 목록 <-> \fB[4]\fR 브릿지 상세).
+패널 포커스 정방향 또는 역방향 순환 전환 (상단 테이블 <-> \fB[3]\fR 브릿지 목록 <-> \fB[4]\fR 브릿지 상세 <-> \fB[5]\fR 내부 터미널).
 .TP
-.B 1 / 2 / 3 / 4
-컨테이너 탭(\fB1\fR), 이미지 탭(\fB2\fR), 브릿지 목록(\fB3\fR), 브릿지 상세(\fB4\fR)로 즉시 이동.
+.B 1 / 2 / 3 / 4 / 5
+컨테이너 탭(\fB1\fR), 이미지 탭(\fB2\fR), 브릿지 목록(\fB3\fR), 브릿지 상세(\fB4\fR), 내부 터미널(\fB5\fR)로 즉시 이동.
 .TP
 .B 마우스 좌클릭
 각 패널 타이틀/본문 클릭 시 포커스·탭·행 즉시 선택,
 \fB[1]\fR/\fB[2]\fR/\fB[3]\fR 컬럼 헤더 이름 클릭 시 해당 컬럼 기준 오름차순(\fB▲\fR)/내림차순(\fB▼\fR) 정렬 토글,
-최상단 \fBdockmon v1.0\fR 클릭 시 GitHub README 도움말 열기.
+컬럼 설정 모달(\fBF2\fR/\fBc\fR)에서 좌/우 영역 선택,
+최상단 \fBdockmon v1.1.0\fR 타이틀 클릭 시 GitHub README 도움말 열기.
 .TP
 .B 마우스 휠 상/하
-마우스 커서가 위치한 패널(\fB[1]\fR~\fB[4]\fR) 및 모달 화면을 상/하 스크롤합니다
+마우스 커서가 위치한 패널(\fB[1]\fR~\fB[5]\fR) 및 모달 화면을 상/하 스크롤합니다
 (기본 3줄, \fBF3\fR/\fBo\fR 전체 설정 또는 \fBconfig.json\fR에서 변경 가능, 휠 동작으로는 포커스 패널이 이동하지 않음).
 .TP
 .B 마우스 우클릭
-\fB[1]\fR/\fB[2]\fR/\fB[3]\fR 대상 행을 선택하고 해당 패널 명령줄 기능을 실행 가능한 컨텍스트 메뉴 팝업으로 표시합니다
+\fB[1]\fR/\fB[2]\fR/\fB[3]\fR 대상 행의 컨텍스트 메뉴 팝업 열기,
+컬럼 설정 모달(\fBF2\fR/\fBc\fR)에서 좌측 항목 해제 및 우측 항목 설정
 (터미널 자체 우클릭 메뉴는 \fBShift+우클릭\fR 사용).
 .TP
 .B ↑ / ↓ / PgUp / PgDn / Home / End
@@ -122,22 +126,25 @@ UI 입력 블로킹을 방지합니다.
 .B [ / ] 또는 h / l
 현재 포커스 테이블(\fB[1]\fR, \fB[2]\fR, \fB[3]\fR)의 가로 스크롤 이동.
 .TP
-.B i / I
-선택된 컨테이너, 이미지 또는 브릿지 네트워크의 전체 필드 Inspect 팝업 열기.
+.B Enter
+선택된 컨테이너, 이미지(그룹 헤더 포함) 또는 브릿지 네트워크의 전체 필드 Inspect 팝업 열기.
 .TP
 .B F2 / c
-\fBhtop\fR 스타일 컬럼 표시 및 순서 설정 모달 열기 (\fB[1]\fR, \fB[2]\fR, \fB[3]\fR 공통).
+\fBhtop\fR 스타일 컬럼 표시 및 순서 설정 모달 열기 (\fB[1]\fR, \fB[2]\fR, \fB[3]\fR 공통, 마우스 좌/우클릭 지원).
 .TP
 .B F3 / o
-프로그램 전체 설정 모달 열기 (마우스 휠 스크롤 줄 수, 갱신 주기, 필터, 패널 분할 비율 편집 및 \fIconfig.json\fR 저장).
+프로그램 전체 설정 모달 열기 (마우스 휠 스크롤 줄 수, 갱신 주기, 필터, 패널 분할 비율, 내부 터미널 최소 폭 및 비율 편집).
+.TP
+.B F4 / Ctrl+]
+우측 내부 터미널 창(\fB[5] TERMINAL\fR) 열기·숨김 토글(쉘 세션 유지) / 터미널 포커스 중 대시보드 복귀.
 .TP
 .B [1] S/s, D/d, X/x, L/l
 선택된 컨테이너의 실행 방식(\fBcompose\fR / \fBsystemd\fR / \fBdocker\fR)에 따른 Start(\fBdown\fR 재기동 포함),
 Down(\fBcompose\fR 전용, \fBdown\fR 항목은 관리 목록 제거), Stop 제어 및 ANSI 컬러 실시간 로그(\fBtail \-f\fR) 모달 열기.
 .TP
-.B [2] G/g, D/d, t, Enter/Space
+.B [2] G/g, D/d, t, Space
 이미지 Get(\fBdocker pull\fR, 로컬 중복 검증 및 실시간 스트리밍), 미사용 이미지(\fBEXTRA!=U\fR) 삭제 확인,
-트리/플랫 뷰 전환(\fBt\fR), 다중 태그 Repository 그룹 접기/펼치기(\fBEnter/Space\fR).
+트리/플랫 뷰 전환(\fBt\fR), 다중 태그 Repository 그룹 접기/펼치기(\fBSpace\fR).
 .TP
 .B [3] N/n, E/e, D/d
 브릿지 네트워크 Create(생성), Modify(수정, 확인 팝업), Delete(삭제, 확인 팝업 및 연결 컨테이너 존재 시 2단계 최종 재확인 후 안전 분리·삭제) 수행 (IPv4/CIDR/Gateway/중첩 충돌 검증 포함).
