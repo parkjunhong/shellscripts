@@ -52,12 +52,13 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.8"
+SCRIPT_FILE_VERSION = "2026.12.13.9"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
 CONFIG_SCHEMA_VERSION = 1
 DOCS_URL = "https://github.com/parkjunhong/shellscripts/blob/main/docker/dockmon/README.md"
+ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 
 MIN_REFRESH_INTERVAL = 0.5
 MAX_REFRESH_INTERVAL = 60.0
@@ -3116,6 +3117,7 @@ class PanelRenderer:
     def __init__(self, colors: Dict[str, int]) -> None:
         self.c = colors
         self.title_link_span: Tuple[int, int] = (1, 1 + display_width(format_full_version_title()))
+        self.issues_link_span: Tuple[int, int] = (-1, -1)
         self.tab1_span: Tuple[int, int] = (2, 22)
         self.tab2_span: Tuple[int, int] = (25, 42)
         self.top_header_y: int = -1
@@ -3141,20 +3143,28 @@ class PanelRenderer:
         )
         full_title = format_full_version_title()
         short_title = f"{APP_NAME} {DISPLAY_VERSION}"
-        right = f"{snapshot.timestamp} "
+        right_ts = f"{snapshot.timestamp} "
+        issues_lbl = "Issues"
+        issues_prefix = f"{issues_lbl} | "
         rest = (
             f" | Mode: {snapshot.mode_label}{rk_suffix}"
             f" | Refresh: {interval_sec:.1f}s [{run_state}]"
         )
         title_str = (
             full_title
-            if (display_width(f" {full_title}{rest}") + display_width(right) + 1 <= rect.w)
+            if (display_width(f" {full_title}{rest}") + display_width(right_ts) + 1 <= rect.w)
             else short_title
         )
         left = f" {title_str}{rest}"
         if snapshot.error:
             err_tag = f" | ERR: {snapshot.error}"
-            left = truncate_display(left + err_tag, max(10, rect.w - display_width(right) - 1))
+            left = truncate_display(left + err_tag, max(10, rect.w - display_width(right_ts) - 1))
+
+        show_issues = (
+            display_width(left) + 1 + display_width(issues_prefix) + display_width(right_ts)
+            <= rect.w
+        )
+        right = f"{issues_prefix}{right_ts}" if show_issues else right_ts
         gap = max(1, rect.w - display_width(left) - display_width(right))
         line = left + (" " * gap) + right
         attr = self.c["header_err"] if not snapshot.docker_ok else self.c["header"]
@@ -3162,6 +3172,12 @@ class PanelRenderer:
         # 최상단 타이틀 밑줄 강조 (마우스 클릭 도움말 링크)
         safe_addstr(stdscr, rect.y, rect.x + 1, title_str, attr | curses.A_UNDERLINE)
         self.title_link_span = (rect.x + 1, rect.x + 1 + display_width(title_str))
+        if show_issues:
+            issues_x = rect.x + display_width(left) + gap
+            safe_addstr(stdscr, rect.y, issues_x, issues_lbl, attr | curses.A_UNDERLINE)
+            self.issues_link_span = (issues_x, issues_x + display_width(issues_lbl))
+        else:
+            self.issues_link_span = (-1, -1)
 
     def render_footer(
         self,
@@ -6758,29 +6774,52 @@ class TuiApp:
         ok, msg = self._run_external_action(cmd, cwd=cwd, needs_sudo=needs_sudo)
         on_done(ok, msg)
 
-    def _open_docs_url(self) -> None:
-        """최상단 타이틀 클릭 시 GitHub README 도움말 URL을 열거나 헤드리스 환경에서 안내합니다."""
-        has_gui = bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-        opener = shutil.which("xdg-open") or shutil.which("open")
+    def _open_external_url(
+        self, url: str, modal_title: str, url_label: str, note_prefix: str
+    ) -> None:
+        """외부 웹 URL을 기본 브라우저로 열거나 SSH/헤드리스 환경에서 모달로 안내합니다."""
+        is_macos = sys.platform == "darwin"
+        has_gui = is_macos or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        opener = (
+            shutil.which("open") if is_macos else (shutil.which("xdg-open") or shutil.which("open"))
+        )
         if has_gui and opener:
             try:
                 subprocess.Popen(
-                    [opener, DOCS_URL],
+                    [opener, url],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     start_new_session=True,
                 )
-                self._set_note(f"도움말 브라우저 열기: {DOCS_URL}", duration=5.0)
+                self._set_note(f"{note_prefix}: {url}", duration=5.0)
                 return
             except Exception:
                 pass
         # SSH/헤드리스 환경에서는 URL과 안내를 팝업으로 제공
         self._inspect_modal = InspectModal(
-            "DOCKMON HELP & DOCUMENTATION",
+            modal_title,
             [
-                ("README URL", DOCS_URL),
+                (url_label, url),
                 ("안내", "현재 환경에서 그래픽 브라우저를 직접 열 수 없어 링크를 표시합니다.\n터미널에서 위 URL을 클릭하거나 복사하여 브라우저에서 열어주세요."),
             ],
+        )
+
+    def _open_docs_url(self) -> None:
+        """최상단 타이틀 클릭 시 GitHub README 도움말 URL을 엽니다."""
+        self._open_external_url(
+            DOCS_URL,
+            "DOCKMON HELP & DOCUMENTATION",
+            "README URL",
+            "도움말 브라우저 열기",
+        )
+
+    def _open_issues_url(self) -> None:
+        """최상단 Issues 링크 클릭 시 GitHub Issues URL을 엽니다."""
+        self._open_external_url(
+            ISSUES_URL,
+            "DOCKMON ISSUES & FEEDBACK",
+            "Issues URL",
+            "이슈/개선 요청 브라우저 열기",
         )
 
     def _open_log_modal(self, containers: Sequence[ContainerRecord]) -> None:
@@ -7439,11 +7478,26 @@ class TuiApp:
 
         return None
 
-    def _update_hover(self, mx: int, my: int, layout: DashboardLayout) -> bool:
+    def _update_hover(
+        self,
+        mx: int,
+        my: int,
+        layout: DashboardLayout,
+        renderer: Optional[PanelRenderer] = None,
+    ) -> bool:
         """마우스 커서 위치에 따른 Hover 강조 대상·상태바 안내·포인터 모양을 갱신합니다."""
         if self._drag_state is not None:
             return False
-        hit = self._detect_hit_target(mx, my, layout)
+        hit: Optional[Tuple[Any, ...]] = None
+        if renderer is not None and not self._has_open_modal() and my == layout.header.y:
+            tx1, tx2 = renderer.title_link_span
+            ix1, ix2 = renderer.issues_link_span
+            if ix1 <= mx < ix2:
+                hit = ("header_issues",)
+            elif tx1 <= mx < tx2:
+                hit = ("header_docs",)
+        if hit is None:
+            hit = self._detect_hit_target(mx, my, layout)
         if hit is not None and hit[0] == "term_title" and len(self._terminal_ws.all_leaves()) <= 1:
             hit = None
 
@@ -7451,7 +7505,13 @@ class TuiApp:
         new_shape = "default"
         if hit is not None:
             kind = hit[0]
-            if kind == "term_split":
+            if kind == "header_issues":
+                new_note = f"[클릭] 이슈/버그 리포트 및 개선 요청 열기 ({ISSUES_URL})"
+                new_shape = "pointer"
+            elif kind == "header_docs":
+                new_note = f"[클릭] dockmon 도움말(README) 열기 ({DOCS_URL})"
+                new_shape = "pointer"
+            elif kind == "term_split":
                 new_note = "[드래그 가능] 대시보드 ↔ 내부 터미널 좌/우 경계선을 끌어 넓이 조절"
                 new_shape = "ew-resize"
             elif kind == "dash_h":
@@ -7748,7 +7808,7 @@ class TuiApp:
         if bstate & curses.BUTTON1_RELEASED:
             if self._drag_state is not None:
                 self._finish_drag(mx, my, layout)
-                self._update_hover(mx, my, layout)
+                self._update_hover(mx, my, layout, renderer)
                 return True
             return False
 
@@ -7770,7 +7830,7 @@ class TuiApp:
             return True
 
         if _is_pure_mouse_motion(bstate):
-            return self._update_hover(mx, my, layout)
+            return self._update_hover(mx, my, layout, renderer)
 
         return False
 
@@ -8193,10 +8253,13 @@ class TuiApp:
         ):
             return
 
-        # 1) 최상단 헤더 'dockmon v1.0' 클릭 -> 도움말 링크 열기
+        # 1) 최상단 헤더 'dockmon ...' 클릭 -> 도움말 링크 / 'Issues' 클릭 -> 이슈 링크 열기
         if my == layout.header.y:
             tx1, tx2 = renderer.title_link_span
-            if tx1 <= mx < tx2:
+            ix1, ix2 = renderer.issues_link_span
+            if ix1 <= mx < ix2:
+                self._open_issues_url()
+            elif tx1 <= mx < tx2:
                 self._open_docs_url()
             return
 
@@ -9180,6 +9243,7 @@ TUI 단축키:
   F3 또는 o                프로그램 전체 설정 모달 열기 (휠 줄 수·갱신 주기·필터·분할 비율·터미널 임계값 저장)
   F4 / Ctrl+]              우측 내부 터미널([5]) 열기·숨김 토글(exit 시 즉시 닫기) / 터미널 포커스 탈출
   F6 / F7 (또는 [─]/[│])   내부 터미널 상/하 가로분할(F6) 및 좌/우 세로분할(F7)
+  Ctrl+Alt+↑↓←→ / F8       다중 분할 내부 터미널 방향 이동(Ctrl+Alt+방향키) 및 순환 이동(F8)
   [1] S/s, D/d, X/x, L/l   컨테이너 Start(down 재기동 포함) / Down / Stop / ANSI 컬러 실시간 로그(자동 재연결)
   [2] G/g, D/d, t, Space   이미지 Get(Pull·중복검증) / 미사용 Delete / 트리·플랫 전환 / 그룹 접기·펼치기
   [3] N/n, E/e, D/d        브릿지 네트워크 Create / Modify / Delete (IPv4/Subnet/중첩 검증)
@@ -9192,6 +9256,10 @@ TUI 단축키:
   {APP_NAME}
   {APP_NAME} --interval 2.0 --running-only
   {APP_NAME} --once --format json
+
+문서 및 이슈/개선 요청:
+  README : {DOCS_URL}
+  Issues : {ISSUES_URL}
 """
     print(help_text)
 
