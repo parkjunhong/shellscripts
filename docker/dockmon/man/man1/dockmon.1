@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-13" "dockmon v1.1.0 (2026.12.13.10)" "User Commands"
+.TH DOCKMON 1 "2026-12-13" "dockmon v1.1.0 (2026.12.13.11)" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -154,9 +154,9 @@ UI 입력 블로킹을 방지합니다.
 .B Ctrl+Alt+↑/↓/←/→ (또는 Alt+방향키 / F8)
 다중 분할된 내부 터미널 창 간 최우선 방향 포커스 이동(\fBCtrl+Alt+방향키\fR) 및 순환 이동(\fBF8\fR).
 .TP
-.B [1] S/s, D/d, X/x, L/l
+.B [1] S/s, R/r, D/d, X/x, L/l
 선택된 컨테이너의 실행 방식(\fBcompose\fR / \fBsystemd\fR / \fBdocker\fR)에 따른 Start(\fBdown\fR 재기동 포함),
-Down(\fBcompose\fR 전용, \fBdown\fR 항목은 관리 목록 제거), Stop 제어 및 ANSI 컬러 실시간 로그(\fBtail \-f\fR) 모달 열기.
+Restart(재시작), Down(\fBcompose\fR 전용, \fBdown\fR 항목은 관리 목록 제거), Stop 제어 및 ANSI 컬러 실시간 로그(\fBtail \-f\fR) 모달 열기.
 .TP
 .B [2] G/g, D/d, t, Space
 이미지 Get(\fBdocker pull\fR, 로컬 중복 검증 및 실시간 스트리밍), 미사용 이미지(\fBEXTRA!=U\fR) 삭제 확인,
@@ -171,7 +171,7 @@ Down(\fBcompose\fR 전용, \fBdown\fR 항목은 관리 목록 제거), Stop 제�
 .B p / Space
 백그라운드 데이터 갱신 일시정지 또는 재개.
 .TP
-.B r
+.B F5 (또는 [2]~[4] r)
 즉시 수동 새로고침.
 .TP
 .B q

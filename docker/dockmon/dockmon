@@ -52,7 +52,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.10"
+SCRIPT_FILE_VERSION = "2026.12.13.11"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -1518,6 +1518,31 @@ def build_container_action_command(
         if rec.is_virtual_down:
             return None, None, False, "단독 docker down 항목은 재기동 명령을 복원할 수 없습니다."
         return ["docker", "start", rec.names], None, False, ""
+
+    if action == "restart":
+        if launch.mode == "systemd" and launch.systemd_unit:
+            if launch.systemd_scope == "user":
+                return ["systemctl", "--user", "restart", launch.systemd_unit], None, False, ""
+            return ["systemctl", "restart", launch.systemd_unit], None, (os.geteuid() != 0), ""
+        if rec.is_virtual_down:
+            return (
+                None,
+                None,
+                False,
+                "down 상태 항목은 컨테이너가 없어 Restart할 수 없습니다 ([S/s] Start로 기동하세요).",
+            )
+        if launch.mode == "compose":
+            cmd = ["docker", "compose"]
+            for cf in launch.compose_files:
+                cmd.extend(["-f", cf])
+            if launch.compose_project:
+                cmd.extend(["-p", launch.compose_project])
+            cmd.append("restart")
+            if launch.compose_service:
+                cmd.append(launch.compose_service)
+            cwd = launch.compose_workdir if (launch.compose_workdir and Path(launch.compose_workdir).is_dir()) else None
+            return cmd, cwd, False, ""
+        return ["docker", "restart", rec.names], None, False, ""
 
     if action == "stop":
         if rec.is_virtual_down or not rec.is_running:
@@ -3418,6 +3443,9 @@ class PanelRenderer:
             if active_tab == "containers":
                 if isinstance(selected_rec, ContainerRecord):
                     can_start = not selected_rec.is_running
+                    can_restart = (not selected_rec.is_virtual_down) or (
+                        selected_rec.launch.mode == "systemd" and bool(selected_rec.launch.systemd_unit)
+                    )
                     can_stop = selected_rec.is_running
                     can_down = (selected_rec.launch.mode == "compose") or selected_rec.is_virtual_down
                     can_logs = not selected_rec.is_virtual_down
@@ -3425,13 +3453,15 @@ class PanelRenderer:
                     mode_tag = selected_rec.launch.summary()
                     parts = [
                         (" [S/s] Start ", self.c["action_ok"] if can_start else self.c["dim"]),
-                        ("  ", self.c["dim"]),
+                        (" ", self.c["dim"]),
+                        (" [R/r] Restart ", self.c["action_warn"] if can_restart else self.c["dim"]),
+                        (" ", self.c["dim"]),
                         (down_lbl, self.c["action_warn"] if can_down else self.c["dim"]),
-                        ("  ", self.c["dim"]),
+                        (" ", self.c["dim"]),
                         (" [X/x] Stop ", self.c["action_err"] if can_stop else self.c["dim"]),
-                        ("  ", self.c["dim"]),
+                        (" ", self.c["dim"]),
                         (" [L/l] Logs ", self.c["col_header"] if can_logs else self.c["dim"]),
-                        (f"   | Launch: {mode_tag}", self.c["dim"]),
+                        (f"  | Launch: {mode_tag}", self.c["dim"]),
                     ]
                     safe_addstr(stdscr, bar_y, rect.x + 1, " " * inner_w, self.c["action_bar"])
                     cx = rect.x + 1
@@ -3446,7 +3476,7 @@ class PanelRenderer:
                         stdscr,
                         bar_y,
                         rect.x + 1,
-                        pad_display(" [S/s] Start   [D/d] Down   [X/x] Stop   [L/l] Logs   (컨테이너 선택 필요)", inner_w),
+                        pad_display(" [S/s] Start  [R/r] Restart  [D/d] Down  [X/x] Stop  [L/l] Logs  (컨테이너 선택 필요)", inner_w),
                         self.c["dim"],
                     )
             else:
@@ -8174,6 +8204,9 @@ class TuiApp:
                         i_snap = list(images)
                         b_snap = list(bridges)
                         can_start = not rec.is_running
+                        can_restart = (not rec.is_virtual_down) or (
+                            rec.launch.mode == "systemd" and bool(rec.launch.systemd_unit)
+                        )
                         can_down = rec.launch.mode == "compose" and not rec.is_virtual_down
                         can_stop = rec.is_running
                         can_logs = not rec.is_virtual_down
@@ -8183,6 +8216,12 @@ class TuiApp:
                                 label="[S] Start",
                                 enabled=can_start,
                                 action=lambda cs=c_snap: self._trigger_container_action(cs, "start"),
+                            ),
+                            ContextMenuItem(
+                                key="r",
+                                label="[R] Restart",
+                                enabled=can_restart,
+                                action=lambda cs=c_snap: self._trigger_container_action(cs, "restart"),
                             ),
                             ContextMenuItem(
                                 key="d",
@@ -8817,7 +8856,14 @@ class TuiApp:
             self.store.set_paused(paused)
             self._set_note("모니터링 일시정지" if paused else "모니터링 재개")
             return
+        if ch == curses.KEY_F5:
+            self.store.trigger_refresh()
+            self._set_note("수동 갱신 요청 (F5)")
+            return
         if ch in (ord("r"), ord("R")):
+            if self.focus_panel == 0 and self.active_tab == "containers":
+                self._trigger_container_action(containers, "restart")
+                return
             self.store.trigger_refresh()
             self._set_note("수동 갱신 요청")
             return
@@ -9425,12 +9471,13 @@ TUI 단축키:
   F4 / Ctrl+]              우측 내부 터미널([5]) 열기·숨김 토글(exit 시 즉시 닫기) / 터미널 포커스 탈출
   F6 / F7 (또는 [─]/[│])   내부 터미널 상/하 가로분할(F6) 및 좌/우 세로분할(F7)
   Ctrl+Alt+↑↓←→ / F8       다중 분할 내부 터미널 방향 이동(Ctrl+Alt+방향키) 및 순환 이동(F8)
-  [1] S/s, D/d, X/x, L/l   컨테이너 Start(down 재기동 포함) / Down / Stop / ANSI 컬러 실시간 로그(자동 재연결)
+  [1] S/s, R/r, D/d, X/x, L/l
+                           컨테이너 Start(down 재기동 포함) / Restart / Down / Stop / ANSI 컬러 실시간 로그
   [2] G/g, D/d, t, Space   이미지 Get(Pull·중복검증) / 미사용 Delete / 트리·플랫 전환 / 그룹 접기·펼치기
   [3] N/n, E/e, D/d        브릿지 네트워크 Create / Modify / Delete (IPv4/Subnet/중첩 검증)
   + / -                    실시간 갱신 주기 증가 / 감소
   p 또는 Space             모니터링 일시정지 / 재개 ([2] 그룹 헤더에서는 Space가 접기/펼치기)
-  r                        즉시 새로고침
+  F5 (또는 [2]~[4] r)      즉시 새로고침
   q                        종료 확인 팝업 열기 (y/Enter 종료, n/Esc 취소)
 
 예시:
