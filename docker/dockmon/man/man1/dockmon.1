@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-13" "dockmon v1.1.0 (2026.12.13.7)" "User Commands"
+.TH DOCKMON 1 "2026-12-13" "dockmon v1.1.0 (2026.12.13.8)" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -150,6 +150,9 @@ UI 입력 블로킹을 방지합니다.
 .TP
 .B F6 / F7 (또는 타이틀 [─] / [│] 클릭)
 내부 터미널 상/하 가로분할(\fBF6\fR) 및 좌/우 세로분할(\fBF7\fR) (Terminator 스타일 재귀 분할 지원).
+.TP
+.B Ctrl+Alt+↑/↓/←/→ (또는 Alt+방향키 / F8)
+다중 분할된 내부 터미널 창 간 최우선 방향 포커스 이동(\fBCtrl+Alt+방향키\fR) 및 순환 이동(\fBF8\fR).
 .TP
 .B [1] S/s, D/d, X/x, L/l
 선택된 컨테이너의 실행 방식(\fBcompose\fR / \fBsystemd\fR / \fBdocker\fR)에 따른 Start(\fBdown\fR 재기동 포함),
