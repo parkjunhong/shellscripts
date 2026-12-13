@@ -52,7 +52,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.5"
+SCRIPT_FILE_VERSION = "2026.12.13.6"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -3202,13 +3202,27 @@ class PanelRenderer:
             )
         usable_w = max(0, rect.w - 1)
         cap_txt = "◀"
-        badge_body = f" ✦ {AUTHOR_EMAIL} "
+        prefix_txt = " ✦ "
+        suffix_txt = " "
         cap_w = display_width(cap_txt)
-        body_w = display_width(badge_body)
-        badge_w = cap_w + body_w
-        show_badge = usable_w >= badge_w + 24
+        prefix_w = display_width(prefix_txt)
+        suffix_w = display_width(suffix_txt)
+        full_body = f"{prefix_txt}{AUTHOR_EMAIL}{suffix_txt}"
+        full_badge_w = cap_w + display_width(full_body)
+        min_badge_w = cap_w + prefix_w + 3 + suffix_w  # 최소: "◀ ✦ p.. " (8칸)
 
-        if show_badge:
+        # 좌측 단축키·상태 정보 최우선 보존: 남는 여유 공간만큼만 우측 제작자 배지 표시(부족 시 이메일 우선 축소 -> 생략)
+        left_need_w = display_width(text) + 1
+        remain_w = usable_w - left_need_w
+
+        if remain_w >= min_badge_w:
+            if remain_w >= full_badge_w:
+                badge_body = full_body
+            else:
+                email_max_w = remain_w - cap_w - prefix_w - suffix_w
+                short_email = truncate_display(AUTHOR_EMAIL, email_max_w, ellipsis="..")
+                badge_body = f"{prefix_txt}{short_email}{suffix_txt}"
+            badge_w = cap_w + display_width(badge_body)
             left_w = max(0, usable_w - badge_w)
             safe_addstr(stdscr, rect.y, rect.x, pad_display(text, left_w), self.c["footer"])
             badge_x = rect.x + left_w
