@@ -52,7 +52,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.2"
+SCRIPT_FILE_VERSION = "2026.12.13.3"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
@@ -5684,13 +5684,14 @@ class EmbeddedTerminalPane:
         pane_label: str = "[5] TERMINAL",
         show_split_buttons: bool = True,
         drag_zone: Optional[str] = None,
-    ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
-        """터미널 패인을 렌더링하고 타이틀바의 ([─] 가로분할 버튼, [│] 세로분할 버튼) X 범위를 반환합니다."""
+        is_drag_source: bool = False,
+    ) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
+        """터미널 패인을 렌더링하고 (타이틀 텍스트 X범위, [─] 버튼 X범위, [│] 버튼 X범위)를 반환합니다."""
         inner_h = max(2, rect.h - 2)
         inner_w = max(10, rect.w - 2)
         self.resize(inner_h, inner_w)
 
-        if drag_zone is not None:
+        if drag_zone is not None or is_drag_source:
             border_attr = colors["action_warn"]
             title_attr = colors["action_warn"]
         else:
@@ -5699,9 +5700,16 @@ class EmbeddedTerminalPane:
 
         view, cx, cy, show_cursor, scroll_off = self.emulator.snapshot_view()
         suffix = f" -{scroll_off}" if scroll_off > 0 else ""
-        title = f"{pane_label} ({self.shell_name}){suffix}"
+        moving_prefix = "[MOVING] " if is_drag_source else ""
+        title = f"{moving_prefix}{pane_label} ({self.shell_name}){suffix}"
         clear_rect(stdscr, rect)
         draw_box_border(stdscr, rect, border_attr, title=title, title_attr=title_attr)
+
+        rendered_title = truncate_display(f" {title} ", max(1, rect.w - 4))
+        title_span: Tuple[int, int] = (
+            rect.x + 2,
+            rect.x + 2 + display_width(rendered_title),
+        )
 
         btn_h_span: Tuple[int, int] = (-1, -1)
         btn_v_span: Tuple[int, int] = (-1, -1)
@@ -5768,7 +5776,7 @@ class EmbeddedTerminalPane:
             bx = rect.x + 1 + max(0, (inner_w - display_width(banner)) // 2)
             safe_addstr(stdscr, by, bx, banner, colors["row_selected"])
 
-        return btn_h_span, btn_v_span
+        return title_span, btn_h_span, btn_v_span
 
     def close(self) -> None:
         self._stop_event.set()
@@ -5813,6 +5821,7 @@ class TermLeaf:
     pane_id: int
     pane: EmbeddedTerminalPane
     last_rect: Optional[PanelRect] = None
+    title_span: Tuple[int, int] = (-1, -1)
     btn_h_span: Tuple[int, int] = (-1, -1)
     btn_v_span: Tuple[int, int] = (-1, -1)
 
@@ -6107,6 +6116,7 @@ class TerminalWorkspace:
         focused: bool,
         colors: Dict[str, int],
         drag_preview: Optional[Tuple[int, str]] = None,
+        drag_source_id: Optional[int] = None,
     ) -> None:
         self.layout(rect)
         leaves = self.all_leaves()
@@ -6121,7 +6131,7 @@ class TerminalWorkspace:
                 if (drag_preview is not None and drag_preview[0] == leaf.pane_id)
                 else None
             )
-            bh, bv = leaf.pane.render(
+            ts, bh, bv = leaf.pane.render(
                 stdscr,
                 leaf.last_rect,
                 focused=is_leaf_focused,
@@ -6129,7 +6139,9 @@ class TerminalWorkspace:
                 pane_label=lbl,
                 show_split_buttons=True,
                 drag_zone=dzone,
+                is_drag_source=(drag_source_id is not None and drag_source_id == leaf.pane_id),
             )
+            leaf.title_span = ts
             leaf.btn_h_span = bh
             leaf.btn_v_span = bv
 
@@ -6143,6 +6155,16 @@ class TerminalWorkspace:
 # ==============================================================================
 # [UI: Key Helpers & Main Curses TUI Application]
 # ==============================================================================
+
+
+def _set_pointer_shape(shape: str) -> None:
+    """OSC 22 포인터 모양 변경 요청을 전송합니다 (미지원 터미널은 안전하게 무시)."""
+    try:
+        if sys.stdout.isatty():
+            sys.stdout.write(f"\x1b]22;{shape}\x07")
+            sys.stdout.flush()
+    except Exception:
+        pass
 
 def _keyname_str(ch: int) -> str:
     try:
@@ -6944,6 +6966,8 @@ class TuiApp:
         ds = self._drag_state
         if ds is None or layout.too_small:
             return
+        ds["cur_x"] = mx
+        ds["cur_y"] = my
         kind = ds.get("kind")
         if kind == "dash_v":
             body_h = max(10, layout.footer.y - 1)
@@ -6978,8 +7002,6 @@ class TuiApp:
                     duration=2.0,
                 )
         elif kind == "move_term":
-            ds["cur_x"] = mx
-            ds["cur_y"] = my
             if layout.terminal_pane is not None:
                 self._terminal_ws.layout(layout.terminal_pane)
                 dst = self._terminal_ws.find_leaf_at(mx, my)
@@ -7007,48 +7029,74 @@ class TuiApp:
         # 1) 전체 좌/우(대시보드 <-> 내부 터미널) 경계선
         if tpane is not None and mx in (tpane.x - 1, tpane.x) and 1 <= my < layout.footer.y:
             if is_pressed:
-                self._drag_state = {"kind": "term_split"}
+                self._drag_state = {"kind": "term_split", "cur_x": mx, "cur_y": my}
+                _set_pointer_shape("ew-resize")
             return True
 
         # 2) 하단 [3] <-> [4] 세로 경계선
         if mx in (bd.x - 1, bd.x) and bd.y <= my < bd.y + bd.h:
             if is_pressed:
-                self._drag_state = {"kind": "dash_h"}
+                self._drag_state = {"kind": "dash_h", "cur_x": mx, "cur_y": my}
+                _set_pointer_shape("ew-resize")
             return True
 
         # 3) 대시보드 상/하 가로 경계선
         if my in (bl.y - 1, bl.y) and tp.x <= mx < tp.x + tp.w:
             if is_pressed:
-                self._drag_state = {"kind": "dash_v"}
+                self._drag_state = {"kind": "dash_v", "cur_x": mx, "cur_y": my}
+                _set_pointer_shape("ns-resize")
             return True
 
-        # 4) 우측 [5] 내부 터미널 영역: 분할선 드래그 / 타이틀 [─][│] 버튼 / 타이틀 드래그 이동
+        # 4) 우측 [5] 내부 터미널 영역:
+        #    가로분할 하단 패인의 타이틀바 Y가 divider_pos와 동일하므로,
+        #    [─]/[│] 버튼 및 타이틀 텍스트 드래그 이동을 분할선 리사이즈보다 우선 판정합니다.
         if tpane is not None and tpane.y <= my < tpane.y + tpane.h and tpane.x <= mx < tpane.x + tpane.w:
             self._terminal_ws.layout(tpane)
-            div = self._terminal_ws.find_divider_at(mx, my)
-            if div is not None:
-                if is_pressed:
-                    self._drag_state = {"kind": "term_node", "split": div}
-                return True
-
             leaf = self._terminal_ws.find_leaf_at(mx, my)
             if leaf is not None and leaf.last_rect is not None and my == leaf.last_rect.y:
-                self.focus_panel = 3
-                self._terminal_ws.active_pane_id = leaf.pane_id
+                lr = leaf.last_rect
                 if leaf.btn_h_span[0] <= mx < leaf.btn_h_span[1]:
+                    self.focus_panel = 3
+                    self._terminal_ws.active_pane_id = leaf.pane_id
                     self._split_terminal("H", layout)
                     return True
                 if leaf.btn_v_span[0] <= mx < leaf.btn_v_span[1]:
+                    self.focus_panel = 3
+                    self._terminal_ws.active_pane_id = leaf.pane_id
                     self._split_terminal("V", layout)
                     return True
-                if is_pressed and len(self._terminal_ws.all_leaves()) > 1:
-                    self._drag_state = {
-                        "kind": "move_term",
-                        "src_id": leaf.pane_id,
-                        "cur_x": mx,
-                        "cur_y": my,
-                        "preview": None,
-                    }
+
+                # 타이틀 텍스트 영역 (아직 render 전이면 기본 타이틀 영역 폴백)
+                if leaf.title_span[0] >= 0:
+                    in_title = leaf.title_span[0] <= mx < leaf.title_span[1]
+                else:
+                    in_title = (lr.x + 2) <= mx < min(lr.x + lr.w - 2, lr.x + 22)
+
+                # 최상단 터미널 타이틀 줄(my == tpane.y)은 상단 가로 분할선이 없으므로 전체 타이틀 줄 허용
+                if in_title or my == tpane.y:
+                    self.focus_panel = 3
+                    self._terminal_ws.active_pane_id = leaf.pane_id
+                    if is_pressed and len(self._terminal_ws.all_leaves()) > 1:
+                        self._drag_state = {
+                            "kind": "move_term",
+                            "src_id": leaf.pane_id,
+                            "cur_x": mx,
+                            "cur_y": my,
+                            "preview": None,
+                        }
+                        _set_pointer_shape("grabbing")
+                        self._set_note(
+                            f"[터미널 이동 중] #{leaf.pane_id} — 이동할 다른 터미널 위에 놓으세요 (중앙: 교환 / 가장자리: 분할)",
+                            duration=5.0,
+                        )
+                    return True
+
+            # 타이틀 텍스트·분할 버튼 외의 분할선(상단 패인 하단 테두리 divider_pos-1 및 여백 테두리) → 크기 조절
+            div = self._terminal_ws.find_divider_at(mx, my)
+            if div is not None:
+                if is_pressed:
+                    self._drag_state = {"kind": "term_node", "split": div, "cur_x": mx, "cur_y": my}
+                    _set_pointer_shape("ns-resize" if div.orientation == "H" else "ew-resize")
                 return True
 
         return False
@@ -7071,6 +7119,63 @@ class TuiApp:
                     action_txt = "위치 교환(Swap)" if zone == "center" else f"{zone.upper()} 도킹 이동"
                     self._set_note(f"내부 터미널 #{src_id} -> {action_txt} 완료")
         self._drag_state = None
+        _set_pointer_shape("default")
+
+    def _render_drag_overlay(
+        self, stdscr: Any, layout: DashboardLayout, colors: Dict[str, int]
+    ) -> None:
+        """경계선 드래그 리사이즈 중 활성 경계선 강조(━/┃) 및 방향 기호(↕/↔)를 오버레이 렌더링합니다."""
+        ds = self._drag_state
+        if ds is None or layout.too_small:
+            return
+        kind = ds.get("kind")
+        if kind == "move_term":
+            return
+        warn_attr = colors["action_warn"]
+        cur_x = int(ds.get("cur_x", 0))
+        cur_y = int(ds.get("cur_y", 0))
+
+        if kind == "dash_v":
+            y = max(1, layout.bridge_list.y - 1)
+            x0 = layout.top_panel.x
+            w = layout.top_panel.w
+            if w > 0:
+                safe_addstr(stdscr, y, x0, "━" * w, warn_attr)
+                ix = max(x0, min(x0 + w - 3, cur_x - 1))
+                safe_addstr(stdscr, y, ix, " ↕ ", colors["row_selected"])
+        elif kind == "dash_h":
+            bd = layout.bridge_detail
+            x = max(0, bd.x - 1)
+            for row in range(bd.y, bd.y + bd.h):
+                safe_addstr(stdscr, row, x, "┃", warn_attr)
+            if bd.h > 0:
+                iy = max(bd.y, min(bd.y + bd.h - 1, cur_y))
+                safe_addstr(stdscr, iy, x, "↔", colors["row_selected"])
+        elif kind == "term_split" and layout.terminal_pane is not None:
+            x = max(0, layout.terminal_pane.x)
+            y_end = max(1, layout.footer.y)
+            for row in range(1, y_end):
+                safe_addstr(stdscr, row, x, "┃", warn_attr)
+            if y_end > 1:
+                iy = max(1, min(y_end - 1, cur_y))
+                safe_addstr(stdscr, iy, x, "↔", colors["row_selected"])
+        elif kind == "term_node":
+            sp = ds.get("split")
+            if isinstance(sp, TermSplit) and sp.last_rect is not None and sp.divider_pos >= 0:
+                r = sp.last_rect
+                if sp.orientation == "H":
+                    y = max(1, sp.divider_pos - 1)
+                    if r.w > 0:
+                        safe_addstr(stdscr, y, r.x, "━" * r.w, warn_attr)
+                        ix = max(r.x, min(r.x + r.w - 3, cur_x - 1))
+                        safe_addstr(stdscr, y, ix, " ↕ ", colors["row_selected"])
+                else:
+                    x = max(0, sp.divider_pos)
+                    for row in range(r.y, r.y + r.h):
+                        safe_addstr(stdscr, row, x, "┃", warn_attr)
+                    if r.h > 0:
+                        iy = max(r.y, min(r.y + r.h - 1, cur_y))
+                        safe_addstr(stdscr, iy, x, "↔", colors["row_selected"])
 
     def _handle_mouse_event(
         self,
@@ -7093,7 +7198,9 @@ class TuiApp:
             return
 
         if bstate & (curses.BUTTON3_CLICKED | curses.BUTTON3_PRESSED):
-            self._drag_state = None
+            if self._drag_state is not None:
+                self._drag_state = None
+                _set_pointer_shape("default")
             self._handle_right_click(mx, my, layout, snapshot, containers, images, bridges)
             return
 
@@ -8253,9 +8360,17 @@ class TuiApp:
                     )
 
                     if layout.terminal_pane is not None:
+                        is_move_term = bool(
+                            self._drag_state and self._drag_state.get("kind") == "move_term"
+                        )
                         drag_preview = (
                             self._drag_state.get("preview")
-                            if (self._drag_state and self._drag_state.get("kind") == "move_term")
+                            if is_move_term and self._drag_state is not None
+                            else None
+                        )
+                        drag_source_id = (
+                            self._drag_state.get("src_id")
+                            if is_move_term and self._drag_state is not None
                             else None
                         )
                         self._terminal_ws.render(
@@ -8264,7 +8379,11 @@ class TuiApp:
                             self.focus_panel == 3,
                             colors,
                             drag_preview=drag_preview,
+                            drag_source_id=drag_source_id if isinstance(drag_source_id, int) else None,
                         )
+
+                    if self._drag_state is not None:
+                        self._render_drag_overlay(stdscr, layout, colors)
 
                 note = self._status_note if time.monotonic() < self._status_note_until else ""
                 renderer.render_footer(
@@ -8318,6 +8437,7 @@ class TuiApp:
 
                 self._handle_key(ch, snapshot, containers, images, bridges, layout=layout)
         finally:
+            _set_pointer_shape("default")
             try:
                 sys.stdout.write("\x1b[?1002l")
                 sys.stdout.flush()
