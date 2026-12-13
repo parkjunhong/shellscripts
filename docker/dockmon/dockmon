@@ -52,7 +52,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.9"
+SCRIPT_FILE_VERSION = "2026.12.13.10"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -3192,7 +3192,7 @@ class PanelRenderer:
     ) -> None:
         if terminal_focused:
             text = (
-                " [TERMINAL] 입력->쉘 | [F6/F7] 분할  [Ctrl+Alt+↑↓←→/F8] 이동  [Ctrl+]] 복귀  [F4] 숨김"
+                " [TERMINAL] 입력->쉘 | [F6/F7] 분할  [Ctrl+Alt+방향키/F8] 이동  [Ctrl+]] 복귀  [F4] 숨김"
             )
             if status_note:
                 text = f" {status_note} | [Ctrl+]] 복귀"
@@ -3733,12 +3733,13 @@ class InspectModal:
             lines.append(("", False))
         return lines
 
-    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
+        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
         mh = max(10, min(max_y - 4, int(max_y * 0.8)))
-        mw = max(48, min(max_x - 6, int(max_x * 0.85)))
+        mw = min(avail_w, max(48, min(avail_w - 4, int(avail_w * 0.88))))
         my = max(1, (max_y - mh) // 2)
-        mx = max(1, (max_x - mw) // 2)
+        mx = max(0, (avail_w - mw) // 2)
         rect = PanelRect(my, mx, mh, mw)
 
         clear_rect(stdscr, rect, colors["modal_bg"])
@@ -3817,12 +3818,13 @@ class ColumnConfigModal:
             col.order = idx
         self.columns = combined
 
-    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
+        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
         mh = max(14, min(max_y - 4, 20))
-        mw = max(62, min(max_x - 4, 78))
+        mw = min(avail_w, max(54, min(avail_w - 2, 78)))
         my = max(1, (max_y - mh) // 2)
-        mx = max(1, (max_x - mw) // 2)
+        mx = max(0, (avail_w - mw) // 2)
         rect = PanelRect(my, mx, mh, mw)
         self._last_rect = rect
         self._list_start_y = my + 3
@@ -4080,9 +4082,10 @@ class ConfirmActionModal:
         self.on_confirm = on_confirm
         self.selected: int = 1  # 기본 안전 선택: 취소(1)
 
-    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
-        mw = min(max(56, max_x - 8), 80)
+        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
+        mw = min(avail_w, min(max(50, avail_w - 4), 80))
         inner_w = mw - 2
         wrapped_lines: List[str] = []
         for raw in self.lines:
@@ -4095,7 +4098,7 @@ class ConfirmActionModal:
             )
         mh = min(max_y - 4, max(8, len(wrapped_lines) + 6))
         my = max(1, (max_y - mh) // 2)
-        mx = max(1, (max_x - mw) // 2)
+        mx = max(0, (avail_w - mw) // 2)
         rect = PanelRect(my, mx, mh, mw)
 
         clear_rect(stdscr, rect, colors["modal_bg"])
@@ -4182,12 +4185,13 @@ class BridgeFormModal:
         self.focus_idx: int = 0
         self.errors: List[str] = []
 
-    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
-        mw = min(max(64, max_x - 6), 82)
+        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
+        mw = min(avail_w, min(max(56, avail_w - 4), 82))
         mh = min(max_y - 4, 16)
         my = max(1, (max_y - mh) // 2)
-        mx = max(1, (max_x - mw) // 2)
+        mx = max(0, (avail_w - mw) // 2)
         rect = PanelRect(my, mx, mh, mw)
 
         clear_rect(stdscr, rect, colors["modal_bg"])
@@ -4398,13 +4402,15 @@ class CommandStreamModal:
             return "DONE", colors["tab_active"]
         return f"FAILED (exit={rc})", colors["header_err"]
 
-    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
+        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
         mh = max(12, max_y - 2)
-        mw = max(56, max_x - 4)
+        mw = min(avail_w, max(40, avail_w - (2 if area_w is not None else 4)))
         my = max(1, (max_y - mh) // 2)
-        mx = max(1, (max_x - mw) // 2)
+        mx = max(0, (avail_w - mw) // 2)
         rect = PanelRect(my, mx, mh, mw)
+        self._last_rect = rect
 
         clear_rect(stdscr, rect, colors["modal_bg"])
         with self._lock:
@@ -4657,12 +4663,13 @@ class SudoPasswordModal:
         self.password: str = ""
         self.error: str = ""
 
-    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
-        mw = min(max(60, max_x - 8), 80)
+        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
+        mw = min(avail_w, min(max(52, avail_w - 4), 80))
         mh = 12
         my = max(1, (max_y - mh) // 2)
-        mx = max(1, (max_x - mw) // 2)
+        mx = max(0, (avail_w - mw) // 2)
         rect = PanelRect(my, mx, mh, mw)
 
         clear_rect(stdscr, rect, colors["modal_bg"])
@@ -4758,12 +4765,13 @@ class ImagePullModal:
         self.value: str = ""
         self.error: str = ""
 
-    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
-        mw = min(max(62, max_x - 8), 80)
+        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
+        mw = min(avail_w, min(max(52, avail_w - 4), 80))
         mh = 10
         my = max(1, (max_y - mh) // 2)
-        mx = max(1, (max_x - mw) // 2)
+        mx = max(0, (avail_w - mw) // 2)
         rect = PanelRect(my, mx, mh, mw)
 
         clear_rect(stdscr, rect, colors["modal_bg"])
@@ -4894,12 +4902,13 @@ class GeneralSettingsModal:
                 min(0.75, max(0.35, self.draft.split_ratio_terminal + (0.04 * direction))), 2
             )
 
-    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
+        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
         mh = max(13, min(max_y - 4, len(self.ITEMS) + 7))
-        mw = max(62, min(max_x - 4, 80))
+        mw = min(avail_w, max(54, min(avail_w - 2, 80)))
         my = max(1, (max_y - mh) // 2)
-        mx = max(1, (max_x - mw) // 2)
+        mx = max(0, (avail_w - mw) // 2)
         rect = PanelRect(my, mx, mh, mw)
         self._last_rect = rect
 
@@ -5031,19 +5040,20 @@ class ContextMenuModal:
                 self.selected_idx = cand
                 return
 
-    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
+        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
         content_w = max(
             [display_width(self.title) + 4]
             + [display_width(f"  {it.label}  ") for it in self.items]
             + [26]
         )
-        mw = min(max_x - 2, max(28, content_w + 2))
+        mw = min(avail_w - 2, max(28, content_w + 2))
         mh = min(max_y - 2, len(self.items) + 2)
         if mw < 10 or mh < 3:
             return
 
-        mx = min(max(0, self.anchor_x), max(0, max_x - mw))
+        mx = min(max(0, self.anchor_x), max(0, avail_w - mw))
         my = min(max(1, self.anchor_y), max(1, max_y - mh - 1))
         rect = PanelRect(my, mx, mh, mw)
         self._last_rect = rect
@@ -5133,14 +5143,72 @@ _TERM_SGR_FG_MAP: Dict[int, str] = {
     37: "ansi_white",
 }
 
+_ANSI8_KEYS: Tuple[str, ...] = (
+    "ansi_black",
+    "ansi_red",
+    "ansi_green",
+    "ansi_yellow",
+    "ansi_blue",
+    "ansi_magenta",
+    "ansi_cyan",
+    "ansi_white",
+)
 
-def _curses_key_to_pty_bytes(ch: int) -> Optional[bytes]:
+
+def _approx_rgb_color_key(r: int, g: int, b: int) -> Tuple[str, bool]:
+    """24-bit RGB 값을 8색 ANSI 색상 키와 밝기(bold) 플래그로 근사 변환합니다."""
+    r = max(0, min(255, int(r)))
+    g = max(0, min(255, int(g)))
+    b = max(0, min(255, int(b)))
+    mx = max(r, g, b)
+    mn = min(r, g, b)
+    bright = mx >= 180
+    if mx - mn < 36:
+        if mx < 75:
+            return "ansi_black", mx >= 40
+        return "ansi_white", bright
+    if r >= g + 36 and r >= b + 36:
+        return "ansi_red", bright
+    if g >= r + 36 and g >= b + 36:
+        return "ansi_green", bright
+    if b >= r + 36 and b >= g + 36:
+        return "ansi_blue", bright
+    if r >= b + 36 and g >= b + 36:
+        return "ansi_yellow", bright
+    if r >= g + 36 and b >= g + 36:
+        return "ansi_magenta", bright
+    if g >= r + 36 and b >= r + 36:
+        return "ansi_cyan", bright
+    return "ansi_white", bright
+
+
+def _approx_256_color_key(idx: int) -> Tuple[str, bool]:
+    """xterm 256색 인덱스(0~255)를 ANSI 8색 키와 밝기(bold) 플래그로 변환합니다."""
+    code = max(0, min(255, int(idx)))
+    if code < 8:
+        return _ANSI8_KEYS[code], False
+    if code < 16:
+        return _ANSI8_KEYS[code - 8], True
+    if code < 232:
+        n = code - 16
+        r = (n // 36) * 51
+        g = ((n // 6) % 6) * 51
+        b = (n % 6) * 51
+        return _approx_rgb_color_key(r, g, b)
+    gray = 8 + (code - 232) * 10
+    if gray < 85:
+        return "ansi_black", gray >= 45
+    return "ansi_white", gray >= 175
+
+
+def _curses_key_to_pty_bytes(ch: int, app_cursor_keys: bool = False) -> Optional[bytes]:
     """curses 키 코드를 VT100/xterm PTY 입력 바이트로 변환합니다."""
+    prefix = b"\x1bO" if app_cursor_keys else b"\x1b["
     special: Dict[int, bytes] = {
-        curses.KEY_UP: b"\x1b[A",
-        curses.KEY_DOWN: b"\x1b[B",
-        curses.KEY_RIGHT: b"\x1b[C",
-        curses.KEY_LEFT: b"\x1b[D",
+        curses.KEY_UP: prefix + b"A",
+        curses.KEY_DOWN: prefix + b"B",
+        curses.KEY_RIGHT: prefix + b"C",
+        curses.KEY_LEFT: prefix + b"D",
         curses.KEY_HOME: b"\x1b[H",
         curses.KEY_END: b"\x1b[F",
         curses.KEY_PPAGE: b"\x1b[5~",
@@ -5165,19 +5233,30 @@ def _curses_key_to_pty_bytes(ch: int) -> Optional[bytes]:
 class MiniTerminalEmulator:
     """외부 패키지 없이 동작하는 순수 Python 3 표준 라이브러리 경량 VT100/ANSI 스크린 버퍼입니다."""
 
-    def __init__(self, rows: int = 24, cols: int = 80, max_scrollback: int = 1000) -> None:
+    def __init__(
+        self,
+        rows: int = 24,
+        cols: int = 80,
+        max_scrollback: int = 1000,
+        on_reply: Optional[Callable[[bytes], None]] = None,
+    ) -> None:
         self.rows = max(2, rows)
         self.cols = max(10, cols)
         self._lock = threading.Lock()
+        self._on_reply = on_reply
+        self._pending_replies: List[bytes] = []
         self._blank_cell: Tuple[str, str, int] = (" ", "normal", 0)
         self.grid: List[List[Tuple[str, str, int]]] = self._make_grid(self.rows, self.cols)
         self.scrollback: Deque[List[Tuple[str, str, int]]] = deque(maxlen=max_scrollback)
         self.scroll_offset: int = 0
         self.cx: int = 0
         self.cy: int = 0
+        self._pending_wrap: bool = False
+        self._last_char: str = " "
         self.scroll_top: int = 0
         self.scroll_bottom: int = self.rows - 1
         self.cursor_visible: bool = True
+        self.app_cursor_keys: bool = False
         self._saved_cursor: Tuple[int, int] = (0, 0)
 
         self._alt_active: bool = False
@@ -5229,6 +5308,7 @@ class MiniTerminalEmulator:
             self.cols = cols
             self.cy = max(0, min(rows - 1, self.cy - src_start))
             self.cx = max(0, min(cols - 1, self.cx))
+            self._pending_wrap = False
             self.scroll_top = 0
             self.scroll_bottom = rows - 1
             self.scroll_offset = min(self.scroll_offset, len(self.scrollback))
@@ -5263,6 +5343,11 @@ class MiniTerminalEmulator:
         w = display_width(ch)
         if w <= 0:
             return
+        self._last_char = ch
+        if self._pending_wrap:
+            self._pending_wrap = False
+            self.cx = 0
+            self._newline()
         if self.cx + w > self.cols:
             self.cx = 0
             self._newline()
@@ -5276,15 +5361,21 @@ class MiniTerminalEmulator:
                 row[self.cx + 2] = self._blank_cell
             row[self.cx] = cell
             row[self.cx + 1] = ("", self._fg_key, cell[2])
-            self.cx += 2
+            if self.cx + 2 >= self.cols:
+                self.cx = self.cols - 1
+                self._pending_wrap = True
+            else:
+                self.cx += 2
         else:
             if self.cx + 1 < self.cols and row[self.cx + 1][0] == "":
                 row[self.cx + 1] = self._blank_cell
             row[self.cx] = cell
-            self.cx += 1
-        if self.cx >= self.cols:
-            self.cx = 0
-            self._newline()
+            if self.cx + 1 >= self.cols:
+                # VT100 xenl(Deferred Wrap): 마지막 열에서는 다음 문자 입력 전까지 줄바꿈 보류
+                self.cx = self.cols - 1
+                self._pending_wrap = True
+            else:
+                self.cx += 1
 
     def _apply_sgr(self, params: List[int]) -> None:
         if not params:
@@ -5324,32 +5415,43 @@ class MiniTerminalEmulator:
                     self._fg_key, self._fg_bright = _approx_256_color_key(params[i + 2])
                     i += 2
                 elif mode == 2 and i + 4 < len(params):
-                    r, g, b = params[i + 2], params[i + 3], params[i + 4]
-                    bright = max(r, g, b) >= 180
-                    if r > g + 45 and r > b + 45:
-                        self._fg_key = "ansi_red"
-                    elif g > r + 45 and g > b + 45:
-                        self._fg_key = "ansi_green"
-                    elif b > r + 45 and b > g + 45:
-                        self._fg_key = "ansi_blue"
-                    elif r > 140 and g > 140 and b < 110:
-                        self._fg_key = "ansi_yellow"
-                    elif r > 140 and b > 140 and g < 110:
-                        self._fg_key = "ansi_magenta"
-                    elif g > 140 and b > 140 and r < 110:
-                        self._fg_key = "ansi_cyan"
-                    else:
-                        self._fg_key = "ansi_white"
-                    self._fg_bright = bright
+                    self._fg_key, self._fg_bright = _approx_rgb_color_key(
+                        params[i + 2], params[i + 3], params[i + 4]
+                    )
+                    i += 4
+            elif code in (48, 58) and i + 1 < len(params):
+                # 배경 256색/RGB(48) 및 밑줄 색(58) 후속 파라미터를 정확히 소비하여 오파싱 방지
+                mode = params[i + 1]
+                if mode == 5 and i + 2 < len(params):
+                    i += 2
+                elif mode == 2 and i + 4 < len(params):
                     i += 4
             i += 1
 
     def _handle_csi(self, raw_params: str, final: str) -> None:
-        private = raw_params.startswith("?")
-        clean = raw_params.lstrip("?>=<!")
+        # 중간 바이트(%, $, 공백, ", ', *, !)가 포함된 특수 CSI 시퀀스는 SGR/커서 오인 방지
+        if any(ch in raw_params for ch in ("%$ \"'*!")):
+            return
+
+        prefix = raw_params[0] if raw_params and raw_params[0] in ("?", ">", "=", "<") else ""
+        clean = raw_params[1:] if prefix else raw_params
         parts = clean.split(";") if clean else []
         nums: List[int] = []
         for p in parts:
+            if ":" in p:
+                # ITU T.416 콜론 서브파라미터 (예: 38:5:196, 48:2::R:G:B) 안전 분리
+                sub = p.split(":")
+                if sub[0].isdigit():
+                    head = int(sub[0])
+                    if head in (38, 48, 58) and len(sub) >= 3 and sub[1].isdigit():
+                        mode = int(sub[1])
+                        if mode == 5 and sub[2].isdigit():
+                            nums.extend([head, 5, int(sub[2])])
+                        elif mode == 2:
+                            rgb_vals = [int(x) for x in sub[2:] if x.isdigit()]
+                            if len(rgb_vals) >= 3:
+                                nums.extend([head, 2, rgb_vals[-3], rgb_vals[-2], rgb_vals[-1]])
+                continue
             if p.isdigit():
                 nums.append(int(p))
             elif p == "":
@@ -5361,7 +5463,16 @@ class MiniTerminalEmulator:
         def p0(idx: int = 0, default: int = 0) -> int:
             return nums[idx] if idx < len(nums) else default
 
-        if private:
+        if prefix == ">":
+            # Secondary DA (\x1b[>c) 질의 응답 (vim 버전/기능 탐지 지연 방지)
+            if final == "c" and p0(0, 0) == 0:
+                self._pending_replies.append(b"\x1b[>1;95;0c")
+            return
+
+        if prefix in ("=", "<"):
+            return
+
+        if prefix == "?":
             if final in ("h", "l"):
                 enable = final == "h"
                 for code in nums:
@@ -5371,6 +5482,7 @@ class MiniTerminalEmulator:
                             self.grid = self._make_grid(self.rows, self.cols)
                             self.cx = 0
                             self.cy = 0
+                            self._pending_wrap = False
                             self.scroll_top = 0
                             self.scroll_bottom = self.rows - 1
                             self._alt_active = True
@@ -5384,39 +5496,64 @@ class MiniTerminalEmulator:
                                 self.cx = max(0, min(self.cols - 1, bx))
                                 self.cy = max(0, min(self.rows - 1, by))
                                 self._main_backup = None
+                            self._pending_wrap = False
                             self.scroll_top = 0
                             self.scroll_bottom = self.rows - 1
                             self._alt_active = False
                     elif code == 25:
                         self.cursor_visible = enable
+                    elif code == 1:
+                        self.app_cursor_keys = enable
             return
 
         if final == "m":
             self._apply_sgr(nums)
+        elif final == "n":
+            mode = p0(0, 0)
+            if mode == 6:
+                self._pending_replies.append(f"\x1b[{self.cy + 1};{self.cx + 1}R".encode("ascii"))
+            elif mode == 5:
+                self._pending_replies.append(b"\x1b[0n")
+        elif final == "c" and p0(0, 0) == 0:
+            self._pending_replies.append(b"\x1b[?62;1;2;6;22c")
+        elif final == "b":
+            repeat_ch = self._last_char
+            for _ in range(min(p1(1), self.cols * self.rows)):
+                self._put_char(repeat_ch)
         elif final == "A":
+            self._pending_wrap = False
             self.cy = max(self.scroll_top, self.cy - p1(1))
         elif final == "B":
+            self._pending_wrap = False
             self.cy = min(self.scroll_bottom, self.cy + p1(1))
         elif final == "C":
+            self._pending_wrap = False
             self.cx = min(self.cols - 1, self.cx + p1(1))
         elif final == "D":
+            self._pending_wrap = False
             self.cx = max(0, self.cx - p1(1))
         elif final == "E":
+            self._pending_wrap = False
             self.cy = min(self.scroll_bottom, self.cy + p1(1))
             self.cx = 0
         elif final == "F":
+            self._pending_wrap = False
             self.cy = max(self.scroll_top, self.cy - p1(1))
             self.cx = 0
         elif final == "G":
+            self._pending_wrap = False
             self.cx = max(0, min(self.cols - 1, p1(1) - 1))
         elif final == "d":
+            self._pending_wrap = False
             self.cy = max(0, min(self.rows - 1, p1(1) - 1))
         elif final in ("H", "f"):
+            self._pending_wrap = False
             r = (nums[0] if len(nums) >= 1 and nums[0] > 0 else 1) - 1
             c = (nums[1] if len(nums) >= 2 and nums[1] > 0 else 1) - 1
             self.cy = max(0, min(self.rows - 1, r))
             self.cx = max(0, min(self.cols - 1, c))
         elif final == "J":
+            self._pending_wrap = False
             mode = p0(0, 0)
             if mode == 0:
                 self.grid[self.cy][self.cx :] = [self._blank_cell] * (self.cols - self.cx)
@@ -5432,6 +5569,7 @@ class MiniTerminalEmulator:
                     self.scrollback.clear()
                     self.scroll_offset = 0
         elif final == "K":
+            self._pending_wrap = False
             mode = p0(0, 0)
             if mode == 0:
                 self.grid[self.cy][self.cx :] = [self._blank_cell] * (self.cols - self.cx)
@@ -5440,27 +5578,32 @@ class MiniTerminalEmulator:
             elif mode == 2:
                 self.grid[self.cy] = self._make_row(self.cols)
         elif final == "L":
+            self._pending_wrap = False
             n = p1(1)
             for _ in range(min(n, self.scroll_bottom - self.cy + 1)):
                 self.grid.pop(self.scroll_bottom)
                 self.grid.insert(self.cy, self._make_row(self.cols))
         elif final == "M":
+            self._pending_wrap = False
             n = p1(1)
             for _ in range(min(n, self.scroll_bottom - self.cy + 1)):
                 self.grid.pop(self.cy)
                 self.grid.insert(self.scroll_bottom, self._make_row(self.cols))
         elif final == "P":
+            self._pending_wrap = False
             n = min(p1(1), self.cols - self.cx)
             row = self.grid[self.cy]
             del row[self.cx : self.cx + n]
             row.extend([self._blank_cell] * n)
         elif final == "@":
+            self._pending_wrap = False
             n = min(p1(1), self.cols - self.cx)
             row = self.grid[self.cy]
             for _ in range(n):
                 row.insert(self.cx, self._blank_cell)
                 row.pop()
         elif final == "X":
+            self._pending_wrap = False
             n = min(p1(1), self.cols - self.cx)
             for i in range(n):
                 self.grid[self.cy][self.cx + i] = self._blank_cell
@@ -5469,6 +5612,7 @@ class MiniTerminalEmulator:
         elif final == "T":
             self._scroll_down_region(p1(1))
         elif final == "r":
+            self._pending_wrap = False
             top = (nums[0] if len(nums) >= 1 and nums[0] > 0 else 1) - 1
             bot = (nums[1] if len(nums) >= 2 and nums[1] > 0 else self.rows) - 1
             if 0 <= top < bot < self.rows:
@@ -5482,6 +5626,7 @@ class MiniTerminalEmulator:
         elif final == "s":
             self._saved_cursor = (self.cx, self.cy)
         elif final == "u":
+            self._pending_wrap = False
             self.cx = max(0, min(self.cols - 1, self._saved_cursor[0]))
             self.cy = max(0, min(self.rows - 1, self._saved_cursor[1]))
 
@@ -5490,18 +5635,23 @@ class MiniTerminalEmulator:
         self.feed(text)
 
     def feed(self, text: str) -> None:
+        replies_to_send: List[bytes] = []
         with self._lock:
             for ch in text:
                 if self._state == "normal":
                     if ch == "\x1b":
                         self._state = "esc"
                     elif ch == "\r":
+                        self._pending_wrap = False
                         self.cx = 0
                     elif ch in ("\n", "\x0b", "\x0c"):
+                        self._pending_wrap = False
                         self._newline()
                     elif ch == "\x08":
+                        self._pending_wrap = False
                         self.cx = max(0, self.cx - 1)
                     elif ch == "\t":
+                        self._pending_wrap = False
                         nxt = ((self.cx // 8) + 1) * 8
                         self.cx = min(self.cols - 1, nxt)
                     elif ch == "\x07":
@@ -5514,9 +5664,13 @@ class MiniTerminalEmulator:
                         self._csi_buf = ""
                     elif ch == "]":
                         self._state = "osc"
+                    elif ch in ("P", "^", "_"):
+                        # DCS(P), PM(^), APC(_) 문자열: ST(ESC \) 또는 BEL까지 소비
+                        self._state = "dcs"
                     elif ch in ("(", ")", "*", "+"):
                         self._state = "charset"
                     elif ch == "M":
+                        self._pending_wrap = False
                         if self.cy == self.scroll_top:
                             self._scroll_down_region(1)
                         else:
@@ -5526,6 +5680,7 @@ class MiniTerminalEmulator:
                         self._saved_cursor = (self.cx, self.cy)
                         self._state = "normal"
                     elif ch == "8":
+                        self._pending_wrap = False
                         self.cx = max(0, min(self.cols - 1, self._saved_cursor[0]))
                         self.cy = max(0, min(self.rows - 1, self._saved_cursor[1]))
                         self._state = "normal"
@@ -5533,6 +5688,8 @@ class MiniTerminalEmulator:
                         self.grid = self._make_grid(self.rows, self.cols)
                         self.cx = 0
                         self.cy = 0
+                        self._pending_wrap = False
+                        self.app_cursor_keys = False
                         self._state = "normal"
                     else:
                         self._state = "normal"
@@ -5548,13 +5705,23 @@ class MiniTerminalEmulator:
                         if len(self._csi_buf) > 128:
                             self._state = "normal"
                             self._csi_buf = ""
-                elif self._state == "osc":
+                elif self._state in ("osc", "dcs"):
                     if ch == "\x07":
                         self._state = "normal"
                     elif ch == "\x1b":
-                        self._state = "osc_esc"
-                elif self._state == "osc_esc":
+                        self._state = "st_esc"
+                elif self._state == "st_esc":
                     self._state = "normal"
+            if self._pending_replies:
+                replies_to_send = list(self._pending_replies)
+                self._pending_replies.clear()
+
+        if replies_to_send and self._on_reply is not None:
+            for payload in replies_to_send:
+                try:
+                    self._on_reply(payload)
+                except Exception:
+                    pass
 
     def scroll_wheel(self, delta: int) -> None:
         with self._lock:
@@ -5593,8 +5760,8 @@ class EmbeddedTerminalPane:
     def __init__(self, rows: int = 24, cols: int = 80, shell_cmd: Optional[str] = None) -> None:
         self.shell_cmd = shell_cmd or os.environ.get("SHELL") or shutil.which("bash") or "/bin/sh"
         self.shell_name = Path(self.shell_cmd).name
-        self.emulator = MiniTerminalEmulator(rows=rows, cols=cols)
         self._master_fd: Optional[int] = None
+        self.emulator = MiniTerminalEmulator(rows=rows, cols=cols, on_reply=self._write_pty_reply)
         self._proc: Optional[subprocess.Popen] = None
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -5602,6 +5769,14 @@ class EmbeddedTerminalPane:
         self._exit_code: Optional[int] = None
         self._last_rows: int = max(2, rows)
         self._last_cols: int = max(10, cols)
+
+    def _write_pty_reply(self, payload: bytes) -> None:
+        fd = self._master_fd
+        if fd is not None and payload:
+            try:
+                os.write(fd, payload)
+            except OSError:
+                pass
 
     @property
     def is_alive(self) -> bool:
@@ -5696,7 +5871,10 @@ class EmbeddedTerminalPane:
                     break
                 if not chunk:
                     break
-                self.emulator.feed_bytes(chunk)
+                try:
+                    self.emulator.feed_bytes(chunk)
+                except Exception:
+                    pass
 
             if self._proc is not None:
                 rc = self._proc.poll()
@@ -5731,7 +5909,7 @@ class EmbeddedTerminalPane:
     def send_key(self, ch: int) -> None:
         if not self.is_alive:
             return
-        data = _curses_key_to_pty_bytes(ch)
+        data = _curses_key_to_pty_bytes(ch, app_cursor_keys=self.emulator.app_cursor_keys)
         if data is None or self._master_fd is None:
             return
         self.emulator.scroll_offset = 0
@@ -9031,24 +9209,27 @@ class TuiApp:
                         terminal_auto_hidden=layout.terminal_auto_hidden,
                     )
 
+                    modal_area_w = (
+                        layout.top_panel.w if layout.terminal_pane is not None else None
+                    )
                     if self._sudo_modal is not None:
-                        self._sudo_modal.render(stdscr, colors)
+                        self._sudo_modal.render(stdscr, colors, area_w=modal_area_w)
                     elif self._log_modal is not None:
-                        self._log_modal.render(stdscr, colors)
+                        self._log_modal.render(stdscr, colors, area_w=modal_area_w)
                     elif self._action_modal is not None:
-                        self._action_modal.render(stdscr, colors)
+                        self._action_modal.render(stdscr, colors, area_w=modal_area_w)
                     elif self._image_pull_modal is not None:
-                        self._image_pull_modal.render(stdscr, colors)
+                        self._image_pull_modal.render(stdscr, colors, area_w=modal_area_w)
                     elif self._bridge_modal is not None:
-                        self._bridge_modal.render(stdscr, colors)
+                        self._bridge_modal.render(stdscr, colors, area_w=modal_area_w)
                     elif self._settings_modal is not None:
-                        self._settings_modal.render(stdscr, colors)
+                        self._settings_modal.render(stdscr, colors, area_w=modal_area_w)
                     elif self._inspect_modal is not None:
-                        self._inspect_modal.render(stdscr, colors)
+                        self._inspect_modal.render(stdscr, colors, area_w=modal_area_w)
                     elif self._col_modal is not None:
-                        self._col_modal.render(stdscr, colors)
+                        self._col_modal.render(stdscr, colors, area_w=modal_area_w)
                     elif self._context_menu is not None:
-                        self._context_menu.render(stdscr, colors)
+                        self._context_menu.render(stdscr, colors, area_w=modal_area_w)
 
                     stdscr.refresh()
                     last_render_ts = time.monotonic()
