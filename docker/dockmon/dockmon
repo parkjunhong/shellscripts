@@ -52,7 +52,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.11"
+SCRIPT_FILE_VERSION = "2026.12.13.12"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -3169,7 +3169,7 @@ class PanelRenderer:
         full_title = format_full_version_title()
         short_title = f"{APP_NAME} {DISPLAY_VERSION}"
         right_ts = f"{snapshot.timestamp} "
-        issues_lbl = "Issues"
+        issues_lbl = " Issues "
         issues_prefix = f"{issues_lbl} | "
         rest = (
             f" | Mode: {snapshot.mode_label}{rk_suffix}"
@@ -3199,7 +3199,12 @@ class PanelRenderer:
         self.title_link_span = (rect.x + 1, rect.x + 1 + display_width(title_str))
         if show_issues:
             issues_x = rect.x + display_width(left) + gap
-            safe_addstr(stdscr, rect.y, issues_x, issues_lbl, attr | curses.A_UNDERLINE)
+            issues_attr = (
+                self.c.get("header_issues_err", self.c["header_err"])
+                if not snapshot.docker_ok
+                else self.c.get("header_issues", self.c["header_err"])
+            )
+            safe_addstr(stdscr, rect.y, issues_x, issues_lbl, issues_attr | curses.A_UNDERLINE)
             self.issues_link_span = (issues_x, issues_x + display_width(issues_lbl))
         else:
             self.issues_link_span = (-1, -1)
@@ -6804,6 +6809,8 @@ class TuiApp:
                     curses.init_pair(22, 226, 58)   # Swap 영역 밝은 노랑 테두리/배지
                     curses.init_pair(23, 214, curses.COLOR_BLUE)  # 하단 배지 좌측 골드 전환 캡(◀)
                     curses.init_pair(24, 16, 214)                 # 하단 배지 본체(선명한 검정 on 골드)
+                    curses.init_pair(25, 231, 196)                # 최상단 우측 Issues 빨간 강조 배지
+                    curses.init_pair(26, 226, 196)                # 오류 헤더 시 Issues 강조(노랑 on 레드)
                 else:
                     curses.init_pair(19, curses.COLOR_WHITE, curses.COLOR_BLUE)
                     curses.init_pair(20, curses.COLOR_CYAN, curses.COLOR_BLUE)
@@ -6811,6 +6818,8 @@ class TuiApp:
                     curses.init_pair(22, curses.COLOR_WHITE, curses.COLOR_YELLOW)
                     curses.init_pair(23, curses.COLOR_YELLOW, curses.COLOR_BLUE)
                     curses.init_pair(24, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+                    curses.init_pair(25, curses.COLOR_WHITE, curses.COLOR_RED)
+                    curses.init_pair(26, curses.COLOR_YELLOW, curses.COLOR_RED)
             except curses.error:
                 curses.init_pair(19, curses.COLOR_WHITE, curses.COLOR_BLUE)
                 curses.init_pair(20, curses.COLOR_CYAN, curses.COLOR_BLUE)
@@ -6818,6 +6827,8 @@ class TuiApp:
                 curses.init_pair(22, curses.COLOR_WHITE, curses.COLOR_YELLOW)
                 curses.init_pair(23, curses.COLOR_YELLOW, curses.COLOR_BLUE)
                 curses.init_pair(24, curses.COLOR_BLACK, curses.COLOR_YELLOW)
+                curses.init_pair(25, curses.COLOR_WHITE, curses.COLOR_RED)
+                curses.init_pair(26, curses.COLOR_YELLOW, curses.COLOR_RED)
             return {
                 "header": curses.color_pair(1) | curses.A_BOLD,
                 "header_err": curses.color_pair(2) | curses.A_BOLD,
@@ -6857,6 +6868,8 @@ class TuiApp:
                 "drop_swap_border": curses.color_pair(22) | curses.A_BOLD,
                 "footer_author_cap": curses.color_pair(23) | curses.A_BOLD,
                 "footer_author": curses.color_pair(24) | curses.A_BOLD,
+                "header_issues": curses.color_pair(25) | curses.A_BOLD,
+                "header_issues_err": curses.color_pair(26) | curses.A_BOLD,
             }
 
         return {
@@ -6898,6 +6911,8 @@ class TuiApp:
             "drop_swap_border": curses.A_REVERSE | curses.A_BOLD,
             "footer_author_cap": curses.A_BOLD,
             "footer_author": curses.A_REVERSE | curses.A_BOLD,
+            "header_issues": curses.A_REVERSE | curses.A_BOLD,
+            "header_issues_err": curses.A_REVERSE | curses.A_BOLD,
         }
 
     def _get_sorted_views(
