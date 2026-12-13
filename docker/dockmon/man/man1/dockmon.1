@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-13" "dockmon v1.1.0 (2026.12.13.13)" "User Commands"
+.TH DOCKMON 1 "2026-12-14" "dockmon v1.1.0 (2026.12.14.1)" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -37,8 +37,8 @@ UI 입력 블로킹을 방지합니다.
 (분할 패인 폭이 설정 임계값 미만으로 축소되면 쉘 세션을 유지한 채 자동 숨김).
 .IP \(bu 2
 \fB컨테이너 제어([S/D/X/L]), down 상태 영속 관리 및 브릿지 CRUD([N/E/D])\fR:
-컨테이너 실행 방식(\fBdocker compose\fR / \fBsystemd\fR(래퍼 스크립트 및 drop\-in 포함) / \fBdocker\fR)을 자동 감지하고
-\fBcompose\fR/\fBsystemd\fR 제어 정보를 \fI~/.config/dockmon/containers.json\fR에 영속 관리하여,
+컨테이너 실행 방식(\fBdocker compose\fR / \fBsystemd\fR(래퍼 스크립트·drop\-in·실시간 활성 상태 포함) / \fBdocker\fR)을 자동 감지하고
+\fBcompose\fR/\fBsystemd\fR 제어 정보를 \fI~/.config/dockmon/containers.json\fR에 영속 관리·실시간 현행화하여,
 \fBdown\fR 또는 \fBsystemctl stop\fR으로 컨테이너가 제거되어도 \fBSTATUS=down\fR으로 유지하고
 \fB[S/s]\fR로 즉시 재기동(\fBcompose up \-d\fR / \fBsystemctl start\fR)할 수 있습니다.
 \fB[L/l]\fR로 \fBdocker logs \-f\fR ANSI 컬러 실시간 스트리밍 로그를 조회하며(컨테이너 종료 시 \fBWAITING\fR 대기 및 재시작/재생성 시 자동 재연결),
@@ -213,7 +213,7 @@ Restart(재시작), Down(\fBcompose\fR 전용, \fBdown\fR 항목은 관리 목�
 .BR scriptctl (1)
 
 .SH REPORTING BUGS
-이슈·버그 리포트 및 기능 개선 요청은 GitHub Issues(또는 TUI 최상단 헤더 우측 \fBIssues\fR 클릭)를 이용해 주세요:
+이슈·버그 리포트 및 기능 개선 요청은 GitHub Issues(또는 TUI 최상단 헤더 우측 \fBIssues\fR 클릭 — SSH/헤드리스 환경에서는 실행 환경 요약과 작성 안내 팝업 제공)를 이용해 주세요:
 .br
 https://github.com/parkjunhong/shellscripts/issues
 
