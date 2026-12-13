@@ -52,7 +52,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.1"
+SCRIPT_FILE_VERSION = "2026.12.13.2"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 CONFIG_SCHEMA_VERSION = 1
@@ -3175,7 +3175,7 @@ class PanelRenderer:
     ) -> None:
         if terminal_focused:
             text = (
-                " [TERMINAL FOCUS] 모든 입력이 쉘로 전달됩니다 | [Ctrl+]] 또는 좌측 클릭: 대시보드 복귀 | [F4] 터미널 숨김"
+                " [TERMINAL] 입력->쉘 | [F6] 상하분할  [F7] 좌우분할  [Ctrl+]]/좌클릭: 복귀  [F4] 숨김"
             )
             if status_note:
                 text = f" {status_note} | [Ctrl+]] 복귀"
@@ -5639,10 +5639,6 @@ class EmbeddedTerminalPane:
                         rc = None
                 self._exit_code = rc
             self._exited = True
-            if not self._stop_event.is_set():
-                self.emulator.feed(
-                    f"\r\n\x1b[1;33m--- [dockmon] 쉘 세션이 종료되었습니다 (exit={self._exit_code}). [Enter] 재시작 / [F4] 닫기 ---\x1b[0m\r\n"
-                )
 
         self._thread = threading.Thread(target=_reader, daemon=True)
         self._thread.start()
@@ -5666,9 +5662,6 @@ class EmbeddedTerminalPane:
 
     def send_key(self, ch: int) -> None:
         if not self.is_alive:
-            if ch in (10, 13, curses.KEY_ENTER):
-                self.close()
-                self.start(self._last_rows, self._last_cols)
             return
         data = _curses_key_to_pty_bytes(ch)
         if data is None or self._master_fd is None:
@@ -5682,20 +5675,46 @@ class EmbeddedTerminalPane:
     def scroll_wheel(self, delta: int) -> None:
         self.emulator.scroll_wheel(delta)
 
-    def render(self, stdscr: Any, rect: PanelRect, focused: bool, colors: Dict[str, int]) -> None:
+    def render(
+        self,
+        stdscr: Any,
+        rect: PanelRect,
+        focused: bool,
+        colors: Dict[str, int],
+        pane_label: str = "[5] TERMINAL",
+        show_split_buttons: bool = True,
+        drag_zone: Optional[str] = None,
+    ) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+        """터미널 패인을 렌더링하고 타이틀바의 ([─] 가로분할 버튼, [│] 세로분할 버튼) X 범위를 반환합니다."""
         inner_h = max(2, rect.h - 2)
         inner_w = max(10, rect.w - 2)
         self.resize(inner_h, inner_w)
 
-        border_attr = colors["border_focus"] if focused else colors["border"]
-        title_attr = colors["tab_active"] if focused else colors["tab_inactive"]
+        if drag_zone is not None:
+            border_attr = colors["action_warn"]
+            title_attr = colors["action_warn"]
+        else:
+            border_attr = colors["border_focus"] if focused else colors["border"]
+            title_attr = colors["tab_active"] if focused else colors["tab_inactive"]
+
         view, cx, cy, show_cursor, scroll_off = self.emulator.snapshot_view()
-        state_hint = "FOCUS | Ctrl+] 복귀" if focused else "Click/5: Focus | F4: Hide"
-        if scroll_off > 0:
-            state_hint = f"SCROLL -{scroll_off} | {state_hint}"
-        title = f"[5] TERMINAL ({self.shell_name}) [{state_hint}]"
+        suffix = f" -{scroll_off}" if scroll_off > 0 else ""
+        title = f"{pane_label} ({self.shell_name}){suffix}"
         clear_rect(stdscr, rect)
         draw_box_border(stdscr, rect, border_attr, title=title, title_attr=title_attr)
+
+        btn_h_span: Tuple[int, int] = (-1, -1)
+        btn_v_span: Tuple[int, int] = (-1, -1)
+        if show_split_buttons and rect.w >= 26:
+            btn_h = "[─]"
+            btn_v = "[│]"
+            bx_v = rect.x + rect.w - 2 - display_width(btn_v)
+            bx_h = bx_v - 1 - display_width(btn_h)
+            if bx_h > rect.x + 12:
+                safe_addstr(stdscr, rect.y, bx_h, btn_h, colors["col_header"])
+                safe_addstr(stdscr, rect.y, bx_v, btn_v, colors["col_header"])
+                btn_h_span = (bx_h, bx_h + display_width(btn_h))
+                btn_v_span = (bx_v, bx_v + display_width(btn_v))
 
         for r_idx in range(min(inner_h, len(view))):
             row_cells = view[r_idx]
@@ -5710,7 +5729,6 @@ class EmbeddedTerminalPane:
                 base_attr = colors.get(fg_key, colors["normal"]) | flags
                 if is_cur:
                     base_attr |= curses.A_REVERSE
-                # 동일 속성의 연속 셀 묶어서 출력 (성능 및 전각 문자 안전성 확보)
                 run_chars = [ch_txt]
                 run_w = display_width(ch_txt)
                 nxt = c_idx + (2 if run_w == 2 else 1)
@@ -5730,6 +5748,27 @@ class EmbeddedTerminalPane:
                         nxt += (2 if n_w == 2 else 1)
                 safe_addstr(stdscr, y, rect.x + 1 + c_idx, "".join(run_chars), base_attr)
                 c_idx = nxt
+
+        # 5영역 도킹 드래그 프리뷰 배너
+        if drag_zone is not None and inner_h >= 2:
+            zone_labels = {
+                "top": " ▲ 상단 가로분할 배치 ",
+                "bottom": " ▼ 하단 가로분할 배치 ",
+                "left": " ◀ 좌측 세로분할 배치 ",
+                "right": " ▶ 우측 세로분할 배치 ",
+                "center": " ⇄ 터미널 위치 교환 (SWAP) ",
+            }
+            banner = truncate_display(zone_labels.get(drag_zone, " DROP "), inner_w)
+            if drag_zone == "top":
+                by = rect.y + 1
+            elif drag_zone == "bottom":
+                by = rect.y + rect.h - 2
+            else:
+                by = rect.y + rect.h // 2
+            bx = rect.x + 1 + max(0, (inner_w - display_width(banner)) // 2)
+            safe_addstr(stdscr, by, bx, banner, colors["row_selected"])
+
+        return btn_h_span, btn_v_span
 
     def close(self) -> None:
         self._stop_event.set()
@@ -5767,6 +5806,340 @@ class EmbeddedTerminalPane:
         self._exited = True
 
 
+@dataclass
+class TermLeaf:
+    """내부 터미널 BSP 트리의 리프(단일 PTY 세션) 노드입니다."""
+
+    pane_id: int
+    pane: EmbeddedTerminalPane
+    last_rect: Optional[PanelRect] = None
+    btn_h_span: Tuple[int, int] = (-1, -1)
+    btn_v_span: Tuple[int, int] = (-1, -1)
+
+
+@dataclass
+class TermSplit:
+    """내부 터미널 BSP 트리의 분할(H: 상하 가로분할, V: 좌우 세로분할) 노드입니다."""
+
+    split_id: int
+    orientation: str  # 'H' (top/bottom) | 'V' (left/right)
+    ratio: float
+    first: Any  # TermLeaf | TermSplit
+    second: Any  # TermLeaf | TermSplit
+    last_rect: Optional[PanelRect] = None
+    divider_pos: int = -1
+
+
+class TerminalWorkspace:
+    """Terminator 스타일 이진 분할 트리(BSP) 기반 다중 내부 터미널 관리자입니다."""
+
+    MIN_LEAF_H = 5
+    MIN_LEAF_W = 24
+
+    def __init__(self, shell_cmd: Optional[str] = None) -> None:
+        self.shell_cmd = shell_cmd
+        self.root: Optional[Any] = None  # TermLeaf | TermSplit | None
+        self.active_pane_id: Optional[int] = None
+        self._next_pane_id: int = 1
+        self._next_split_id: int = 1
+
+    def _new_leaf(self) -> TermLeaf:
+        pid = self._next_pane_id
+        self._next_pane_id += 1
+        pane = EmbeddedTerminalPane(shell_cmd=self.shell_cmd)
+        pane.start()
+        return TermLeaf(pane_id=pid, pane=pane)
+
+    def ensure_open(self) -> bool:
+        if self.root is None:
+            leaf = self._new_leaf()
+            self.root = leaf
+            self.active_pane_id = leaf.pane_id
+            return leaf.pane.is_alive
+        if self.get_active_leaf() is None:
+            leaves = self.all_leaves()
+            if leaves:
+                self.active_pane_id = leaves[0].pane_id
+        return self.root is not None
+
+    def all_leaves(self) -> List[TermLeaf]:
+        res: List[TermLeaf] = []
+
+        def _walk(node: Any) -> None:
+            if node is None:
+                return
+            if isinstance(node, TermLeaf):
+                res.append(node)
+            elif isinstance(node, TermSplit):
+                _walk(node.first)
+                _walk(node.second)
+
+        _walk(self.root)
+        return res
+
+    def all_splits(self) -> List[TermSplit]:
+        res: List[TermSplit] = []
+
+        def _walk(node: Any) -> None:
+            if isinstance(node, TermSplit):
+                res.append(node)
+                _walk(node.first)
+                _walk(node.second)
+
+        _walk(self.root)
+        return res
+
+    def find_leaf(self, pane_id: Optional[int]) -> Optional[TermLeaf]:
+        if pane_id is None:
+            return None
+        for leaf in self.all_leaves():
+            if leaf.pane_id == pane_id:
+                return leaf
+        return None
+
+    def get_active_leaf(self) -> Optional[TermLeaf]:
+        leaf = self.find_leaf(self.active_pane_id)
+        if leaf is not None:
+            return leaf
+        leaves = self.all_leaves()
+        if leaves:
+            self.active_pane_id = leaves[0].pane_id
+            return leaves[0]
+        return None
+
+    def _replace_node(self, node: Any, target_id: int, replacement: Any) -> Any:
+        if isinstance(node, TermLeaf):
+            return replacement if node.pane_id == target_id else node
+        if isinstance(node, TermSplit):
+            node.first = self._replace_node(node.first, target_id, replacement)
+            node.second = self._replace_node(node.second, target_id, replacement)
+        return node
+
+    def _detach_leaf(self, node: Any, target_id: int) -> Tuple[Any, Optional[TermLeaf]]:
+        """트리에서 target_id 리프를 분리하고(부모 Split 자동 축소), (새 서브트리, 분리된 리프)를 반환합니다."""
+        if node is None:
+            return None, None
+        if isinstance(node, TermLeaf):
+            if node.pane_id == target_id:
+                return None, node
+            return node, None
+        if isinstance(node, TermSplit):
+            if isinstance(node.first, TermLeaf) and node.first.pane_id == target_id:
+                return node.second, node.first
+            if isinstance(node.second, TermLeaf) and node.second.pane_id == target_id:
+                return node.first, node.second
+            new_first, detached = self._detach_leaf(node.first, target_id)
+            if detached is not None:
+                node.first = new_first
+                return node, detached
+            new_second, detached = self._detach_leaf(node.second, target_id)
+            if detached is not None:
+                node.second = new_second
+                return node, detached
+        return node, None
+
+    def split_active(self, orientation: str) -> Tuple[bool, str]:
+        """활성 터미널을 가로('H': 상하) 또는 세로('V': 좌우)로 분할합니다."""
+        active = self.get_active_leaf()
+        if active is None:
+            return False, "분할할 활성 터미널이 없습니다."
+        r = active.last_rect
+        if r is not None:
+            if orientation == "H" and r.h < self.MIN_LEAF_H * 2:
+                return False, f"현재 터미널 높이({r.h})가 부족하여 상/하 분할할 수 없습니다 (최소 {self.MIN_LEAF_H * 2}줄)."
+            if orientation == "V" and r.w < self.MIN_LEAF_W * 2:
+                return False, f"현재 터미널 폭({r.w})이 부족하여 좌/우 분할할 수 없습니다 (최소 {self.MIN_LEAF_W * 2}칸)."
+
+        new_leaf = self._new_leaf()
+        sid = self._next_split_id
+        self._next_split_id += 1
+        split_node = TermSplit(
+            split_id=sid,
+            orientation=orientation,
+            ratio=0.5,
+            first=active,
+            second=new_leaf,
+        )
+        self.root = self._replace_node(self.root, active.pane_id, split_node)
+        self.active_pane_id = new_leaf.pane_id
+        label = "상/하 가로분할" if orientation == "H" else "좌/우 세로분할"
+        return True, f"내부 터미널 {label} 완료 (#{new_leaf.pane_id})"
+
+    def prune_exited(self) -> Tuple[bool, bool]:
+        """exit로 종료된 쉘 리프를 즉시 닫고 트리를 축소합니다. (닫힌 항목 여부, 전체 비어있음 여부) 반환."""
+        exited_ids = [leaf.pane_id for leaf in self.all_leaves() if not leaf.pane.is_alive]
+        if not exited_ids:
+            return False, (self.root is None)
+        for pid in exited_ids:
+            self.root, detached = self._detach_leaf(self.root, pid)
+            if detached is not None:
+                detached.pane.close()
+        leaves = self.all_leaves()
+        if not leaves:
+            self.root = None
+            self.active_pane_id = None
+            return True, True
+        if self.find_leaf(self.active_pane_id) is None:
+            self.active_pane_id = leaves[0].pane_id
+        return True, False
+
+    def layout(self, rect: PanelRect) -> None:
+        def _apply(node: Any, r: PanelRect) -> None:
+            if node is None:
+                return
+            if isinstance(node, TermLeaf):
+                node.last_rect = r
+                return
+            if isinstance(node, TermSplit):
+                node.last_rect = r
+                if node.orientation == "H":
+                    min_h = min(self.MIN_LEAF_H, max(3, r.h // 2))
+                    h1 = max(min_h, min(r.h - min_h, int(round(r.h * node.ratio))))
+                    h2 = max(1, r.h - h1)
+                    node.divider_pos = r.y + h1
+                    _apply(node.first, PanelRect(r.y, r.x, h1, r.w))
+                    _apply(node.second, PanelRect(r.y + h1, r.x, h2, r.w))
+                else:
+                    min_w = min(self.MIN_LEAF_W, max(12, r.w // 2))
+                    w1 = max(min_w, min(r.w - min_w, int(round(r.w * node.ratio))))
+                    w2 = max(1, r.w - w1)
+                    node.divider_pos = r.x + w1
+                    _apply(node.first, PanelRect(r.y, r.x, r.h, w1))
+                    _apply(node.second, PanelRect(r.y, r.x + w1, r.h, w2))
+
+        _apply(self.root, rect)
+
+    def find_leaf_at(self, mx: int, my: int) -> Optional[TermLeaf]:
+        for leaf in self.all_leaves():
+            r = leaf.last_rect
+            if r is not None and r.y <= my < r.y + r.h and r.x <= mx < r.x + r.w:
+                return leaf
+        return None
+
+    def find_divider_at(self, mx: int, my: int) -> Optional[TermSplit]:
+        for sp in reversed(self.all_splits()):
+            r = sp.last_rect
+            if r is None or sp.divider_pos < 0:
+                continue
+            if not (r.y <= my < r.y + r.h and r.x <= mx < r.x + r.w):
+                continue
+            if sp.orientation == "H" and my in (sp.divider_pos - 1, sp.divider_pos):
+                return sp
+            if sp.orientation == "V" and mx in (sp.divider_pos - 1, sp.divider_pos):
+                return sp
+        return None
+
+    def resize_split(self, sp: TermSplit, mx: int, my: int) -> None:
+        r = sp.last_rect
+        if r is None:
+            return
+        if sp.orientation == "H" and r.h > 0:
+            ratio = (my - r.y) / float(r.h)
+            sp.ratio = round(min(0.85, max(0.15, ratio)), 2)
+        elif sp.orientation == "V" and r.w > 0:
+            ratio = (mx - r.x) / float(r.w)
+            sp.ratio = round(min(0.85, max(0.15, ratio)), 2)
+
+    @staticmethod
+    def detect_drop_zone(target_leaf: TermLeaf, mx: int, my: int) -> str:
+        """5영역 도킹 드롭 구역을 판별합니다 ('top'|'bottom'|'left'|'right'|'center')."""
+        r = target_leaf.last_rect
+        if r is None or r.w <= 0 or r.h <= 0:
+            return "center"
+        rel_x = (mx - r.x) / float(r.w)
+        rel_y = (my - r.y) / float(r.h)
+        edge = 0.25
+        # 네 모서리에서 가장 가까운 가장자리 선택
+        dists: List[Tuple[float, str]] = []
+        if rel_y < edge:
+            dists.append((rel_y, "top"))
+        if rel_y > (1.0 - edge):
+            dists.append((1.0 - rel_y, "bottom"))
+        if rel_x < edge:
+            dists.append((rel_x, "left"))
+        if rel_x > (1.0 - edge):
+            dists.append((1.0 - rel_x, "right"))
+        if dists:
+            dists.sort(key=lambda t: t[0])
+            return dists[0][1]
+        return "center"
+
+    def move_leaf(self, src_id: int, dst_id: int, zone: str) -> bool:
+        """src_id 리프를 dst_id 리프의 zone('center' Swap / 'top'|'bottom'|'left'|'right' 재분할)으로 이동합니다."""
+        if src_id == dst_id:
+            return False
+        src_leaf = self.find_leaf(src_id)
+        dst_leaf = self.find_leaf(dst_id)
+        if src_leaf is None or dst_leaf is None:
+            return False
+
+        if zone == "center":
+            # Swap: 두 리프의 pane_id와 pane을 맞교환
+            src_leaf.pane_id, dst_leaf.pane_id = dst_leaf.pane_id, src_leaf.pane_id
+            src_leaf.pane, dst_leaf.pane = dst_leaf.pane, src_leaf.pane
+            self.active_pane_id = src_id
+            return True
+
+        if zone not in ("top", "bottom", "left", "right"):
+            return False
+
+        # 원본 리프를 트리에서 안전하게 분리 후 대상 리프 위치에 새 Split으로 결합
+        new_root, detached = self._detach_leaf(self.root, src_id)
+        if detached is None or new_root is None:
+            return False
+
+        ori = "H" if zone in ("top", "bottom") else "V"
+        sid = self._next_split_id
+        self._next_split_id += 1
+        if zone in ("top", "left"):
+            new_split = TermSplit(sid, ori, 0.5, detached, dst_leaf)
+        else:
+            new_split = TermSplit(sid, ori, 0.5, dst_leaf, detached)
+
+        self.root = self._replace_node(new_root, dst_id, new_split)
+        self.active_pane_id = detached.pane_id
+        return True
+
+    def render(
+        self,
+        stdscr: Any,
+        rect: PanelRect,
+        focused: bool,
+        colors: Dict[str, int],
+        drag_preview: Optional[Tuple[int, str]] = None,
+    ) -> None:
+        self.layout(rect)
+        leaves = self.all_leaves()
+        multi = len(leaves) > 1
+        for leaf in leaves:
+            if leaf.last_rect is None:
+                continue
+            is_leaf_focused = focused and (leaf.pane_id == self.active_pane_id)
+            lbl = f"[5.{leaf.pane_id}]" if multi else "[5] TERMINAL"
+            dzone = (
+                drag_preview[1]
+                if (drag_preview is not None and drag_preview[0] == leaf.pane_id)
+                else None
+            )
+            bh, bv = leaf.pane.render(
+                stdscr,
+                leaf.last_rect,
+                focused=is_leaf_focused,
+                colors=colors,
+                pane_label=lbl,
+                show_split_buttons=True,
+                drag_zone=dzone,
+            )
+            leaf.btn_h_span = bh
+            leaf.btn_v_span = bv
+
+    def close_all(self) -> None:
+        for leaf in self.all_leaves():
+            leaf.pane.close()
+        self.root = None
+        self.active_pane_id = None
+
+
 # ==============================================================================
 # [UI: Key Helpers & Main Curses TUI Application]
 # ==============================================================================
@@ -5782,25 +6155,33 @@ def _keyname_str(ch: int) -> str:
 def _is_shift_up(ch: int) -> bool:
     if ch == getattr(curses, "KEY_SR", -999):
         return True
-    return _keyname_str(ch) in ("kUP", "kUP3", "kUP5")
+    return _keyname_str(ch) in ("kUP", "kUP2")
 
 
 def _is_shift_down(ch: int) -> bool:
     if ch == getattr(curses, "KEY_SF", -999):
         return True
-    return _keyname_str(ch) in ("kDN", "kDN3", "kDN5")
+    return _keyname_str(ch) in ("kDN", "kDN2")
 
 
 def _is_shift_left(ch: int) -> bool:
     if ch == getattr(curses, "KEY_SLEFT", -999):
         return True
-    return _keyname_str(ch) in ("kLFT", "kLFT3", "kLFT5")
+    return _keyname_str(ch) in ("kLFT", "kLFT2")
 
 
 def _is_shift_right(ch: int) -> bool:
     if ch == getattr(curses, "KEY_SRIGHT", -999):
         return True
-    return _keyname_str(ch) in ("kRIT", "kRIT3", "kRIT5")
+    return _keyname_str(ch) in ("kRIT", "kRIT2")
+
+
+def _is_ctrl_left(ch: int) -> bool:
+    return _keyname_str(ch) in ("kLFT5", "kLFT6")
+
+
+def _is_ctrl_right(ch: int) -> bool:
+    return _keyname_str(ch) in ("kRIT5", "kRIT6")
 
 
 def _parse_mouse_wheel_direction(bstate: int) -> int:
@@ -5849,8 +6230,9 @@ class TuiApp:
         self._image_pull_modal: Optional[ImagePullModal] = None
         self._log_modal: Optional[CommandStreamModal] = None
         self._terminal_open: bool = False
-        self._terminal_pane: Optional[EmbeddedTerminalPane] = None
+        self._terminal_ws: TerminalWorkspace = TerminalWorkspace()
         self._was_terminal_auto_hidden: bool = False
+        self._drag_state: Optional[Dict[str, Any]] = None
         self.image_tree_mode: bool = True
         self.collapsed_image_repos: Set[str] = set()
         self._resize_mode: bool = False
@@ -6531,12 +6913,208 @@ class TuiApp:
             return
 
         self._terminal_open = True
-        if self._terminal_pane is None:
-            self._terminal_pane = EmbeddedTerminalPane()
-        if not self._terminal_pane.is_alive:
-            self._terminal_pane.start()
+        self._terminal_ws.ensure_open()
         self.focus_panel = 3
-        self._set_note("내부 터미널 열림 ([Ctrl+]] 또는 좌측 클릭으로 대시보드 복귀)")
+        self._set_note("내부 터미널 열림 ([F6] 상하분할 · [F7] 좌우분할 · [Ctrl+]]/좌클릭 복귀)")
+
+    def _split_terminal(self, orientation: str, layout: Optional[DashboardLayout]) -> None:
+        if not self._terminal_open or layout is None or layout.terminal_pane is None:
+            return
+        self._terminal_ws.layout(layout.terminal_pane)
+        ok, msg = self._terminal_ws.split_active(orientation)
+        self._set_note(msg, duration=4.0 if ok else 5.0)
+
+    def _has_open_modal(self) -> bool:
+        return any(
+            m is not None
+            for m in (
+                self._sudo_modal,
+                self._context_menu,
+                self._log_modal,
+                self._action_modal,
+                self._image_pull_modal,
+                self._bridge_modal,
+                self._settings_modal,
+                self._inspect_modal,
+                self._col_modal,
+            )
+        )
+
+    def _apply_drag_motion(self, mx: int, my: int, layout: DashboardLayout) -> None:
+        ds = self._drag_state
+        if ds is None or layout.too_small:
+            return
+        kind = ds.get("kind")
+        if kind == "dash_v":
+            body_h = max(10, layout.footer.y - 1)
+            ratio = round(min(0.80, max(0.25, (my - 1) / float(body_h))), 2)
+            self.col_mgr.general.split_ratio_vertical = ratio
+            self._set_note(
+                f"[드래그] 상/하 비율: 상단 {int(round(ratio * 100))}% / 하단 {int(round((1.0 - ratio) * 100))}%",
+                duration=2.0,
+            )
+        elif kind == "dash_h":
+            dash_w = max(LayoutEngine.MIN_WIDTH, layout.top_panel.w)
+            ratio = round(min(0.75, max(0.25, mx / float(dash_w))), 2)
+            self.col_mgr.general.split_ratio_horizontal = ratio
+            self._set_note(
+                f"[드래그] 하단 좌/우 비율: [3] {int(round(ratio * 100))}% / [4] {int(round((1.0 - ratio) * 100))}%",
+                duration=2.0,
+            )
+        elif kind == "term_split":
+            total_w = max(LayoutEngine.MIN_WIDTH, layout.header.w)
+            ratio = round(min(0.75, max(0.35, mx / float(total_w))), 2)
+            self.col_mgr.general.split_ratio_terminal = ratio
+            self._set_note(
+                f"[드래그] 대시보드/터미널 비율: 좌측 {int(round(ratio * 100))}% / 우측 {int(round((1.0 - ratio) * 100))}%",
+                duration=2.0,
+            )
+        elif kind == "term_node":
+            sp = ds.get("split")
+            if isinstance(sp, TermSplit):
+                self._terminal_ws.resize_split(sp, mx, my)
+                self._set_note(
+                    f"[드래그] 내부 터미널 분할 비율: {int(round(sp.ratio * 100))}% / {int(round((1.0 - sp.ratio) * 100))}%",
+                    duration=2.0,
+                )
+        elif kind == "move_term":
+            ds["cur_x"] = mx
+            ds["cur_y"] = my
+            if layout.terminal_pane is not None:
+                self._terminal_ws.layout(layout.terminal_pane)
+                dst = self._terminal_ws.find_leaf_at(mx, my)
+                src_id = ds.get("src_id")
+                if dst is not None and dst.pane_id != src_id:
+                    zone = TerminalWorkspace.detect_drop_zone(dst, mx, my)
+                    ds["preview"] = (dst.pane_id, zone)
+                    self._set_note(
+                        f"[터미널 이동] #{src_id} -> #{dst.pane_id} ({zone.upper()}) — 마우스를 놓으면 적용",
+                        duration=2.0,
+                    )
+                else:
+                    ds["preview"] = None
+
+    def _try_start_drag(self, mx: int, my: int, layout: DashboardLayout, is_pressed: bool) -> bool:
+        """경계선 또는 내부 터미널 타이틀바 클릭을 감지해 드래그/분할 버튼 동작을 시작합니다."""
+        if self._has_open_modal() or layout.too_small:
+            return False
+
+        tp = layout.top_panel
+        bl = layout.bridge_list
+        bd = layout.bridge_detail
+        tpane = layout.terminal_pane
+
+        # 1) 전체 좌/우(대시보드 <-> 내부 터미널) 경계선
+        if tpane is not None and mx in (tpane.x - 1, tpane.x) and 1 <= my < layout.footer.y:
+            if is_pressed:
+                self._drag_state = {"kind": "term_split"}
+            return True
+
+        # 2) 하단 [3] <-> [4] 세로 경계선
+        if mx in (bd.x - 1, bd.x) and bd.y <= my < bd.y + bd.h:
+            if is_pressed:
+                self._drag_state = {"kind": "dash_h"}
+            return True
+
+        # 3) 대시보드 상/하 가로 경계선
+        if my in (bl.y - 1, bl.y) and tp.x <= mx < tp.x + tp.w:
+            if is_pressed:
+                self._drag_state = {"kind": "dash_v"}
+            return True
+
+        # 4) 우측 [5] 내부 터미널 영역: 분할선 드래그 / 타이틀 [─][│] 버튼 / 타이틀 드래그 이동
+        if tpane is not None and tpane.y <= my < tpane.y + tpane.h and tpane.x <= mx < tpane.x + tpane.w:
+            self._terminal_ws.layout(tpane)
+            div = self._terminal_ws.find_divider_at(mx, my)
+            if div is not None:
+                if is_pressed:
+                    self._drag_state = {"kind": "term_node", "split": div}
+                return True
+
+            leaf = self._terminal_ws.find_leaf_at(mx, my)
+            if leaf is not None and leaf.last_rect is not None and my == leaf.last_rect.y:
+                self.focus_panel = 3
+                self._terminal_ws.active_pane_id = leaf.pane_id
+                if leaf.btn_h_span[0] <= mx < leaf.btn_h_span[1]:
+                    self._split_terminal("H", layout)
+                    return True
+                if leaf.btn_v_span[0] <= mx < leaf.btn_v_span[1]:
+                    self._split_terminal("V", layout)
+                    return True
+                if is_pressed and len(self._terminal_ws.all_leaves()) > 1:
+                    self._drag_state = {
+                        "kind": "move_term",
+                        "src_id": leaf.pane_id,
+                        "cur_x": mx,
+                        "cur_y": my,
+                        "preview": None,
+                    }
+                return True
+
+        return False
+
+    def _finish_drag(self, mx: int, my: int, layout: DashboardLayout) -> None:
+        ds = self._drag_state
+        if ds is None:
+            return
+        kind = ds.get("kind")
+        self._apply_drag_motion(mx, my, layout)
+        if kind in ("dash_v", "dash_h", "term_split"):
+            self.col_mgr.save()
+        elif kind == "move_term" and layout.terminal_pane is not None:
+            self._terminal_ws.layout(layout.terminal_pane)
+            src_id = ds.get("src_id")
+            dst = self._terminal_ws.find_leaf_at(mx, my)
+            if isinstance(src_id, int) and dst is not None and dst.pane_id != src_id:
+                zone = TerminalWorkspace.detect_drop_zone(dst, mx, my)
+                if self._terminal_ws.move_leaf(src_id, dst.pane_id, zone):
+                    action_txt = "위치 교환(Swap)" if zone == "center" else f"{zone.upper()} 도킹 이동"
+                    self._set_note(f"내부 터미널 #{src_id} -> {action_txt} 완료")
+        self._drag_state = None
+
+    def _handle_mouse_event(
+        self,
+        mx: int,
+        my: int,
+        bstate: int,
+        layout: DashboardLayout,
+        renderer: PanelRenderer,
+        snapshot: MonitorSnapshot,
+        containers: Sequence[ContainerRecord],
+        images: Sequence[ImageDisplayRow],
+        bridges: Sequence[BridgeNetworkRecord],
+    ) -> None:
+        """휠, 우클릭, 경계선/타이틀 드래그, 일반 좌클릭 마우스 이벤트를 통합 처리합니다."""
+        wheel_dir = _parse_mouse_wheel_direction(bstate)
+        if wheel_dir != 0:
+            self._handle_mouse_wheel(
+                mx, my, wheel_dir, layout, renderer, containers, images, bridges
+            )
+            return
+
+        if bstate & (curses.BUTTON3_CLICKED | curses.BUTTON3_PRESSED):
+            self._drag_state = None
+            self._handle_right_click(mx, my, layout, snapshot, containers, images, bridges)
+            return
+
+        if bstate & curses.BUTTON1_RELEASED:
+            if self._drag_state is not None:
+                self._finish_drag(mx, my, layout)
+            return
+
+        report_pos = getattr(curses, "REPORT_MOUSE_POSITION", 0)
+        if self._drag_state is not None:
+            if (report_pos and (bstate & report_pos)) or (bstate & curses.BUTTON1_PRESSED):
+                self._apply_drag_motion(mx, my, layout)
+            return
+
+        if bstate & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED):
+            is_pressed = bool(bstate & curses.BUTTON1_PRESSED) and not bool(
+                bstate & curses.BUTTON1_CLICKED
+            )
+            if self._try_start_drag(mx, my, layout, is_pressed=is_pressed):
+                return
+            self._handle_mouse(mx, my, layout, renderer, containers, images, bridges)
 
     def _toggle_top_tab(self) -> None:
         self.active_tab = "images" if self.active_tab == "containers" else "containers"
@@ -6644,11 +7222,13 @@ class TuiApp:
         tpane = layout.terminal_pane
         if (
             tpane is not None
-            and self._terminal_pane is not None
             and tpane.y <= my < tpane.y + tpane.h
             and tpane.x <= mx < tpane.x + tpane.w
         ):
-            self._terminal_pane.scroll_wheel(delta)
+            self._terminal_ws.layout(tpane)
+            leaf = self._terminal_ws.find_leaf_at(mx, my)
+            if leaf is not None:
+                leaf.pane.scroll_wheel(delta)
 
     def _handle_right_click(
         self,
@@ -7024,10 +7604,14 @@ class TuiApp:
             self.focus_panel = 2
             return
 
-        # 5) 우측 [5] TERMINAL 영역 클릭 -> 터미널 포커스 전환
+        # 5) 우측 [5] TERMINAL 영역 클릭 -> 해당 리프 터미널 포커스 전환
         tpane = layout.terminal_pane
         if tpane is not None and tpane.y <= my < tpane.y + tpane.h and tpane.x <= mx < tpane.x + tpane.w:
             self.focus_panel = 3
+            self._terminal_ws.layout(tpane)
+            leaf = self._terminal_ws.find_leaf_at(mx, my)
+            if leaf is not None:
+                self._terminal_ws.active_pane_id = leaf.pane_id
 
     def _handle_key(
         self,
@@ -7240,8 +7824,8 @@ class TuiApp:
                     self._adjust_horizontal_ratio(0.04)
             return
 
-        # 내부 터미널 포커스 중 키 라우팅 (탈출 키 Ctrl+] / F4 제외 모든 입력을 쉘로 전달)
-        if self.focus_panel == 3 and term_visible and self._terminal_pane is not None:
+        # 내부 터미널 포커스 중 키 라우팅 (탈출 Ctrl+] / F4 및 분할 F6/F7 제외 모든 입력을 쉘로 전달)
+        if self.focus_panel == 3 and term_visible:
             if ch == 29:  # Ctrl+]
                 self.focus_panel = 0
                 self._set_note("대시보드 포커스로 복귀")
@@ -7249,7 +7833,15 @@ class TuiApp:
             if ch == curses.KEY_F4 and layout is not None:
                 self._toggle_terminal_pane(layout)
                 return
-            self._terminal_pane.send_key(ch)
+            if ch == curses.KEY_F6:
+                self._split_terminal("H", layout)
+                return
+            if ch == curses.KEY_F7:
+                self._split_terminal("V", layout)
+                return
+            active_leaf = self._terminal_ws.get_active_leaf()
+            if active_leaf is not None:
+                active_leaf.pane.send_key(ch)
             return
 
         # 글로벌 단축키
@@ -7342,10 +7934,22 @@ class TuiApp:
         if _is_shift_down(ch):
             self._adjust_vertical_ratio(0.05)
             return
+        if _is_ctrl_left(ch):
+            if term_visible:
+                self._adjust_terminal_ratio(-0.04)
+            else:
+                self._set_note("내부 터미널이 열려 있을 때 Ctrl+←/→로 왼쪽 공간 넓이를 조절할 수 있습니다.")
+            return
+        if _is_ctrl_right(ch):
+            if term_visible:
+                self._adjust_terminal_ratio(0.04)
+            else:
+                self._set_note("내부 터미널이 열려 있을 때 Ctrl+←/→로 왼쪽 공간 넓이를 조절할 수 있습니다.")
+            return
 
         # 패널별 전용 단축키 및 이동
         if self.focus_panel == 0:
-            if ch in (curses.KEY_LEFT, curses.KEY_RIGHT) or _is_shift_left(ch) or _is_shift_right(ch):
+            if ch in (curses.KEY_LEFT, curses.KEY_RIGHT):
                 self._toggle_top_tab()
                 return
             if self.active_tab == "containers":
@@ -7486,6 +8090,7 @@ class TuiApp:
         try:
             wheel_up = getattr(curses, "BUTTON4_PRESSED", 0)
             wheel_down = getattr(curses, "BUTTON5_PRESSED", 0x200000)
+            report_pos = getattr(curses, "REPORT_MOUSE_POSITION", 0)
             curses.mousemask(
                 curses.BUTTON1_CLICKED
                 | curses.BUTTON1_PRESSED
@@ -7494,225 +8099,238 @@ class TuiApp:
                 | curses.BUTTON3_PRESSED
                 | wheel_up
                 | wheel_down
+                | report_pos
             )
             curses.mouseinterval(0)
+            # xterm Button-Event Mouse Tracking (드래그 중 이동 좌표 수신)
+            sys.stdout.write("\x1b[?1002h")
+            sys.stdout.flush()
         except Exception:
             pass
         colors = self._init_colors()
         renderer = PanelRenderer(colors)
 
-        while self._running:
-            # 다중 인스턴스 간 config.json 변경 자동 동기화 (편집 모달 미오픈 시)
-            if self._col_modal is None and self._settings_modal is None:
-                if self.col_mgr.reload_if_changed():
-                    gen = self.col_mgr.general
-                    self.store.set_interval(gen.refresh_interval_sec)
-                    self.store.collector.show_all_containers = gen.show_all_containers
-                    self.store.collector.show_all_images = gen.show_all_images
-                    self.store.trigger_refresh()
+        try:
+            while self._running:
+                # 다중 인스턴스 간 config.json 변경 자동 동기화 (편집 모달 미오픈 시)
+                if self._col_modal is None and self._settings_modal is None and self._drag_state is None:
+                    if self.col_mgr.reload_if_changed():
+                        gen = self.col_mgr.general
+                        self.store.set_interval(gen.refresh_interval_sec)
+                        self.store.collector.show_all_containers = gen.show_all_containers
+                        self.store.collector.show_all_images = gen.show_all_images
+                        self.store.trigger_refresh()
 
-            snapshot = self.store.get_snapshot()
-            containers, images, bridges = self._get_sorted_views(snapshot)
+                # 내부 터미널 exit 감지 시 즉시 닫기 (마지막 패인이면 우측 영역 닫기)
+                if self._terminal_open:
+                    closed_any, ws_empty = self._terminal_ws.prune_exited()
+                    if ws_empty:
+                        self._terminal_open = False
+                        self._drag_state = None
+                        if self.focus_panel == 3:
+                            self.focus_panel = 0
+                        self._set_note("내부 터미널 종료 (F4로 다시 열기)")
+                    elif closed_any:
+                        self._set_note("분할 터미널 종료됨")
 
-            # 로그 모달 컨테이너 종료/재시작·재생성 자동 재연결
-            if isinstance(self._log_modal, ContainerLogModal):
-                self._log_modal.sync_with_containers(containers)
+                snapshot = self.store.get_snapshot()
+                containers, images, bridges = self._get_sorted_views(snapshot)
 
-            if containers:
-                self.sel_containers = min(self.sel_containers, len(containers) - 1)
-            else:
-                self.sel_containers = 0
-            if images:
-                self.sel_images = min(self.sel_images, len(images) - 1)
-            else:
-                self.sel_images = 0
-            if bridges:
-                self.sel_bridge = min(self.sel_bridge, len(bridges) - 1)
-            else:
-                self.sel_bridge = 0
+                # 로그 모달 컨테이너 종료/재시작·재생성 자동 재연결
+                if isinstance(self._log_modal, ContainerLogModal):
+                    self._log_modal.sync_with_containers(containers)
 
-            max_y, max_x = stdscr.getmaxyx()
-            layout = LayoutEngine.compute_dashboard(
-                max_y,
-                max_x,
-                self.col_mgr.general.split_ratio_vertical,
-                self.col_mgr.general.split_ratio_horizontal,
-                terminal_open=self._terminal_open,
-                terminal_min_cols=self.col_mgr.general.terminal_min_cols,
-                split_ratio_terminal=self.col_mgr.general.split_ratio_terminal,
-            )
-            if layout.terminal_auto_hidden:
-                if self.focus_panel == 3:
-                    self.focus_panel = 0
-                if not self._was_terminal_auto_hidden:
-                    self._set_note(
-                        f"패인 폭 부족({max_x} cols)으로 내부 터미널 일시 숨김 (쉘 세션 유지 중)",
-                        duration=5.0,
-                    )
-                    self._was_terminal_auto_hidden = True
-            else:
-                if self._was_terminal_auto_hidden and layout.terminal_pane is not None:
-                    self._set_note("패인 폭 회복으로 내부 터미널 자동 복원")
-                self._was_terminal_auto_hidden = False
-
-            stdscr.erase()
-
-            renderer.render_header(
-                stdscr,
-                layout.header,
-                snapshot,
-                self.store.get_interval(),
-                self.store.is_paused(),
-            )
-
-            if layout.too_small:
-                msg = f"터미널 크기가 너무 작습니다 (최소 {LayoutEngine.MIN_WIDTH}x{LayoutEngine.MIN_HEIGHT}, 현재 {max_x}x{max_y})"
-                safe_addstr(stdscr, max(1, max_y // 2), 1, msg, colors["status_other"])
-            else:
-                cols = self.col_mgr.get_visible_columns(self.active_tab)
-                skey, sasc = self.sort_state[self.active_tab]
-                if self.active_tab == "containers":
-                    self.scroll_containers, self._last_max_h_top = renderer.render_top_panel(
-                        stdscr,
-                        layout.top_panel,
-                        snapshot,
-                        "containers",
-                        self.focus_panel == 0,
-                        cols,
-                        containers,
-                        self.sel_containers,
-                        self.scroll_containers,
-                        self.h_offset_containers,
-                        skey,
-                        sasc,
-                    )
+                if containers:
+                    self.sel_containers = min(self.sel_containers, len(containers) - 1)
                 else:
-                    self.scroll_images, self._last_max_h_top = renderer.render_top_panel(
+                    self.sel_containers = 0
+                if images:
+                    self.sel_images = min(self.sel_images, len(images) - 1)
+                else:
+                    self.sel_images = 0
+                if bridges:
+                    self.sel_bridge = min(self.sel_bridge, len(bridges) - 1)
+                else:
+                    self.sel_bridge = 0
+
+                max_y, max_x = stdscr.getmaxyx()
+                layout = LayoutEngine.compute_dashboard(
+                    max_y,
+                    max_x,
+                    self.col_mgr.general.split_ratio_vertical,
+                    self.col_mgr.general.split_ratio_horizontal,
+                    terminal_open=self._terminal_open,
+                    terminal_min_cols=self.col_mgr.general.terminal_min_cols,
+                    split_ratio_terminal=self.col_mgr.general.split_ratio_terminal,
+                )
+                if layout.terminal_auto_hidden:
+                    if self.focus_panel == 3:
+                        self.focus_panel = 0
+                    if not self._was_terminal_auto_hidden:
+                        self._set_note(
+                            f"패인 폭 부족({max_x} cols)으로 내부 터미널 일시 숨김 (쉘 세션 유지 중)",
+                            duration=5.0,
+                        )
+                        self._was_terminal_auto_hidden = True
+                else:
+                    if self._was_terminal_auto_hidden and layout.terminal_pane is not None:
+                        self._set_note("패인 폭 회복으로 내부 터미널 자동 복원")
+                    self._was_terminal_auto_hidden = False
+
+                stdscr.erase()
+
+                renderer.render_header(
+                    stdscr,
+                    layout.header,
+                    snapshot,
+                    self.store.get_interval(),
+                    self.store.is_paused(),
+                )
+
+                if layout.too_small:
+                    msg = f"터미널 크기가 너무 작습니다 (최소 {LayoutEngine.MIN_WIDTH}x{LayoutEngine.MIN_HEIGHT}, 현재 {max_x}x{max_y})"
+                    safe_addstr(stdscr, max(1, max_y // 2), 1, msg, colors["status_other"])
+                else:
+                    cols = self.col_mgr.get_visible_columns(self.active_tab)
+                    skey, sasc = self.sort_state[self.active_tab]
+                    if self.active_tab == "containers":
+                        self.scroll_containers, self._last_max_h_top = renderer.render_top_panel(
+                            stdscr,
+                            layout.top_panel,
+                            snapshot,
+                            "containers",
+                            self.focus_panel == 0,
+                            cols,
+                            containers,
+                            self.sel_containers,
+                            self.scroll_containers,
+                            self.h_offset_containers,
+                            skey,
+                            sasc,
+                        )
+                    else:
+                        self.scroll_images, self._last_max_h_top = renderer.render_top_panel(
+                            stdscr,
+                            layout.top_panel,
+                            snapshot,
+                            "images",
+                            self.focus_panel == 0,
+                            cols,
+                            images,
+                            self.sel_images,
+                            self.scroll_images,
+                            self.h_offset_images,
+                            skey,
+                            sasc,
+                        )
+
+                    b_cols = self.col_mgr.get_visible_columns("bridges")
+                    b_skey, b_sasc = self.sort_state["bridges"]
+                    self.scroll_bridge, self._last_max_h_bridge = renderer.render_bridge_list(
                         stdscr,
-                        layout.top_panel,
-                        snapshot,
-                        "images",
-                        self.focus_panel == 0,
-                        cols,
-                        images,
-                        self.sel_images,
-                        self.scroll_images,
-                        self.h_offset_images,
-                        skey,
-                        sasc,
+                        layout.bridge_list,
+                        b_cols,
+                        bridges,
+                        self.focus_panel == 1,
+                        self.sel_bridge,
+                        self.scroll_bridge,
+                        self.h_offset_bridge,
+                        b_skey,
+                        b_sasc,
                     )
 
-                b_cols = self.col_mgr.get_visible_columns("bridges")
-                b_skey, b_sasc = self.sort_state["bridges"]
-                self.scroll_bridge, self._last_max_h_bridge = renderer.render_bridge_list(
-                    stdscr,
-                    layout.bridge_list,
-                    b_cols,
-                    bridges,
-                    self.focus_panel == 1,
-                    self.sel_bridge,
-                    self.scroll_bridge,
-                    self.h_offset_bridge,
-                    b_skey,
-                    b_sasc,
-                )
-
-                sel_net = (
-                    bridges[self.sel_bridge]
-                    if bridges and 0 <= self.sel_bridge < len(bridges)
-                    else None
-                )
-                self.detail_scroll = renderer.render_bridge_detail(
-                    stdscr,
-                    layout.bridge_detail,
-                    sel_net,
-                    self.focus_panel == 2,
-                    self.detail_scroll,
-                )
-
-                if layout.terminal_pane is not None and self._terminal_pane is not None:
-                    self._terminal_pane.render(
+                    sel_net = (
+                        bridges[self.sel_bridge]
+                        if bridges and 0 <= self.sel_bridge < len(bridges)
+                        else None
+                    )
+                    self.detail_scroll = renderer.render_bridge_detail(
                         stdscr,
-                        layout.terminal_pane,
-                        self.focus_panel == 3,
-                        colors,
+                        layout.bridge_detail,
+                        sel_net,
+                        self.focus_panel == 2,
+                        self.detail_scroll,
                     )
 
-            note = self._status_note if time.monotonic() < self._status_note_until else ""
-            renderer.render_footer(
-                stdscr,
-                layout.footer,
-                status_note=note,
-                resize_mode=self._resize_mode,
-                terminal_focused=(self.focus_panel == 3 and layout.terminal_pane is not None),
-                terminal_eligible=layout.terminal_eligible,
-                terminal_open=self._terminal_open,
-                terminal_auto_hidden=layout.terminal_auto_hidden,
-            )
+                    if layout.terminal_pane is not None:
+                        drag_preview = (
+                            self._drag_state.get("preview")
+                            if (self._drag_state and self._drag_state.get("kind") == "move_term")
+                            else None
+                        )
+                        self._terminal_ws.render(
+                            stdscr,
+                            layout.terminal_pane,
+                            self.focus_panel == 3,
+                            colors,
+                            drag_preview=drag_preview,
+                        )
 
-            if self._sudo_modal is not None:
-                self._sudo_modal.render(stdscr, colors)
-            elif self._log_modal is not None:
-                self._log_modal.render(stdscr, colors)
-            elif self._action_modal is not None:
-                self._action_modal.render(stdscr, colors)
-            elif self._image_pull_modal is not None:
-                self._image_pull_modal.render(stdscr, colors)
-            elif self._bridge_modal is not None:
-                self._bridge_modal.render(stdscr, colors)
-            elif self._settings_modal is not None:
-                self._settings_modal.render(stdscr, colors)
-            elif self._inspect_modal is not None:
-                self._inspect_modal.render(stdscr, colors)
-            elif self._col_modal is not None:
-                self._col_modal.render(stdscr, colors)
-            elif self._context_menu is not None:
-                self._context_menu.render(stdscr, colors)
+                note = self._status_note if time.monotonic() < self._status_note_until else ""
+                renderer.render_footer(
+                    stdscr,
+                    layout.footer,
+                    status_note=note,
+                    resize_mode=self._resize_mode,
+                    terminal_focused=(self.focus_panel == 3 and layout.terminal_pane is not None),
+                    terminal_eligible=layout.terminal_eligible,
+                    terminal_open=self._terminal_open,
+                    terminal_auto_hidden=layout.terminal_auto_hidden,
+                )
 
-            stdscr.refresh()
-            stdscr.timeout(
-                40 if (self.focus_panel == 3 and layout.terminal_pane is not None) else 150
-            )
-            try:
-                ch = stdscr.getch()
-            except KeyboardInterrupt:
-                break
+                if self._sudo_modal is not None:
+                    self._sudo_modal.render(stdscr, colors)
+                elif self._log_modal is not None:
+                    self._log_modal.render(stdscr, colors)
+                elif self._action_modal is not None:
+                    self._action_modal.render(stdscr, colors)
+                elif self._image_pull_modal is not None:
+                    self._image_pull_modal.render(stdscr, colors)
+                elif self._bridge_modal is not None:
+                    self._bridge_modal.render(stdscr, colors)
+                elif self._settings_modal is not None:
+                    self._settings_modal.render(stdscr, colors)
+                elif self._inspect_modal is not None:
+                    self._inspect_modal.render(stdscr, colors)
+                elif self._col_modal is not None:
+                    self._col_modal.render(stdscr, colors)
+                elif self._context_menu is not None:
+                    self._context_menu.render(stdscr, colors)
 
-            if ch == getattr(curses, "KEY_MOUSE", -999):
+                stdscr.refresh()
+                stdscr.timeout(
+                    40 if (self.focus_panel == 3 and layout.terminal_pane is not None) else 150
+                )
                 try:
-                    _, mx, my, _, bstate = curses.getmouse()
-                    wheel_dir = _parse_mouse_wheel_direction(bstate)
-                    if wheel_dir != 0:
-                        self._handle_mouse_wheel(
-                            mx, my, wheel_dir, layout, renderer, containers, images, bridges
-                        )
-                    elif bstate & (curses.BUTTON3_CLICKED | curses.BUTTON3_PRESSED):
-                        self._handle_right_click(
-                            mx, my, layout, snapshot, containers, images, bridges
-                        )
-                    elif bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
-                        self._handle_mouse(mx, my, layout, renderer, containers, images, bridges)
-                except curses.error:
-                    pass
-                continue
+                    ch = stdscr.getch()
+                except KeyboardInterrupt:
+                    break
 
-            self._handle_key(ch, snapshot, containers, images, bridges, layout=layout)
+                if ch == getattr(curses, "KEY_MOUSE", -999):
+                    try:
+                        _, mx, my, _, bstate = curses.getmouse()
+                        self._handle_mouse_event(
+                            mx, my, bstate, layout, renderer, snapshot, containers, images, bridges
+                        )
+                    except curses.error:
+                        pass
+                    continue
 
-        if self._log_modal is not None:
-            self._log_modal.close()
-            self._log_modal = None
-        if self._terminal_pane is not None:
-            self._terminal_pane.close()
-            self._terminal_pane = None
+                self._handle_key(ch, snapshot, containers, images, bridges, layout=layout)
+        finally:
+            try:
+                sys.stdout.write("\x1b[?1002l")
+                sys.stdout.flush()
+            except Exception:
+                pass
+            self.cleanup()
         return 0
 
     def cleanup(self) -> None:
         if self._log_modal is not None:
             self._log_modal.close()
             self._log_modal = None
-        if self._terminal_pane is not None:
-            self._terminal_pane.close()
-            self._terminal_pane = None
+        self._terminal_ws.close_all()
 
 
 # ==============================================================================
@@ -7817,13 +8435,17 @@ TUI 단축키:
   마우스 우클릭             [1]/[2]/[3] 컨텍스트 메뉴 열기, 컬럼 설정(F2/c) 좌측 해제·우측 설정 (터미널 메뉴: Shift+우클릭)
   ↑ / ↓ / PgUp / PgDn      행 선택 및 스크롤 이동
   ← / →                    [1],[2] 포커스 시 Panel [1]<->[2] 전환 / [3],[4] 포커스 시 넓이 조절
-  Shift+↑ / Shift+↓        상단/하단 패널 높이 조절 (config.json 자동 저장)
+  Shift+↑ / Shift+↓        [1]~[4] 상/하 패널 높이 조절 (config.json 자동 저장)
+  Shift+← / Shift+→        [3],[4] 하단 브릿지/상세 패널 넓이 조절
+  Ctrl+← / Ctrl+→          [1]~[4] 전체 좌/우 분할에서 왼쪽 대시보드 공간 넓이 조절
+  마우스 드래그             패널/터미널 경계선 드래그 리사이즈 · 내부 터미널 타이틀 드래그 5영역 도킹(Swap/상하좌우 분할)
   w                        리사이즈 모드 토글 (일반 방향키 ↑/↓/←/→ 로 높이·넓이·터미널 비율 조절)
   [ / ]                    긴 컬럼 텍스트 가로 스크롤 ([1], [2], [3] 공통)
   Enter                    선택 항목 전체 필드 Inspect 상세 팝업 열기 ([1], [2] 그룹 포함, [3], [4] 공통)
   F2 또는 c                htop 스타일 컬럼 표시/순서 설정 모달 열기 (마우스 좌/우클릭 지원)
   F3 또는 o                프로그램 전체 설정 모달 열기 (휠 줄 수·갱신 주기·필터·분할 비율·터미널 임계값 저장)
-  F4 / Ctrl+]              우측 내부 터미널([5]) 열기·숨김 토글(세션 유지) / 터미널 포커스 탈출
+  F4 / Ctrl+]              우측 내부 터미널([5]) 열기·숨김 토글(exit 시 즉시 닫기) / 터미널 포커스 탈출
+  F6 / F7 (또는 [─]/[│])   내부 터미널 상/하 가로분할(F6) 및 좌/우 세로분할(F7)
   [1] S/s, D/d, X/x, L/l   컨테이너 Start(down 재기동 포함) / Down / Stop / ANSI 컬러 실시간 로그(자동 재연결)
   [2] G/g, D/d, t, Space   이미지 Get(Pull·중복검증) / 미사용 Delete / 트리·플랫 전환 / 그룹 접기·펼치기
   [3] N/n, E/e, D/d        브릿지 네트워크 Create / Modify / Delete (IPv4/Subnet/중첩 검증)
