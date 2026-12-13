@@ -52,7 +52,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.7"
+SCRIPT_FILE_VERSION = "2026.12.13.8"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -3176,7 +3176,7 @@ class PanelRenderer:
     ) -> None:
         if terminal_focused:
             text = (
-                " [TERMINAL] 입력->쉘 | [F6] 상하분할  [F7] 좌우분할  [Ctrl+]]/좌클릭: 복귀  [F4] 숨김"
+                " [TERMINAL] 입력->쉘 | [F6/F7] 분할  [Ctrl+Alt+↑↓←→/F8] 이동  [Ctrl+]] 복귀  [F4] 숨김"
             )
             if status_note:
                 text = f" {status_note} | [Ctrl+]] 복귀"
@@ -5600,6 +5600,16 @@ class EmbeddedTerminalPane:
         except Exception:
             pass
 
+    def _build_shell_argv(self) -> List[str]:
+        """실행할 쉘 인자를 구성합니다.
+        macOS(Darwin)에서는 Terminal.app/iTerm2와 동일하게 로그인 쉘('-l')로 기동하여
+        ~/.bash_profile, ~/.zprofile 등 사용자 프롬프트와 환경 설정을 그대로 로드합니다.
+        """
+        shell_base = os.path.basename(self.shell_cmd)
+        if sys.platform == "darwin" and shell_base in ("bash", "zsh", "fish", "ksh", "tcsh"):
+            return [self.shell_cmd, "-l"]
+        return [self.shell_cmd]
+
     def start(self, rows: Optional[int] = None, cols: Optional[int] = None) -> bool:
         if self.is_alive:
             return True
@@ -5627,7 +5637,7 @@ class EmbeddedTerminalPane:
             env["COLORTERM"] = "truecolor"
             env["DOCKMON_EMBEDDED_TERMINAL"] = "1"
             self._proc = subprocess.Popen(
-                [self.shell_cmd],
+                self._build_shell_argv(),
                 stdin=slave_fd,
                 stdout=slave_fd,
                 stderr=slave_fd,
@@ -6232,6 +6242,72 @@ class TerminalWorkspace:
         self.active_pane_id = detached.pane_id
         return True
 
+    def move_focus(self, direction: str) -> Optional[int]:
+        """현재 활성 내부 터미널에서 지정 방향('up'|'down'|'left'|'right')의 인접 터미널로 포커스를 이동합니다."""
+        cur = self.get_active_leaf()
+        if cur is None or cur.last_rect is None:
+            return None
+        cr = cur.last_rect
+        cur_cx = cr.x + cr.w / 2.0
+        cur_cy = cr.y + cr.h / 2.0
+
+        candidates: List[Tuple[Tuple[int, int, float, int], TermLeaf]] = []
+        for leaf in self.all_leaves():
+            if leaf.pane_id == cur.pane_id or leaf.last_rect is None:
+                continue
+            lr = leaf.last_rect
+            lcx = lr.x + lr.w / 2.0
+            lcy = lr.y + lr.h / 2.0
+            if direction == "up":
+                if lr.y + lr.h > cr.y:
+                    continue
+                gap = cr.y - (lr.y + lr.h)
+                overlap = min(cr.x + cr.w, lr.x + lr.w) - max(cr.x, lr.x)
+                sec = abs(lcx - cur_cx)
+            elif direction == "down":
+                if lr.y < cr.y + cr.h:
+                    continue
+                gap = lr.y - (cr.y + cr.h)
+                overlap = min(cr.x + cr.w, lr.x + lr.w) - max(cr.x, lr.x)
+                sec = abs(lcx - cur_cx)
+            elif direction == "left":
+                if lr.x + lr.w > cr.x:
+                    continue
+                gap = cr.x - (lr.x + lr.w)
+                overlap = min(cr.y + cr.h, lr.y + lr.h) - max(cr.y, lr.y)
+                sec = abs(lcy - cur_cy)
+            elif direction == "right":
+                if lr.x < cr.x + cr.w:
+                    continue
+                gap = lr.x - (cr.x + cr.w)
+                overlap = min(cr.y + cr.h, lr.y + lr.h) - max(cr.y, lr.y)
+                sec = abs(lcy - cur_cy)
+            else:
+                return None
+            score = (0 if overlap > 0 else 1, gap, sec, leaf.pane_id)
+            candidates.append((score, leaf))
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: item[0])
+        best = candidates[0][1]
+        self.active_pane_id = best.pane_id
+        return best.pane_id
+
+    def cycle_focus(self, step: int = 1) -> Optional[int]:
+        """분할된 내부 터미널 창 포커스를 순환 이동합니다."""
+        leaves = self.all_leaves()
+        if len(leaves) <= 1:
+            return None
+        cur_idx = 0
+        for idx, leaf in enumerate(leaves):
+            if leaf.pane_id == self.active_pane_id:
+                cur_idx = idx
+                break
+        nxt = leaves[(cur_idx + step) % len(leaves)]
+        self.active_pane_id = nxt.pane_id
+        return nxt.pane_id
+
     def render(
         self,
         stdscr: Any,
@@ -6339,6 +6415,48 @@ def _is_ctrl_left(ch: int) -> bool:
 
 def _is_ctrl_right(ch: int) -> bool:
     return _keyname_str(ch) in ("kRIT5", "kRIT6")
+
+
+def _terminal_nav_direction_from_key(ch: int) -> Optional[str]:
+    """Ctrl+Alt+방향키(수정자 7) 및 Alt+방향키(수정자 3)를 내부 터미널 이동 방향으로 변환합니다."""
+    kn = _keyname_str(ch)
+    if kn in ("kUP7", "kUP3"):
+        return "up"
+    if kn in ("kDN7", "kDN3"):
+        return "down"
+    if kn in ("kLFT7", "kLFT3"):
+        return "left"
+    if kn in ("kRIT7", "kRIT3"):
+        return "right"
+    return None
+
+
+def _parse_esc_csi_nav_direction(seq: Sequence[int]) -> Optional[str]:
+    """ESC(27) 직후 쪼개져 들어온 Raw CSI(예: [1;7A~D, [1;3A~D) 또는 Meta+방향키를 파싱합니다."""
+    if not seq:
+        return None
+    if len(seq) == 1:
+        k = seq[0]
+        if k == curses.KEY_UP:
+            return "up"
+        if k == curses.KEY_DOWN:
+            return "down"
+        if k == curses.KEY_LEFT:
+            return "left"
+        if k == curses.KEY_RIGHT:
+            return "right"
+        return None
+    if all(0 <= b < 128 for b in seq):
+        text = "".join(chr(b) for b in seq)
+        if text in ("[1;7A", "[1;3A"):
+            return "up"
+        if text in ("[1;7B", "[1;3B"):
+            return "down"
+        if text in ("[1;7C", "[1;3C"):
+            return "right"
+        if text in ("[1;7D", "[1;3D"):
+            return "left"
+    return None
 
 
 def _parse_mouse_wheel_direction(bstate: int) -> int:
@@ -7142,6 +7260,50 @@ class TuiApp:
         self._terminal_ws.layout(layout.terminal_pane)
         ok, msg = self._terminal_ws.split_active(orientation)
         self._set_note(msg, duration=4.0 if ok else 5.0)
+
+    def _handle_terminal_nav(self, direction: str, layout: Optional[DashboardLayout]) -> None:
+        """분할된 내부 터미널 창 포커스를 지정 방향으로 이동합니다."""
+        if not self._terminal_open or layout is None or layout.terminal_pane is None:
+            return
+        self._terminal_ws.layout(layout.terminal_pane)
+        if len(self._terminal_ws.all_leaves()) <= 1:
+            return
+        new_id = self._terminal_ws.move_focus(direction)
+        if new_id is not None:
+            self._set_note(f"내부 터미널 [5.{new_id}] 포커스 이동", duration=2.0)
+
+    @staticmethod
+    def _try_read_esc_nav_direction(stdscr: Any) -> Optional[str]:
+        """ESC(27) 직후 Raw CSI(\\x1b[1;7A~D 등) 시퀀스가 이어지는지 비차단으로 판별합니다."""
+        buf: List[int] = []
+        stdscr.nodelay(True)
+        try:
+            first = stdscr.getch()
+            if first == -1:
+                return None
+            buf.append(first)
+            direct = _parse_esc_csi_nav_direction(buf)
+            if direct is not None:
+                return direct
+            if first == ord("["):
+                for _ in range(4):
+                    nxt = stdscr.getch()
+                    if nxt == -1:
+                        break
+                    buf.append(nxt)
+                    parsed = _parse_esc_csi_nav_direction(buf)
+                    if parsed is not None:
+                        return parsed
+                    if 65 <= nxt <= 90 or 97 <= nxt <= 122 or nxt == ord("~"):
+                        break
+        finally:
+            stdscr.nodelay(False)
+        for item in reversed(buf):
+            try:
+                curses.ungetch(item)
+            except curses.error:
+                pass
+        return None
 
     def _has_open_modal(self) -> bool:
         return any(
@@ -8320,7 +8482,7 @@ class TuiApp:
                     self._adjust_horizontal_ratio(0.04)
             return
 
-        # 내부 터미널 포커스 중 키 라우팅 (탈출 Ctrl+] / F4 및 분할 F6/F7 제외 모든 입력을 쉘로 전달)
+        # 내부 터미널 포커스 중 키 라우팅 (Ctrl+]/F4/F6/F7/F8 및 Ctrl+Alt+방향키 최우선 처리 후 쉘 전달)
         if self.focus_panel == 3 and term_visible:
             if ch == 29:  # Ctrl+]
                 self.focus_panel = 0
@@ -8334,6 +8496,15 @@ class TuiApp:
                 return
             if ch == curses.KEY_F7:
                 self._split_terminal("V", layout)
+                return
+            if ch == curses.KEY_F8:
+                new_id = self._terminal_ws.cycle_focus(1)
+                if new_id is not None:
+                    self._set_note(f"내부 터미널 [5.{new_id}] 포커스 이동", duration=2.0)
+                return
+            nav_dir = _terminal_nav_direction_from_key(ch)
+            if nav_dir is not None:
+                self._handle_terminal_nav(nav_dir, layout)
                 return
             active_leaf = self._terminal_ws.get_active_leaf()
             if active_leaf is not None:
@@ -8873,6 +9044,11 @@ class TuiApp:
 
                 if ch != -1:
                     self._clear_hover()
+                if ch == 27 and is_term_active and not self._has_open_modal():
+                    esc_nav = self._try_read_esc_nav_direction(stdscr)
+                    if esc_nav is not None:
+                        self._handle_terminal_nav(esc_nav, layout)
+                        continue
                 self._handle_key(ch, snapshot, containers, images, bridges, layout=layout)
         finally:
             _set_pointer_shape("default")
