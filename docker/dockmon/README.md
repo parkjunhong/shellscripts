@@ -22,7 +22,7 @@
    * `F2` 또는 `c` 키로 `[1]`, `[2]`, `[3]` 테이블의 컬럼 표시 여부와 출력 순서를 편집(마우스 좌클릭 선택, 우클릭 좌측 해제/우측 설정)하고 `~/.config/dockmon/config.json`에 영속 저장합니다.
    * 동일 서버에서 여러 `dockmon`을 동시 실행할 때 `containers.json`과 `config.json` 변경 사항을 파일 락(`fcntl.flock`)과 함께 실시간 동기화합니다.
 6. **실시간 리소스 제어, `down` 상태 영속 관리, 인-TUI `sudo` 모달 및 우측 내부 터미널 창(`[5] TERMINAL`)**
-   * **`[1] CONTAINERS` 제어 및 자동 재연결 로그**: `docker compose` / `systemd`(래퍼 스크립트·drop-in 포함) / `docker` 실행 방식을 자동 감지하고 `down` 상태를 `~/.config/dockmon/containers.json`에 영속 관리합니다. `systemd` 관리자 권한은 터미널을 이탈하지 않고 TUI 내부 마스킹 비밀번호 모달로 인증하며, `[L/l]` ANSI 컬러 실시간 로그는 컨테이너 종료 시 `[WAITING]` 대기 후 재시작/재생성 감지 즉시 자동 재연결됩니다.
+   * **`[1] CONTAINERS` 제어 및 자동 재연결 로그**: `docker compose` / `systemd`(래퍼 스크립트·drop-in·`systemctl` 활성 상태 실시간 반영) / `docker` 실행 방식을 자동 감지하여, 기존 `systemd` 서비스가 중지된 상태에서 수동으로 `docker compose up -d` 등으로 구동된 경우에도 실행 방식을 즉시 현행화하고 `down` 상태를 `~/.config/dockmon/containers.json`에 영속 관리합니다. `systemd` 관리자 권한은 터미널을 이탈하지 않고 TUI 내부 마스킹 비밀번호 모달로 인증하며, `[L/l]` ANSI 컬러 실시간 로그는 컨테이너 종료 시 `[WAITING]` 대기 후 재시작/재생성 감지 즉시 자동 재연결됩니다.
    * **`[2] IMAGES` 트리 시각화 및 관리**: 동일 Repository에 2개 이상 태그가 존재하는 이미지를 계층형 트리로 시각화(`t` 토글, `Space` 접기/펼치기, `Enter` 그룹 Inspect)하며, Tree/Flat 모드 모두 기본 `REPOSITORY`→`TAG` 알파벳 오름차순으로 일관 정렬됩니다. `[G/g]` 이미지 Pull과 `[D/d]` 미사용 이미지(`EXTRA!=U`) 삭제를 지원합니다.
    * **`[3] BRIDGE NETWORKS` CRUD**: `[N/n] New`, `[E/e] Edit`, `[D/d] Delete` 명령으로 브릿지 네트워크를 관리하며, IPv4/CIDR/Gateway 유효성·기존 Docker 네트워크 및 시스템 라우팅 대역 중첩(Overlap)을 사전 검증합니다.
    * **우측 내부 터미널 창(`[5] TERMINAL`)**: 외부 패키지 의존성 없는 순수 Python 3 표준 라이브러리 PTY/VT100 기반으로 `F4` 키를 눌러 우측 분할 영역에서 대화형 쉘(`$SHELL`)을 바로 실행할 수 있습니다. `F6`(상/하 가로분할)·`F7`(좌/우 세로분할) 또는 타이틀 `[─][│]` 클릭으로 Terminator 스타일 재귀 분할을 지원하며, 타이틀바 드래그로 5영역 도킹(중앙 Swap / 상·하·좌·우 재분할), 경계선 드래그 리사이즈, `exit` 입력 시 즉시 닫기, 패인 축소 시 Keep-Alive Auto-Hide를 지원합니다.
@@ -133,4 +133,4 @@ sciectl install --tool docker/dockmon --target global
 
 ## 🐛 이슈 리포트 및 개선 요청
 
-버그 제보 및 기능 개선 요청은 [GitHub Issues](https://github.com/parkjunhong/shellscripts/issues) (또는 TUI 최상단 헤더 우측 `Issues` 클릭)로 등록해 주세요.
+버그 제보 및 기능 개선 요청은 [GitHub Issues](https://github.com/parkjunhong/shellscripts/issues) (또는 TUI 최상단 헤더 우측 `Issues` 클릭 — SSH/헤드리스 환경에서는 `Issues URL`·`이슈/버그 작성 안내`(현재 환경 요약 포함)·`안내` 팝업 제공)로 등록해 주세요.
