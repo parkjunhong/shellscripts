@@ -30,6 +30,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 try:
     import pty
 except ImportError:
@@ -52,7 +53,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.13"
+SCRIPT_FILE_VERSION = "2026.12.14.1"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -74,6 +75,66 @@ DEFAULT_SPLIT_RATIO_TERMINAL = 0.56
 
 def format_full_version_title() -> str:
     return f"{APP_NAME} {DISPLAY_VERSION} ({SCRIPT_FILE_VERSION})"
+
+
+def _detect_os_pretty_name() -> str:
+    """현재 실행 환경의 OS/배포판 이름(PRETTY_NAME 우선)을 안전하게 조회합니다."""
+    os_rel = Path("/etc/os-release")
+    if os_rel.is_file():
+        try:
+            for line in os_rel.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("PRETTY_NAME="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except Exception:
+            pass
+    try:
+        return platform.platform()
+    except Exception:
+        return sys.platform
+
+
+def _detect_terminal_env_summary() -> str:
+    """현재 터미널 에뮬레이터 및 TERM 환경 변수 요약을 반환합니다."""
+    term = os.environ.get("TERM", "") or "unknown"
+    extras: List[str] = []
+    if os.environ.get("TERMINATOR_UUID"):
+        extras.append("Terminator")
+    if os.environ.get("TMUX"):
+        extras.append("tmux")
+    if os.environ.get("STY"):
+        extras.append("screen")
+    term_prog = os.environ.get("TERM_PROGRAM", "").strip()
+    if term_prog and term_prog not in extras:
+        extras.append(term_prog)
+    if extras:
+        return f"TERM={term} ({', '.join(extras)})"
+    return f"TERM={term}"
+
+
+def build_issue_report_guide(mode_label: str = "") -> str:
+    """Issues 팝업에 표시할 버그/이슈 작성 안내 및 현재 실행 환경 요약 문자열을 생성합니다."""
+    os_desc = f"{_detect_os_pretty_name()} ({sys.platform})"
+    py_ver = sys.version.split()[0]
+    docker_mode = mode_label.strip() or "확인 필요 (Rootful / Rootless)"
+    term_desc = _detect_terminal_env_summary()
+    return (
+        "이슈/버그 리포트 또는 기능 제안 시 아래 정보를 함께 작성해 주시면 빠른 원인 파악과 해결에 큰 도움이 됩니다.\n"
+        "\n"
+        "1. 현재 실행 환경 (아래 정보 복사 권장)\n"
+        f"   - dockmon  : {format_full_version_title()}\n"
+        f"   - OS       : {os_desc}\n"
+        f"   - Python   : {py_ver}\n"
+        f"   - Docker   : {docker_mode}\n"
+        f"   - Terminal : {term_desc}\n"
+        "2. 재현 절차 (Steps to Reproduce)\n"
+        "   - 문제 발생 전 수행한 패널 이동·클릭·단축키·실행 명령 순서\n"
+        "3. 기대 동작 vs 실제 동작\n"
+        "   - 예상한 결과와 실제로 발생한 오류·화면 깨짐·오동작 현상\n"
+        "4. 참고 자료 (민감 정보 제외)\n"
+        "   - 화면 캡처(스크린샷) 또는 dockmon --verbose / dockmon --once --format json 출력"
+    )
 
 
 def strip_image_digest(image: str) -> str:
@@ -1255,17 +1316,84 @@ class SystemdUnitMeta:
 
 
 class SystemdUnitIndex:
-    """로컬 system/user systemd 서비스 유닛(래퍼 스크립트·drop-in 포함)을 색인해 Docker 컨테이너와 매칭합니다."""
+    """로컬 system/user systemd 서비스 유닛(래퍼 스크립트·drop-in·실시간 활성 상태 포함)을 색인해 Docker 컨테이너와 매칭합니다."""
 
     def __init__(
         self,
         ttl_sec: float = 30.0,
         scan_dirs: Optional[Sequence[Tuple[Path, str]]] = None,
+        active_ttl_sec: float = 2.0,
+        active_probe: Optional[Callable[[str], Optional[Set[str]]]] = None,
     ) -> None:
         self.ttl_sec = ttl_sec
+        self.active_ttl_sec = active_ttl_sec
         self._scan_dirs = list(scan_dirs) if scan_dirs is not None else None
+        self._active_probe = active_probe
         self._last_scan: float = 0.0
         self._units: List[SystemdUnitMeta] = []
+        self._active_units: Dict[str, Optional[Set[str]]] = {}
+        self._active_last_check: Dict[str, float] = {}
+
+    @staticmethod
+    def _query_active_units_via_systemctl(scope: str) -> Optional[Set[str]]:
+        """systemctl 배치 조회로 현재 active/activating/reloading 서비스 유닛 이름 집합을 반환합니다."""
+        if not shutil.which("systemctl"):
+            return None
+        cmd = ["systemctl"]
+        if scope == "user":
+            cmd.append("--user")
+        cmd.extend(
+            [
+                "list-units",
+                "--type=service",
+                "--state=active,activating,reloading",
+                "--no-legend",
+                "--plain",
+            ]
+        )
+        try:
+            res = run_cmd(cmd, timeout=2.0)
+        except Exception:
+            return None
+        if res.returncode != 0:
+            return None
+        active: Set[str] = set()
+        for line in res.stdout.splitlines():
+            cleaned = line.strip().lstrip("●* ").strip()
+            parts = cleaned.split()
+            if not parts:
+                continue
+            tok = parts[0]
+            if tok.endswith(".service"):
+                active.add(tok)
+        return active
+
+    def invalidate_active_cache(self) -> None:
+        """활성 systemd 유닛 캐시를 즉시 무효화합니다."""
+        self._active_last_check.clear()
+
+    def is_unit_active(self, unit_name: str, scope: str) -> Optional[bool]:
+        """지정 systemd 유닛의 현재 활성 여부를 반환합니다 (조회 불가/미지원 시 None)."""
+        if not unit_name:
+            return None
+        if self._scan_dirs is not None and self._active_probe is None:
+            return None
+        now = time.monotonic()
+        last = self._active_last_check.get(scope)
+        if last is None or (now - last) >= self.active_ttl_sec:
+            if self._active_probe is not None:
+                try:
+                    queried = self._active_probe(scope)
+                except Exception:
+                    queried = None
+            else:
+                queried = self._query_active_units_via_systemctl(scope)
+            self._active_units[scope] = queried
+            self._active_last_check[scope] = now
+        active_set = self._active_units.get(scope)
+        if active_set is None:
+            return None
+        return unit_name in active_set
 
     @staticmethod
     def _parse_directives(
@@ -1446,14 +1574,17 @@ def detect_container_launch_info(
     labels_raw: str,
     systemd_index: Optional[SystemdUnitIndex] = None,
     is_rootless: bool = False,
+    is_running: Optional[bool] = None,
+    prior_launch_mode: str = "",
 ) -> LaunchInfo:
-    """컨테이너 라벨 및 systemd 유닛 색인으로 실행 방식(systemd/compose/docker)을 판별합니다."""
+    """컨테이너 라벨 및 systemd 유닛 색인(실시간 활성 상태 포함)으로 실행 방식(systemd/compose/docker)을 판별합니다."""
     labels = parse_docker_labels(labels_raw)
     proj = labels.get("com.docker.compose.project", "").strip()
     svc = labels.get("com.docker.compose.service", "").strip()
     workdir = labels.get("com.docker.compose.project.working_dir", "").strip()
     cfg_raw = labels.get("com.docker.compose.project.config_files", "").strip()
     cfg_files = [p.strip() for p in cfg_raw.split(",") if p.strip()] if cfg_raw else []
+    has_compose = bool(proj or svc or cfg_files)
 
     if systemd_index is not None:
         unit = systemd_index.match(
@@ -1464,17 +1595,28 @@ def detect_container_launch_info(
             prefer_user=is_rootless,
         )
         if unit is not None:
-            return LaunchInfo(
-                mode="systemd",
-                compose_project=proj,
-                compose_service=svc,
-                compose_workdir=workdir,
-                compose_files=cfg_files,
-                systemd_unit=unit.unit_name,
-                systemd_scope=unit.scope,
-            )
+            use_systemd = True
+            if is_running is True:
+                active_state = systemd_index.is_unit_active(unit.unit_name, unit.scope)
+                if active_state is False:
+                    # 실행 중 컨테이너이나 매칭된 systemd 유닛이 비활성(inactive/dead) -> 수동 compose/docker 구동으로 판별
+                    use_systemd = False
+            elif is_running is False:
+                # 중지(Exited/Created) 컨테이너는 직전 실행 방식(수동 compose 중지 vs systemd stop)을 우선 보존
+                if prior_launch_mode == "compose" and has_compose:
+                    use_systemd = False
+            if use_systemd:
+                return LaunchInfo(
+                    mode="systemd",
+                    compose_project=proj,
+                    compose_service=svc,
+                    compose_workdir=workdir,
+                    compose_files=cfg_files,
+                    systemd_unit=unit.unit_name,
+                    systemd_scope=unit.scope,
+                )
 
-    if proj or svc or cfg_files:
+    if has_compose:
         return LaunchInfo(
             mode="compose",
             compose_project=proj,
@@ -1769,6 +1911,19 @@ class ContainerRegistry:
             del self._entries[key]
             self._save_locked()
             return True
+
+    def get_last_launch_mode(self, container_name: str) -> str:
+        """컨테이너 이름으로 레지스트리에 기록된 직전 실행 방식(systemd/compose)을 조회합니다."""
+        if not container_name:
+            return ""
+        with self._lock:
+            self._load_locked(force=False)
+            for entry in self._entries.values():
+                if str(entry.get("names", "")) == container_name:
+                    l_raw = entry.get("launch", {})
+                    if isinstance(l_raw, dict):
+                        return str(l_raw.get("mode", ""))
+        return ""
 
     @staticmethod
     def _build_entry(rec: ContainerRecord) -> Dict[str, Any]:
@@ -2146,11 +2301,22 @@ class DockerCollector:
             created = str(obj.get("RunningFor") or obj.get("CreatedAt") or "")
             name = str(obj.get("Names", ""))
             labels_raw = str(obj.get("Labels", ""))
+            status_val = str(obj.get("Status", ""))
+            state_val = str(obj.get("State", ""))
+            is_running = (
+                state_val.lower() in ("running", "restarting", "paused")
+                or status_val.lower().startswith("up ")
+            )
+            prior_mode = (
+                self.registry.get_last_launch_mode(name) if self.registry is not None else ""
+            )
             launch = detect_container_launch_info(
                 container_name=name,
                 labels_raw=labels_raw,
                 systemd_index=self.systemd_index,
                 is_rootless=self.detector.is_rootless,
+                is_running=is_running,
+                prior_launch_mode=prior_mode,
             )
             items.append(
                 ContainerRecord(
@@ -2160,8 +2326,8 @@ class DockerCollector:
                     image=str(obj.get("Image", "")),
                     command=str(obj.get("Command", "")),
                     created=created,
-                    status=str(obj.get("Status", "")),
-                    state=str(obj.get("State", "")),
+                    status=status_val,
+                    state=state_val,
                     ports=str(obj.get("Ports", "")),
                     networks=str(obj.get("Networks", "")),
                     mounts=str(obj.get("Mounts", "")),
@@ -2441,6 +2607,8 @@ class DataStore:
             return self._paused
 
     def trigger_refresh(self) -> None:
+        if hasattr(self.collector, "systemd_index") and self.collector.systemd_index is not None:
+            self.collector.systemd_index.invalidate_active_cache()
         self._wake_event.set()
 
     def _worker_loop(self) -> None:
@@ -6998,7 +7166,12 @@ class TuiApp:
         on_done(ok, msg)
 
     def _open_external_url(
-        self, url: str, modal_title: str, url_label: str, note_prefix: str
+        self,
+        url: str,
+        modal_title: str,
+        url_label: str,
+        note_prefix: str,
+        extra_fields: Optional[Sequence[Tuple[str, str]]] = None,
     ) -> None:
         """외부 웹 URL을 기본 브라우저로 열거나 SSH/헤드리스 환경에서 모달로 안내합니다."""
         is_macos = sys.platform == "darwin"
@@ -7018,14 +7191,34 @@ class TuiApp:
                 return
             except Exception:
                 pass
-        # SSH/헤드리스 환경에서는 URL과 안내를 팝업으로 제공
-        self._inspect_modal = InspectModal(
-            modal_title,
-            [
-                (url_label, url),
-                ("안내", "현재 환경에서 그래픽 브라우저를 직접 열 수 없어 링크를 표시합니다.\n터미널에서 위 URL을 클릭하거나 복사하여 브라우저에서 열어주세요."),
-            ],
+        # SSH/헤드리스 환경에서는 URL, 추가 안내, 기본 안내 순으로 팝업 제공
+        fields: List[Tuple[str, str]] = [(url_label, url)]
+        if extra_fields:
+            fields.extend(extra_fields)
+        fields.append(
+            (
+                "안내",
+                "현재 환경에서 그래픽 브라우저를 직접 열 수 없어 링크를 표시합니다.\n터미널에서 위 URL을 클릭하거나 복사하여 브라우저에서 열어주세요.",
+            )
         )
+        self._inspect_modal = InspectModal(modal_title, fields)
+
+    def _current_docker_mode_label(self) -> str:
+        """현재 감지된 Docker 실행 모드(Rootful/Rootless) 라벨을 안전하게 조회합니다."""
+        try:
+            if hasattr(self.store, "get_snapshot"):
+                snap = self.store.get_snapshot()
+                if snap is not None and getattr(snap, "mode_label", ""):
+                    return str(snap.mode_label)
+        except Exception:
+            pass
+        try:
+            det = getattr(getattr(self.store, "collector", None), "detector", None)
+            if det is not None and getattr(det, "mode_label", ""):
+                return str(det.mode_label)
+        except Exception:
+            pass
+        return ""
 
     def _open_docs_url(self) -> None:
         """최상단 타이틀 클릭 시 GitHub README 도움말 URL을 엽니다."""
@@ -7037,12 +7230,18 @@ class TuiApp:
         )
 
     def _open_issues_url(self) -> None:
-        """최상단 Issues 링크 클릭 시 GitHub Issues URL을 엽니다."""
+        """최상단 Issues 링크 클릭 시 GitHub Issues URL을 열거나 작성 안내 팝업을 표시합니다."""
         self._open_external_url(
             ISSUES_URL,
             "DOCKMON ISSUES & FEEDBACK",
             "Issues URL",
             "이슈/개선 요청 브라우저 열기",
+            extra_fields=[
+                (
+                    "이슈/버그 작성 안내",
+                    build_issue_report_guide(self._current_docker_mode_label()),
+                )
+            ],
         )
 
     def _open_log_modal(self, containers: Sequence[ContainerRecord]) -> None:
