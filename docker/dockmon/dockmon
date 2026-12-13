@@ -52,9 +52,10 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.13.4"
+SCRIPT_FILE_VERSION = "2026.12.13.5"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
+AUTHOR_EMAIL = "parkjunhong77@gmail.com"
 CONFIG_SCHEMA_VERSION = 1
 DOCS_URL = "https://github.com/parkjunhong/shellscripts/blob/main/docker/dockmon/README.md"
 
@@ -3199,7 +3200,34 @@ class PanelRenderer:
                 " [Tab|1-4|Click] Panel  [Enter] Inspect  [R-Click] Menu"
                 f"  [F2/c] Cols  [F3/o] Set{term_hint}  [q] Quit"
             )
-        safe_addstr(stdscr, rect.y, rect.x, pad_display(text, rect.w), self.c["footer"])
+        usable_w = max(0, rect.w - 1)
+        cap_txt = "◀"
+        badge_body = f" ✦ {AUTHOR_EMAIL} "
+        cap_w = display_width(cap_txt)
+        body_w = display_width(badge_body)
+        badge_w = cap_w + body_w
+        show_badge = usable_w >= badge_w + 24
+
+        if show_badge:
+            left_w = max(0, usable_w - badge_w)
+            safe_addstr(stdscr, rect.y, rect.x, pad_display(text, left_w), self.c["footer"])
+            badge_x = rect.x + left_w
+            safe_addstr(
+                stdscr,
+                rect.y,
+                badge_x,
+                cap_txt,
+                self.c.get("footer_author_cap", self.c["footer"]),
+            )
+            safe_addstr(
+                stdscr,
+                rect.y,
+                badge_x + cap_w,
+                badge_body,
+                self.c.get("footer_author", self.c["footer"]),
+            )
+        else:
+            safe_addstr(stdscr, rect.y, rect.x, pad_display(text, rect.w), self.c["footer"])
 
     def render_top_panel(
         self,
@@ -6410,7 +6438,7 @@ class TuiApp:
             curses.init_pair(16, curses.COLOR_MAGENTA, bg)
             curses.init_pair(17, curses.COLOR_CYAN, bg)
             curses.init_pair(18, curses.COLOR_WHITE, bg)
-            # 드래그 앤 드롭 반투명(틴트) 프리뷰 전용 색상 쌍 (19~22)
+            # 드래그 앤 드롭 반투명(틴트) 프리뷰(19~22) 및 하단 제작자 시그니처 배지(23~24)
             has_256 = getattr(curses, "COLORS", 8) >= 256
             try:
                 if has_256:
@@ -6418,16 +6446,22 @@ class TuiApp:
                     curses.init_pair(20, 51, 24)    # 분할 영역 밝은 시안 테두리/배지
                     curses.init_pair(21, 229, 58)   # Swap 영역 글자 투과 + 어두운 호박 틴트
                     curses.init_pair(22, 226, 58)   # Swap 영역 밝은 노랑 테두리/배지
+                    curses.init_pair(23, 214, curses.COLOR_BLUE)  # 하단 배지 좌측 골드 전환 캡(◀)
+                    curses.init_pair(24, 16, 214)                 # 하단 배지 본체(선명한 검정 on 골드)
                 else:
                     curses.init_pair(19, curses.COLOR_WHITE, curses.COLOR_BLUE)
                     curses.init_pair(20, curses.COLOR_CYAN, curses.COLOR_BLUE)
                     curses.init_pair(21, curses.COLOR_BLACK, curses.COLOR_YELLOW)
                     curses.init_pair(22, curses.COLOR_WHITE, curses.COLOR_YELLOW)
+                    curses.init_pair(23, curses.COLOR_YELLOW, curses.COLOR_BLUE)
+                    curses.init_pair(24, curses.COLOR_BLACK, curses.COLOR_YELLOW)
             except curses.error:
                 curses.init_pair(19, curses.COLOR_WHITE, curses.COLOR_BLUE)
                 curses.init_pair(20, curses.COLOR_CYAN, curses.COLOR_BLUE)
                 curses.init_pair(21, curses.COLOR_BLACK, curses.COLOR_YELLOW)
                 curses.init_pair(22, curses.COLOR_WHITE, curses.COLOR_YELLOW)
+                curses.init_pair(23, curses.COLOR_YELLOW, curses.COLOR_BLUE)
+                curses.init_pair(24, curses.COLOR_BLACK, curses.COLOR_YELLOW)
             return {
                 "header": curses.color_pair(1) | curses.A_BOLD,
                 "header_err": curses.color_pair(2) | curses.A_BOLD,
@@ -6465,6 +6499,8 @@ class TuiApp:
                 "drop_swap": curses.color_pair(21),
                 "drop_swap_shade": curses.color_pair(21) | curses.A_DIM,
                 "drop_swap_border": curses.color_pair(22) | curses.A_BOLD,
+                "footer_author_cap": curses.color_pair(23) | curses.A_BOLD,
+                "footer_author": curses.color_pair(24) | curses.A_BOLD,
             }
 
         return {
@@ -6504,6 +6540,8 @@ class TuiApp:
             "drop_swap": curses.A_REVERSE,
             "drop_swap_shade": curses.A_DIM,
             "drop_swap_border": curses.A_REVERSE | curses.A_BOLD,
+            "footer_author_cap": curses.A_BOLD,
+            "footer_author": curses.A_REVERSE | curses.A_BOLD,
         }
 
     def _get_sorted_views(
