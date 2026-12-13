@@ -52,7 +52,7 @@
 | :--- | :--- |
 | `Tab` / `Shift+Tab` | 패널 포커스 정방향 / 역방향 전환 (`상단 테이블` ↔ `[3]` 브릿지 목록 ↔ `[4]` 브릿지 상세 ↔ `[5]` 내부 터미널) |
 | `1` / `2` / `3` / `4` / `5` | `[1] CONTAINERS` / `[2] IMAGES` / `[3] BRIDGE NETWORKS` / `[4] NETWORK DETAIL` / `[5] TERMINAL` 즉시 이동 |
-| `마우스 좌클릭` | 패널·탭·행 선택, 컬럼 헤더 클릭 정렬 토글(`▲/▼`), 컬럼 설정 모달(`F2`/`c`) 좌/우 선택, 최상단 버전 타이틀 클릭 시 `README.md` 열기 |
+| `마우스 좌클릭` | 패널·탭·행 선택, 컬럼 헤더 클릭 정렬 토글(`▲/▼`), 컬럼 설정 모달(`F2`/`c`) 좌/우 선택, 최상단 버전 타이틀 클릭 시 `README.md` / 우측 `Issues` 클릭 시 GitHub Issues 열기 |
 | `마우스 휠 상/하` | 커서 위치 패널(`[1]`~`[5]`) 및 모달 상/하 스크롤 (기본 3줄, `F3`/`o` 전체 설정에서 변경 가능, 포커스 이동 없음) |
 | `마우스 우클릭` | `[1]`/`[2]`/`[3]` 컨텍스트 메뉴 열기, 컬럼 설정 모달(`F2`/`c`) 좌측 해제·우측 설정 (터미널 기본 메뉴: `Shift+우클릭`) |
 | `↑` / `↓` / `PgUp` / `PgDn` | 행 선택 및 상세 패널 스크롤 |
@@ -128,3 +128,9 @@ sciectl install --tool docker/dockmon --target local
 # 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 및 man 페이지 등록)
 sciectl install --tool docker/dockmon --target global
 ```
+
+---
+
+## 🐛 이슈 리포트 및 개선 요청
+
+버그 제보 및 기능 개선 요청은 [GitHub Issues](https://github.com/parkjunhong/shellscripts/issues) (또는 TUI 최상단 헤더 우측 `Issues` 클릭)로 등록해 주세요.
