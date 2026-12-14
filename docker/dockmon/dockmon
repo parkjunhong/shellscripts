@@ -55,7 +55,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.14.6"
+SCRIPT_FILE_VERSION = "2026.12.14.7"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -2805,11 +2805,137 @@ def _write_osc52_clipboard(text: str) -> bool:
         return False
 
 
+_GTK3_CLIP_HELPER_SCRIPT = """
+import os, sys
+text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+if not text:
+    sys.exit(1)
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+from gi.repository import Gtk, Gdk, GLib
+if not Gtk.init_check([])[0]:
+    sys.exit(1)
+cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+cb.set_text(text, -1)
+cb.store()
+while Gtk.events_pending():
+    Gtk.main_iteration_do(False)
+sys.stdout.write("OK\\n")
+sys.stdout.flush()
+try:
+    sys.stdout.close()
+    dn = os.open(os.devnull, os.O_RDWR)
+    os.dup2(dn, 0)
+    os.dup2(dn, 1)
+    os.dup2(dn, 2)
+    os.close(dn)
+except OSError:
+    pass
+def _on_owner_change(_cb, ev):
+    if getattr(ev, "owner", None) is None:
+        Gtk.main_quit()
+cb.connect("owner-change", _on_owner_change)
+GLib.timeout_add_seconds(300, Gtk.main_quit)
+Gtk.main()
+""".strip()
+
+_TKINTER_CLIP_HELPER_SCRIPT = """
+import os, sys
+text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+if not text:
+    sys.exit(1)
+import tkinter as tk
+root = tk.Tk()
+root.withdraw()
+root.clipboard_clear()
+root.clipboard_append(text)
+root.update()
+sys.stdout.write("OK\\n")
+sys.stdout.flush()
+try:
+    sys.stdout.close()
+    dn = os.open(os.devnull, os.O_RDWR)
+    os.dup2(dn, 0)
+    os.dup2(dn, 1)
+    os.dup2(dn, 2)
+    os.close(dn)
+except OSError:
+    pass
+root.bind("<SelectionClear>", lambda _e: root.quit())
+root.after(300000, root.quit)
+root.mainloop()
+""".strip()
+
+
+def _spawn_clipboard_helper(
+    script: str, text: str, env: Optional[Dict[str, str]] = None, timeout: float = 1.5
+) -> bool:
+    """분리된 경량 Python 헬퍼 프로세스를 통해 GUI 클립보드에 UTF-8 텍스트를 기록합니다.
+    핸드셰이크("OK") 수신 즉시 반환하며, 타 앱이 클립보드를 점유하면 헬퍼가 자동 종료됩니다.
+    """
+    proc: Optional[subprocess.Popen] = None
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(text.encode("utf-8"))
+        proc.stdin.close()
+        rlist, _, _ = select.select([proc.stdout], [], [], timeout)
+        line = proc.stdout.readline().decode("utf-8", errors="replace").strip() if rlist else ""
+        proc.stdout.close()
+        if line == "OK":
+            # 좀비 프로세스 방지를 위해 백그라운드 데몬 스레드로 종료 회수
+            threading.Thread(target=proc.wait, daemon=True).start()
+            return True
+    except Exception as exc:
+        _debug_log(f"내장 GUI 클립보드 헬퍼 실패: {exc}")
+    if proc is not None:
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=0.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    return False
+
+
+def _copy_via_gtk3_helper(text: str) -> bool:
+    """GTK3(gi) 내장 클립보드 헬퍼로 복사합니다 (X11/XWayland→Wayland 브릿지 및 ssh -Y 지원)."""
+    display = os.environ.get("DISPLAY")
+    wayland = os.environ.get("WAYLAND_DISPLAY")
+    if not display and not wayland:
+        return False
+    env = os.environ.copy()
+    if display:
+        # XWayland/X11 백엔드는 포커스 창 없이도 클립보드 설정 및 Mutter Wayland 브릿지 동기화 가능
+        env["GDK_BACKEND"] = "x11"
+    return _spawn_clipboard_helper(_GTK3_CLIP_HELPER_SCRIPT, text, env=env)
+
+
+def _copy_via_tkinter_helper(text: str) -> bool:
+    """Python 표준 tkinter 내장 클립보드 헬퍼로 복사합니다 (X11 / ssh -Y 환경 폴백)."""
+    if not os.environ.get("DISPLAY"):
+        return False
+    return _spawn_clipboard_helper(_TKINTER_CLIP_HELPER_SCRIPT, text, env=os.environ.copy())
+
+
 def copy_to_clipboard(text: str) -> Tuple[bool, str]:
     """텍스트를 클립보드에 복사하고 (성공 여부, 사용된 채널 또는 오류 메시지)를 반환합니다.
 
     1) 로컬 GUI 클립보드 CLI(pbcopy / wl-copy / xclip / xsel / clip.exe) 우선 시도
-    2) SSH·헤드리스 또는 CLI 미설치 환경에서는 터미널 OSC 52 시퀀스로 자동 폴백
+    2) CLI 미설치 GUI/X11 환경(Ubuntu 기본 데스크톱, ssh -Y 등)에서는 내장 GTK3(gi) -> tkinter 헬퍼 시도
+    3) 헤드리스 SSH 환경에서는 터미널 OSC 52 시퀀스로 자동 폴백
     """
     if not text:
         return False, "복사할 텍스트가 비어 있습니다."
@@ -2844,9 +2970,15 @@ def copy_to_clipboard(text: str) -> Tuple[bool, str]:
         except Exception:
             continue
 
+    if sys.platform != "darwin":
+        if _copy_via_gtk3_helper(text):
+            return True, "gtk3"
+        if _copy_via_tkinter_helper(text):
+            return True, "tkinter"
+
     if _write_osc52_clipboard(text):
         return True, "OSC52"
-    return False, "클립보드 도구(wl-copy/xclip/xsel/pbcopy) 또는 TTY(OSC52)를 사용할 수 없습니다."
+    return False, "클립보드 도구(wl-copy/xclip/xsel/pbcopy/gtk3/tkinter) 또는 TTY(OSC52)를 사용할 수 없습니다."
 
 
 def format_container_copy_text(rec: ContainerRecord) -> str:
@@ -4385,13 +4517,12 @@ class CopyBufferView:
             return
 
         # 본문은 열 0(x=0)부터 출력하고 각 줄 끝은 clrtoeol()로 비워
-        # VTE/Terminator 스트림 드래그 시 좌·우 바깥 여백이나 선행·후행 공백이 전혀 선택되지 않도록 보장
+        # VTE/Terminator 스트림 드래그 시 좌·우 공백 오염을 차단하며,
+        # 상·하 구분선(━)과 타이틀·푸터는 전체폭(mw = max_x - 1) 가로 드로어로 구성해
+        # VTE 다중 행 개행(\n) 하이라이트가 항상 드로어 경계 내부에 깔끔히 수납되도록 함
         inner_w = max(16, max_x - 2)
         display_lines = self._wrap_lines_for_width(self.lines, inner_w)
-        raw_max_w = max((display_width(ln) for ln in display_lines), default=0)
-        max_bar_w = max(24, max_x - 1)
-        min_bar_w = min(64, max_bar_w)
-        mw = max(min_bar_w, min(max_bar_w, raw_max_w + 4))
+        mw = max(24, max_x - 1)
 
         max_body_h = max(3, min(max_y - 6, max(12, int(max_y * 0.65))))
         body_h = max(3, min(max_body_h, len(display_lines)))

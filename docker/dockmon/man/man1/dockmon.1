@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-14" "dockmon v1.1.0 (2026.12.14.6)" "User Commands"
+.TH DOCKMON 1 "2026-12-14" "dockmon v1.1.0 (2026.12.14.7)" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -143,10 +143,10 @@ UI 입력 블로킹을 방지합니다.
 .TP
 .B y / Y (한글 ㅛ)
 현재 포커스된 패널(\fB[1]\fR~\fB[4]\fR) 선택 항목 또는 팝업(\fBInspect\fR/\fBIssues\fR/\fBLogs\fR)의 텍스트를 복사합니다.
-로컬 OS 클립보드(\fBpbcopy\fR/\fBwl-copy\fR/\fBxclip\fR/\fBxsel\fR, 또는 \fBssh -Y\fR X11 포워딩 + \fBxclip\fR)로 즉시 복사하며, SSH·Terminator(\fBlibvte<0.78\fR) 등 OS CLI 미가용 환경에서는 \fBOSC 52\fR 전송과 동시에 열 0 정렬·\fBclrtoeol\fR 기반 세로 컴팩트 \fBCOPY VIEW\fR 팝업을 자동 표시합니다.
+로컬 OS 클립보드(\fBpbcopy\fR/\fBwl-copy\fR/\fBxclip\fR/\fBxsel\fR 및 CLI 미설치 GUI/\fBssh -Y\fR 환경용 내장 \fBGTK3(gi)\fR·\fBtkinter\fR 백엔드)로 즉시 복사하며, 무-X11 헤드리스 SSH 환경에서는 \fBOSC 52\fR 전송과 동시에 열 0 정렬·\fBclrtoeol\fR 기반 전체폭 세로 컴팩트 \fBCOPY VIEW\fR 드로어를 자동 표시합니다.
 .TP
 .B F9
-현재 포커스 패널(\fB[1]\fR~\fB[5]\fR) 또는 열린 팝업만의 순수 텍스트를 세로 컴팩트 무좌우테두리 \fBCOPY VIEW\fR 팝업(열 0 정렬·\fBclrtoeol\fR)으로 열어 바깥 여백·공백 혼입 없이 드래그 복사 허용(\fBF9/Esc/Enter/q\fR 복귀).
+현재 포커스 패널(\fB[1]\fR~\fB[5]\fR) 또는 열린 팝업만의 순수 텍스트를 전체폭 세로 컴팩트 무좌우테두리 \fBCOPY VIEW\fR 드로어(열 0 정렬·\fBclrtoeol\fR)로 열어 바깥 여백·공백 혼입 없이 드래그 복사 허용(\fBF9/Esc/Enter/q\fR 복귀).
 .TP
 .B F2 / c
 \fBhtop\fR 스타일 컬럼 표시 및 순서 설정 모달 열기 (\fB[1]\fR, \fB[2]\fR, \fB[3]\fR 공통, 마우스 좌/우클릭 지원).
