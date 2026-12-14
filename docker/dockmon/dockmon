@@ -55,7 +55,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.14.3"
+SCRIPT_FILE_VERSION = "2026.12.14.4"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -3130,13 +3130,25 @@ def normalize_image_ref(raw_ref: str) -> Tuple[str, str, str]:
     return f"{ref}:latest", ref, "latest"
 
 
+_DOCKER_PULL_PREFIX_RE = re.compile(r"^(?:sudo\s+)?docker\s+(?:image\s+)?pull\s+", re.IGNORECASE)
+_BAD_COLON_SHA256_RE = re.compile(r":sha256:[0-9a-fA-F]+$", re.IGNORECASE)
+_SUSPICIOUS_SHA256_TAG_RE = re.compile(r"^sha256-[0-9a-fA-F]{16,}$", re.IGNORECASE)
+
+
+def is_suspicious_sha256_tag(tag: str) -> bool:
+    """GHCR 등의 OCI/Cosign 메타데이터 태그(':sha256-<hex>') 형태인지 판별합니다."""
+    return bool(tag and _SUSPICIOUS_SHA256_TAG_RE.match(tag.strip()))
+
+
 def validate_image_pull_ref(raw_ref: str) -> Tuple[Optional[str], Optional[str], Optional[str], str]:
     """docker pull 대상 이미지 참조 유효성을 검증하고 (full_ref, repo, tag, error)를 반환합니다."""
-    ref = raw_ref.strip()
+    ref = _DOCKER_PULL_PREFIX_RE.sub("", raw_ref.strip()).strip()
     if not ref:
         return None, None, None, "다운로드할 이미지 이름(예: nginx:latest)을 입력해 주세요."
     if any(ch.isspace() for ch in ref):
         return None, None, None, "이미지 이름에 공백을 포함할 수 없습니다."
+    if _BAD_COLON_SHA256_RE.search(ref):
+        return None, None, None, "다이제스트 참조는 ':' 대신 '@sha256:...' 형식을 사용해야 합니다."
     if not _IMAGE_REF_RE.match(ref):
         return None, None, None, "유효하지 않은 이미지 참조 형식입니다."
     full_ref, repo, tag = normalize_image_ref(ref)
@@ -3828,7 +3840,7 @@ class PanelRenderer:
                 is_hdr = isinstance(selected_rec, ImageDisplayRow) and selected_rec.is_group_header
                 can_del = (sel_img is not None) and (sel_img.extra != "U")
                 parts = [
-                    (" [G/g] Get ", self.c["action_ok"]),
+                    (" [P/p] Pull ", self.c["action_ok"]),
                     ("  ", self.c["dim"]),
                     (" [D/d] Delete ", self.c["action_err"] if can_del else self.c["dim"]),
                     ("  ", self.c["dim"]),
@@ -4082,6 +4094,66 @@ class PanelRenderer:
 # ==============================================================================
 # [UI: Modals (Inspect, ColumnConfig, ConfirmAction, ConfirmQuit, BridgeForm)]
 # ==============================================================================
+
+class CopyBufferView:
+    """SSH·Terminator(libvte<0.78) 등 OSC 52 미지원 환경에서도 테두리·타패널 간섭 없이
+    마우스 드래그+Ctrl+Shift+C로 100% 깨끗하게 복사할 수 있는 전체폭 무테두리 복사 뷰입니다."""
+
+    def __init__(self, title: str, text: str, osc52_sent: bool = False) -> None:
+        self.title = title
+        self.text = text
+        self.osc52_sent = osc52_sent
+        self.lines: List[str] = text.splitlines() if text else [""]
+        self.scroll_y: int = 0
+
+    def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
+        max_y, max_x = stdscr.getmaxyx()
+        stdscr.erase()
+        tag = "OSC52 전송됨 · " if self.osc52_sent else ""
+        header = (
+            f" [COPY VIEW: {self.title}] {tag}마우스 드래그 + Ctrl+Shift+C 복사 | "
+            "[↑/↓/PgUp/PgDn] 스크롤  [Esc/Enter/q] 복귀 "
+        )
+        safe_addstr(stdscr, 0, 0, pad_display(header, max_x), colors["header"])
+
+        body_h = max(1, max_y - 2)
+        max_scroll = max(0, len(self.lines) - body_h)
+        self.scroll_y = max(0, min(self.scroll_y, max_scroll))
+        # 좌·우 테두리(│) 및 선행 여백 없이 열 0부터 순수 평문만 출력하여 드래그 복사 오염 원천 차단
+        for i in range(body_h):
+            idx = self.scroll_y + i
+            if idx >= len(self.lines):
+                break
+            line_txt = self.lines[idx]
+            if max_x > 1:
+                line_txt = truncate_display(line_txt, max_x - 1, ellipsis="")
+            safe_addstr(stdscr, 1 + i, 0, line_txt, colors["normal"])
+
+        footer = (
+            f" 총 {len(self.lines)}줄 ({len(self.text)}자)"
+            + (f"  |  줄 {self.scroll_y + 1}-{min(len(self.lines), self.scroll_y + body_h)}/{len(self.lines)}" if max_scroll > 0 else "")
+            + "  |  [Esc/Enter/q/F9] 대시보드 복귀 "
+        )
+        if max_y >= 2:
+            safe_addstr(stdscr, max_y - 1, 0, pad_display(footer, max_x), colors["footer"])
+
+    def handle_key(self, ch: int) -> bool:
+        if ch in (27, 10, 13, curses.KEY_ENTER, ord("q"), ord("Q"), curses.KEY_F9):
+            return False
+        if ch in (curses.KEY_UP, ord("k")):
+            self.scroll_y = max(0, self.scroll_y - 1)
+        elif ch in (curses.KEY_DOWN, ord("j")):
+            self.scroll_y += 1
+        elif ch == curses.KEY_PPAGE:
+            self.scroll_y = max(0, self.scroll_y - 12)
+        elif ch == curses.KEY_NPAGE:
+            self.scroll_y += 12
+        elif ch == curses.KEY_HOME:
+            self.scroll_y = 0
+        elif ch == curses.KEY_END:
+            self.scroll_y = max(0, len(self.lines) - 1)
+        return True
+
 
 class InspectModal:
     """선택된 컨테이너/이미지/브릿지의 전체 필드를 줄바꿈 팝업으로 표시합니다."""
@@ -5176,17 +5248,31 @@ class SudoPasswordModal:
 
 
 class ImagePullModal:
-    """[2] IMAGES 이미지 다운로드([G/g] Get) 입력 및 중복 검증 모달입니다."""
+    """[2] IMAGES 이미지 다운로드([P/p] Pull) 입력·커서 편집 및 중복 검증 모달입니다."""
 
     def __init__(self, existing_images: Sequence[ImageRecord]) -> None:
         self.existing_images = list(existing_images)
         self.value: str = ""
+        self.cursor: int = 0
+        self.view_offset: int = 0
         self.error: str = ""
+        self._field_rect: Optional[Tuple[int, int, int]] = None  # (y, x, width)
+
+    def _sync_viewport(self, field_w: int) -> None:
+        self.cursor = max(0, min(len(self.value), self.cursor))
+        if field_w <= 1:
+            self.view_offset = 0
+            return
+        if self.cursor < self.view_offset:
+            self.view_offset = self.cursor
+        elif self.cursor >= self.view_offset + field_w:
+            self.view_offset = self.cursor - field_w + 1
+        self.view_offset = max(0, self.view_offset)
 
     def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
         avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
-        mw = min(avail_w, min(max(52, avail_w - 4), 80))
+        mw = min(avail_w, min(max(56, avail_w - 4), 86))
         mh = 10
         my = max(1, (max_y - mh) // 2)
         mx = max(0, (avail_w - mw) // 2)
@@ -5194,7 +5280,7 @@ class ImagePullModal:
 
         clear_rect(stdscr, rect, colors["modal_bg"])
         draw_box_border(
-            stdscr, rect, colors["border_focus"], title="GET (PULL) DOCKER IMAGE", title_attr=colors["tab_active"]
+            stdscr, rect, colors["border_focus"], title="PULL DOCKER IMAGE", title_attr=colors["tab_active"]
         )
 
         inner_w = mw - 2
@@ -5202,23 +5288,60 @@ class ImagePullModal:
             stdscr,
             my + 1,
             mx + 2,
-            truncate_display("예시: nginx:latest, mariadb:11.4, registry.io/org/app:1.0", inner_w - 2),
+            truncate_display(
+                "예시: nginx:latest, ghcr.io/org/app:1.0 ('docker pull ...' 그대로 붙여넣기 가능)",
+                inner_w - 2,
+            ),
             colors["dim"],
         )
-        safe_addstr(stdscr, my + 3, mx + 2, "Image Ref: ", colors["col_header"])
+        field_y = my + 3
+        field_x = mx + 13
         field_w = max(20, inner_w - 15)
+        self._field_rect = (field_y, field_x, field_w)
+        self._sync_viewport(field_w)
+
+        safe_addstr(stdscr, field_y, mx + 2, "Image Ref: ", colors["col_header"])
+        visible = self.value[self.view_offset : self.view_offset + field_w]
         safe_addstr(
-            stdscr, my + 3, mx + 13, pad_display(self.value + "_", field_w), colors["row_selected"]
+            stdscr,
+            field_y,
+            field_x,
+            visible + (" " * max(0, field_w - len(visible))),
+            colors["row_selected"],
         )
+        # 현재 커서 위치 블록 강조 (중간 삽입/삭제 위치 직관 표시)
+        cur_rel = self.cursor - self.view_offset
+        if 0 <= cur_rel < field_w:
+            cur_ch = self.value[self.cursor] if self.cursor < len(self.value) else " "
+            safe_addstr(
+                stdscr,
+                field_y,
+                field_x + cur_rel,
+                cur_ch,
+                colors["tab_active"] | curses.A_BOLD,
+            )
+
         if self.error:
             safe_addstr(
                 stdscr, my + 5, mx + 2, pad_display(f"! {self.error}", inner_w - 2), colors["status_exited"]
             )
-        footer = " [Enter] 검증 및 다운로드   [Esc] 취소 "
+        footer = " [←/→/Home/End/Click] 커서   [BS/Del] 삭제   [Enter] 다운로드   [Esc] 취소 "
         safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
 
-    def handle_key(self, ch: int) -> Tuple[bool, Optional[Tuple[str, Optional[ImageRecord]]]]:
-        """(모달 유지 여부, (정규화 ref, 기존 중복 ImageRecord 또는 None))을 반환합니다."""
+    def handle_click(self, mx: int, my: int) -> bool:
+        """입력 박스 내부 마우스 좌클릭 시 해당 문자 위치로 커서를 이동합니다."""
+        if self._field_rect is None:
+            return False
+        fy, fx, fw = self._field_rect
+        if my == fy and fx <= mx < fx + fw:
+            target = self.view_offset + (mx - fx)
+            self.cursor = max(0, min(len(self.value), target))
+            return True
+        return False
+
+    def handle_key(self, ch: int) -> Tuple[bool, Optional[Tuple[str, str, Optional[ImageRecord]]]]:
+        """(모달 유지 여부, (정규화 ref, tag, 기존 중복 ImageRecord 또는 None))을 반환합니다."""
+        self.cursor = max(0, min(len(self.value), self.cursor))
         if ch == 27:
             return False, None
         if ch in (10, 13, curses.KEY_ENTER):
@@ -5227,16 +5350,46 @@ class ImagePullModal:
                 self.error = err or "입력값이 올바르지 않습니다."
                 return True, None
             dup = find_existing_image(self.existing_images, repo, tag)
-            return False, (full_ref, dup)
+            return False, (full_ref, tag, dup)
+        if ch == curses.KEY_LEFT:
+            self.cursor = max(0, self.cursor - 1)
+            return True, None
+        if ch == curses.KEY_RIGHT:
+            self.cursor = min(len(self.value), self.cursor + 1)
+            return True, None
+        if ch in (curses.KEY_HOME, 1):  # Home / Ctrl+A
+            self.cursor = 0
+            return True, None
+        if ch in (curses.KEY_END, 5):  # End / Ctrl+E
+            self.cursor = len(self.value)
+            return True, None
         if ch in (curses.KEY_BACKSPACE, 127, 8):
-            self.value = self.value[:-1]
-            self.error = ""
+            if self.cursor > 0:
+                self.value = self.value[: self.cursor - 1] + self.value[self.cursor :]
+                self.cursor -= 1
+                self.error = ""
+            return True, None
+        if ch == curses.KEY_DC:  # Del
+            if self.cursor < len(self.value):
+                self.value = self.value[: self.cursor] + self.value[self.cursor + 1 :]
+                self.error = ""
+            return True, None
+        if ch == 21:  # Ctrl+U (앞 삭제)
+            if self.cursor > 0:
+                self.value = self.value[self.cursor :]
+                self.cursor = 0
+                self.error = ""
+            return True, None
+        if ch == 11:  # Ctrl+K (뒤 삭제)
+            if self.cursor < len(self.value):
+                self.value = self.value[: self.cursor]
+                self.error = ""
             return True, None
         if 32 <= ch <= 126:
             c = chr(ch)
-            if c != " ":
-                self.value += c
-                self.error = ""
+            self.value = self.value[: self.cursor] + c + self.value[self.cursor :]
+            self.cursor += 1
+            self.error = ""
             return True, None
         return True, None
 
@@ -6187,6 +6340,38 @@ class MiniTerminalEmulator:
             lines.pop()
         return "\n".join(lines)
 
+    def get_selected_text(
+        self, start_col: int, start_row: int, end_col: int, end_row: int
+    ) -> str:
+        """현재 보이는 터미널 화면에서 지정된 (start..end) 패인 내부 셀 범위의 텍스트만 추출합니다."""
+        view, _, _, _, _ = self.snapshot_view()
+        if not view:
+            return ""
+        r1, c1 = start_row, start_col
+        r2, c2 = end_row, end_col
+        if (r1, c1) > (r2, c2):
+            r1, c1, r2, c2 = r2, c2, r1, c1
+        r1 = max(0, min(len(view) - 1, r1))
+        r2 = max(0, min(len(view) - 1, r2))
+        out_lines: List[str] = []
+        for r in range(r1, r2 + 1):
+            row_cells = view[r]
+            if not row_cells:
+                out_lines.append("")
+                continue
+            lo = max(0, c1) if r == r1 else 0
+            hi = min(len(row_cells) - 1, c2) if r == r2 else len(row_cells) - 1
+            if lo > hi:
+                out_lines.append("")
+                continue
+            chars: List[str] = []
+            for c in range(lo, hi + 1):
+                ch_txt = row_cells[c][0]
+                if ch_txt:
+                    chars.append(ch_txt)
+            out_lines.append("".join(chars).rstrip())
+        return "\n".join(out_lines)
+
 
 class EmbeddedTerminalPane:
     """우측 분할 패인에 실제 대화형 쉘($SHELL)을 PTY로 임베딩하는 컴포넌트입니다."""
@@ -6387,6 +6572,7 @@ class EmbeddedTerminalPane:
         drag_zone: Optional[str] = None,
         is_drag_source: bool = False,
         hover_part: Optional[str] = None,
+        selection: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
     ) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
         """터미널 패인을 렌더링하고 (타이틀 텍스트 X범위, [─] 버튼 X범위, [│] 버튼 X범위)를 반환합니다."""
         inner_h = max(2, rect.h - 2)
@@ -6457,6 +6643,27 @@ class EmbeddedTerminalPane:
             drop_shade_attr = 0
             drop_border_attr = 0
 
+        sel_norm: Optional[Tuple[int, int, int, int]] = None
+        if selection is not None:
+            (sc, sr), (ec, er) = selection
+            if (sr, sc) > (er, ec):
+                sr, sc, er, ec = er, ec, sr, sc
+            sel_norm = (sr, sc, er, ec)
+
+        def _is_selected_cell(rr: int, cc: int) -> bool:
+            if sel_norm is None:
+                return False
+            sr0, sc0, er0, ec0 = sel_norm
+            if rr < sr0 or rr > er0:
+                return False
+            if sr0 == er0:
+                return sc0 <= cc <= ec0
+            if rr == sr0:
+                return cc >= sc0
+            if rr == er0:
+                return cc <= ec0
+            return True
+
         for r_idx in range(min(inner_h, len(view))):
             row_cells = view[r_idx]
             y = rect.y + 1 + r_idx
@@ -6483,8 +6690,9 @@ class EmbeddedTerminalPane:
                     continue
 
                 is_cur = focused and show_cursor and (r_idx == cy and c_idx == cx)
+                is_sel = _is_selected_cell(r_idx, c_idx)
                 base_attr = colors.get(fg_key, colors["normal"]) | flags
-                if is_cur:
+                if is_cur or is_sel:
                     base_attr |= curses.A_REVERSE
                 run_chars = [ch_txt]
                 run_w = display_width(ch_txt)
@@ -6492,6 +6700,8 @@ class EmbeddedTerminalPane:
                 if not is_cur:
                     while nxt < min(inner_w, len(row_cells)):
                         if focused and show_cursor and (r_idx == cy and nxt == cx):
+                            break
+                        if _is_selected_cell(r_idx, nxt) != is_sel:
                             break
                         if in_preview_row and preview_rect is not None and (
                             preview_rect.x <= rect.x + 1 + nxt < preview_rect.x + preview_rect.w
@@ -6947,6 +7157,7 @@ class TerminalWorkspace:
         drag_preview: Optional[Tuple[int, str]] = None,
         drag_source_id: Optional[int] = None,
         hover_target: Optional[Tuple[Any, ...]] = None,
+        selection: Optional[Tuple[int, Tuple[int, int], Tuple[int, int]]] = None,
     ) -> None:
         self.layout(rect)
         leaves = self.all_leaves()
@@ -6971,6 +7182,11 @@ class TerminalWorkspace:
                         hpart = "btn_h"
                     elif hkind == "term_btn_v":
                         hpart = "btn_v"
+            leaf_sel = (
+                (selection[1], selection[2])
+                if (selection is not None and selection[0] == leaf.pane_id)
+                else None
+            )
             ts, bh, bv = leaf.pane.render(
                 stdscr,
                 leaf.last_rect,
@@ -6981,6 +7197,7 @@ class TerminalWorkspace:
                 drag_zone=dzone,
                 is_drag_source=(drag_source_id is not None and drag_source_id == leaf.pane_id),
                 hover_part=hpart,
+                selection=leaf_sel,
             )
             leaf.title_span = ts
             leaf.btn_h_span = bh
@@ -7244,6 +7461,7 @@ class TuiApp:
         self.collapsed_image_repos: Set[str] = set()
         self._resize_mode: bool = False
         self._select_mode: bool = False
+        self._copy_view: Optional[CopyBufferView] = None
         self._status_note: str = ""
         self._status_note_until: float = 0.0
         self._running: bool = True
@@ -7253,37 +7471,63 @@ class TuiApp:
         self._status_note = text
         self._status_note_until = time.monotonic() + duration
 
+    def _open_copy_view(self, title: str, text: str, osc52_sent: bool = False) -> None:
+        """전체폭 무테두리 복사 뷰(COPY VIEW)를 열고 마우스 캡처를 일시 해제합니다."""
+        if not text:
+            self._set_note("복사할 텍스트가 비어 있습니다.")
+            return
+        self._drag_state = None
+        self._clear_hover()
+        self._copy_view = CopyBufferView(title=title, text=text, osc52_sent=osc52_sent)
+        self._select_mode = True
+        self._set_mouse_tracking(False)
+
+    def _close_copy_view(self) -> None:
+        """무테두리 복사 뷰를 닫고 마우스 캡처를 복원합니다."""
+        self._copy_view = None
+        self._select_mode = False
+        self._set_mouse_tracking(True)
+        self._set_note("복사 뷰 종료 (대시보드 복귀)", duration=2.0)
+
     def _copy_text(self, label: str, text: str) -> bool:
-        """지정 텍스트를 클립보드(OS CLI 또는 OSC 52)로 복사하고 하단 상태바에 결과를 알립니다."""
+        """지정 텍스트를 클립보드(OS CLI 우선, 미가용 시 OSC 52 + 무테두리 Copy View)로 복사합니다."""
         ok, channel = copy_to_clipboard(text)
-        if ok:
+        if ok and channel != "OSC52":
             line_cnt = text.count("\n") + 1
             char_cnt = len(text)
             detail = f"{line_cnt}줄, {char_cnt}자" if line_cnt > 1 else f"{char_cnt}자"
             self._set_note(f"복사 완료 [{channel}]: {label} ({detail})", duration=4.0)
             return True
+        if ok and channel == "OSC52":
+            # SSH·Terminator(libvte<0.78) 등 OSC 52 무시 터미널에서도 100% 복사 가능하도록 무테두리 Copy View 자동 오픈
+            self._open_copy_view(label, text, osc52_sent=True)
+            return True
+        if text:
+            self._open_copy_view(label, text, osc52_sent=False)
+            return True
         self._set_note(f"복사 실패: {channel}", duration=5.0)
         return False
 
-    def _copy_focused_panel(
+    def _extract_focused_copy_target(
         self,
         containers: Sequence[ContainerRecord],
         images: Sequence[ImageDisplayRow],
         bridges: Sequence[BridgeNetworkRecord],
-    ) -> None:
-        """현재 포커스된 패널([1]~[4])의 선택 항목 텍스트를 클립보드로 복사합니다."""
+    ) -> Optional[Tuple[str, str]]:
+        """현재 포커스된 모달 또는 패널([1]~[5])의 (제목, 순수 텍스트)를 반환합니다."""
+        if self._inspect_modal is not None:
+            return self._inspect_modal.title, self._inspect_modal.get_plain_text()
+        if self._log_modal is not None:
+            return self._log_modal.title_prefix, self._log_modal.get_plain_text()
         if self.focus_panel == 0:
             if self.active_tab == "containers":
                 if not containers:
-                    self._set_note("복사할 컨테이너 정보가 없습니다.")
-                    return
+                    return None
                 idx = min(self.sel_containers, len(containers) - 1)
                 rec = containers[idx]
-                self._copy_text(f"Container {rec.names}", format_container_copy_text(rec))
-                return
+                return f"Container {rec.names}", format_container_copy_text(rec)
             if not images:
-                self._set_note("복사할 이미지 정보가 없습니다.")
-                return
+                return None
             idx = min(self.sel_images, len(images) - 1)
             row = images[idx]
             lbl = (
@@ -7291,25 +7535,47 @@ class TuiApp:
                 if row.is_group_header or row.image is None
                 else f"Image {row.image.repository}:{row.image.tag}"
             )
-            self._copy_text(lbl, format_image_copy_text(row))
-            return
-
+            return lbl, format_image_copy_text(row)
         if self.focus_panel in (1, 2):
             if not bridges:
-                self._set_note("복사할 브릿지 네트워크 정보가 없습니다.")
-                return
+                return None
             idx = min(self.sel_bridge, len(bridges) - 1)
             net = bridges[idx]
-            self._copy_text(f"Network {net.name}", format_bridge_copy_text(net))
-            return
-
+            return f"Network {net.name}", format_bridge_copy_text(net)
         if self.focus_panel == 3:
             leaf = self._terminal_ws.get_active_leaf()
             if leaf is not None:
-                self._copy_text(
+                return (
                     f"Terminal [5.{leaf.pane_id}]",
                     leaf.pane.emulator.get_plain_text(include_scrollback=False),
                 )
+        return None
+
+    def _copy_focused_panel(
+        self,
+        containers: Sequence[ContainerRecord],
+        images: Sequence[ImageDisplayRow],
+        bridges: Sequence[BridgeNetworkRecord],
+    ) -> None:
+        """현재 포커스된 패널([1]~[5])의 선택 항목 텍스트를 클립보드로 복사합니다."""
+        target = self._extract_focused_copy_target(containers, images, bridges)
+        if target is None:
+            self._set_note("복사할 항목 정보가 없습니다.")
+            return
+        self._copy_text(target[0], target[1])
+
+    def _open_copy_view_for_focused_panel(
+        self,
+        containers: Sequence[ContainerRecord],
+        images: Sequence[ImageDisplayRow],
+        bridges: Sequence[BridgeNetworkRecord],
+    ) -> None:
+        """[F9] 현재 포커스된 패널([1]~[5]) 또는 팝업만의 순수 텍스트를 무테두리 COPY VIEW로 엽니다."""
+        target = self._extract_focused_copy_target(containers, images, bridges)
+        if target is None:
+            self._set_note("표시할 복사 대상이 없습니다.")
+            return
+        self._open_copy_view(target[0], target[1], osc52_sent=False)
 
     def _set_mouse_tracking(self, enabled: bool) -> None:
         """curses 마우스 이벤트 및 xterm Any-Event Mouse Tracking을 활성/비활성화합니다."""
@@ -7950,12 +8216,18 @@ class TuiApp:
             self._set_note(f"브릿지 네트워크 수정 완료: {form['name']}")
         self.store.trigger_refresh()
 
-    def _start_image_pull(self, full_ref: str) -> None:
+    def _start_image_pull(self, full_ref: str, existed_before: bool = False) -> None:
         def _on_pull_done(ok: bool) -> None:
             if ok:
                 self._set_note(f"이미지 다운로드 완료: {full_ref}")
             else:
-                self._set_note(f"이미지 다운로드 실패: {full_ref}", duration=6.0)
+                cleaned = False
+                if not existed_before:
+                    # Pull 실패 시 containerd에 남은 불완전 잔여 매니페스트(예: 11.5kB 더미) 자동 정리 시도
+                    rm_ok, _ = self._run_external_action(["docker", "image", "rm", full_ref])
+                    cleaned = rm_ok
+                suffix = " (잔여 불완전 데이터 자동 정리됨)" if cleaned else ""
+                self._set_note(f"이미지 다운로드 실패: {full_ref}{suffix}", duration=6.0)
             self.store.trigger_refresh()
 
         self._log_modal = CommandStreamModal(
@@ -8294,6 +8566,20 @@ class TuiApp:
                     )
                 else:
                     ds["preview"] = None
+        elif kind == "term_select":
+            lr = ds.get("rect")
+            if isinstance(lr, PanelRect) and lr.w > 2 and lr.h > 2:
+                inner_w = lr.w - 2
+                inner_h = lr.h - 2
+                col = max(0, min(inner_w - 1, mx - (lr.x + 1)))
+                row = max(0, min(inner_h - 1, my - (lr.y + 1)))
+                ds["end"] = (col, row)
+                if ds["end"] != ds.get("start"):
+                    ds["moved"] = True
+                    self._set_note(
+                        f"[터미널 텍스트 선택] 패인 [5.{ds.get('pane_id')}] 영역 한정 드래그 중 — 놓으면 복사",
+                        duration=2.0,
+                    )
 
     def _set_pointer_cached(self, shape: str) -> None:
         if shape != self._pointer_shape:
@@ -8427,9 +8713,40 @@ class TuiApp:
         return changed
 
     def _try_start_drag(self, mx: int, my: int, layout: DashboardLayout, is_pressed: bool) -> bool:
-        """경계선 또는 내부 터미널 타이틀바 클릭을 감지해 드래그/분할 버튼 동작을 시작합니다."""
+        """경계선·터미널 타이틀바 드래그 및 [5] 터미널 패인 내부 텍스트 드래그 선택을 시작합니다."""
         hit = self._detect_hit_target(mx, my, layout)
         if hit is None:
+            # [5] TERMINAL 패인 내부 좌클릭 드래그 -> 해당 패인 경계 한정 텍스트 선택 시작
+            tpane = layout.terminal_pane
+            if (
+                is_pressed
+                and not self._has_open_modal()
+                and not layout.too_small
+                and tpane is not None
+                and tpane.y <= my < tpane.y + tpane.h
+                and tpane.x <= mx < tpane.x + tpane.w
+            ):
+                self._terminal_ws.layout(tpane)
+                leaf = self._terminal_ws.find_leaf_at(mx, my)
+                if leaf is not None and leaf.last_rect is not None:
+                    lr = leaf.last_rect
+                    if lr.y < my < lr.y + lr.h - 1 and lr.x < mx < lr.x + lr.w - 1:
+                        self.focus_panel = 3
+                        self._terminal_ws.active_pane_id = leaf.pane_id
+                        col = max(0, min(lr.w - 3, mx - (lr.x + 1)))
+                        row = max(0, min(lr.h - 3, my - (lr.y + 1)))
+                        self._drag_state = {
+                            "kind": "term_select",
+                            "pane_id": leaf.pane_id,
+                            "rect": lr,
+                            "start": (col, row),
+                            "end": (col, row),
+                            "moved": False,
+                            "cur_x": mx,
+                            "cur_y": my,
+                        }
+                        self._clear_hover()
+                        return True
             return False
 
         kind = hit[0]
@@ -8519,6 +8836,25 @@ class TuiApp:
                 if self._terminal_ws.move_leaf(src_id, dst.pane_id, zone):
                     action_txt = "위치 교환(Swap)" if zone == "center" else f"{zone.upper()} 도킹 이동"
                     self._set_note(f"내부 터미널 #{src_id} -> {action_txt} 완료")
+        elif kind == "term_select":
+            pane_id = ds.get("pane_id")
+            moved = bool(ds.get("moved"))
+            start = ds.get("start")
+            end = ds.get("end")
+            self._drag_state = None
+            self._hover_target = None
+            self._hover_note = ""
+            self._pointer_shape = "default"
+            _set_pointer_shape("default")
+            if moved and isinstance(pane_id, int) and isinstance(start, tuple) and isinstance(end, tuple):
+                leaf = self._terminal_ws.find_leaf(pane_id)
+                if leaf is not None:
+                    selected_txt = leaf.pane.emulator.get_selected_text(
+                        int(start[0]), int(start[1]), int(end[0]), int(end[1])
+                    )
+                    if selected_txt.strip():
+                        self._copy_text(f"Terminal [5.{pane_id}] Selection", selected_txt)
+            return
         self._drag_state = None
         self._hover_target = None
         self._hover_note = ""
@@ -8607,7 +8943,7 @@ class TuiApp:
         if ds is None or layout.too_small:
             return
         kind = ds.get("kind")
-        if kind == "move_term":
+        if kind in ("move_term", "term_select"):
             return
         warn_attr = colors["action_warn"]
         cur_x = int(ds.get("cur_x", 0))
@@ -8986,8 +9322,8 @@ class TuiApp:
                                 ),
                             ),
                             ContextMenuItem(
-                                key="g",
-                                label="[G] Get (Pull Image)",
+                                key="p",
+                                label="[P] Pull Image",
                                 enabled=True,
                                 action=lambda s=snapshot: self._open_image_pull(s),
                             ),
@@ -9029,8 +9365,8 @@ class TuiApp:
                         )
                         items = [
                             ContextMenuItem(
-                                key="g",
-                                label="[G] Get (Pull Image)",
+                                key="p",
+                                label="[P] Pull Image",
                                 enabled=True,
                                 action=lambda s=snapshot: self._open_image_pull(s),
                             ),
@@ -9086,8 +9422,8 @@ class TuiApp:
                 title="IMAGES",
                 items=[
                     ContextMenuItem(
-                        key="g",
-                        label="[G] Get (Pull Image)",
+                        key="p",
+                        label="[P] Pull Image",
                         enabled=True,
                         action=lambda s=snapshot: self._open_image_pull(s),
                     )
@@ -9323,10 +9659,13 @@ class TuiApp:
             self._col_modal.handle_click(mx, my)
             return
 
+        if self._image_pull_modal is not None:
+            self._image_pull_modal.handle_click(mx, my)
+            return
+
         if (
             self._action_modal is not None
             or self._bridge_modal is not None
-            or self._image_pull_modal is not None
             or self._inspect_modal is not None
             or self._log_modal is not None
         ):
@@ -9426,7 +9765,14 @@ class TuiApp:
         if ch == -1 or ch == curses.KEY_RESIZE:
             return
 
-        # 마우스 텍스트 선택 모드([F9]): F9 또는 Esc 입력 시 즉시 마우스 제어 복귀
+        # 전체폭 무테두리 복사 뷰(COPY VIEW) 활성 중: 한글 단축키 포함 처리 후 종료 시 마우스 복원
+        if self._copy_view is not None:
+            cv_ch, _ = normalize_shortcut_key(ch, raw_char)
+            if cv_ch != -1 and not self._copy_view.handle_key(cv_ch):
+                self._close_copy_view()
+            return
+
+        # 마우스 텍스트 선택 모드([F9] 레거시 가드): F9 또는 Esc 입력 시 즉시 마우스 제어 복귀
         if self._select_mode:
             if ch in (curses.KEY_F9, 27):
                 self._toggle_select_mode(False)
@@ -9501,7 +9847,7 @@ class TuiApp:
             if not keep_open:
                 self._image_pull_modal = None
                 if pull_res is not None:
-                    full_ref, dup_img = pull_res
+                    full_ref, tag, dup_img = pull_res
                     if dup_img is not None:
                         self._action_modal = ConfirmActionModal(
                             title="IMAGE ALREADY EXISTS",
@@ -9515,10 +9861,27 @@ class TuiApp:
                             confirm_label="재다운로드",
                             cancel_label="취소",
                             danger=False,
-                            on_confirm=lambda r=full_ref: self._start_image_pull(r),
+                            on_confirm=lambda r=full_ref: self._start_image_pull(r, existed_before=True),
+                        )
+                    elif is_suspicious_sha256_tag(tag):
+                        self._action_modal = ConfirmActionModal(
+                            title="OCI METADATA TAG WARNING",
+                            lines=[
+                                f"요청 이미지 : {full_ref}",
+                                "",
+                                "입력한 ':sha256-...' 태그는 실행용 컨테이너 이미지가 아닌",
+                                "OCI 서명/SBOM 메타데이터 아티팩트일 가능성이 높습니다.",
+                                "(다이제스트로 받으려면 ':sha256-...' 대신 '@sha256:...' 형식을 사용하세요.)",
+                                "",
+                                "그래도 이 참조로 docker pull을 진행하시겠습니까?",
+                            ],
+                            confirm_label="계속 다운로드",
+                            cancel_label="취소",
+                            danger=True,
+                            on_confirm=lambda r=full_ref: self._start_image_pull(r, existed_before=False),
                         )
                     else:
-                        self._start_image_pull(full_ref)
+                        self._start_image_pull(full_ref, existed_before=False)
             return
 
         if self._bridge_modal is not None:
@@ -9673,7 +10036,7 @@ class TuiApp:
                     self._set_note(f"내부 터미널 [5.{new_id}] 포커스 이동", duration=2.0)
                 return
             if ch == curses.KEY_F9:
-                self._toggle_select_mode(True)
+                self._open_copy_view_for_focused_panel(containers, images, bridges)
                 return
             nav_dir = _terminal_nav_direction_from_key(ch)
             if nav_dir is not None:
@@ -9692,7 +10055,7 @@ class TuiApp:
             self._copy_focused_panel(containers, images, bridges)
             return
         if ch == curses.KEY_F9:
-            self._toggle_select_mode(True)
+            self._open_copy_view_for_focused_panel(containers, images, bridges)
             return
         if ch in (ord("w"), ord("W")):
             self._resize_mode = True
@@ -9750,7 +10113,15 @@ class TuiApp:
                     self.collapsed_image_repos.add(row.group_repo)
                 return
 
-        if ch in (ord("p"), ord("P"), ord(" ")):
+        if ch in (ord("p"), ord("P")):
+            if self.focus_panel == 0 and self.active_tab == "images":
+                self._open_image_pull(snapshot)
+                return
+            paused = not self.store.is_paused()
+            self.store.set_paused(paused)
+            self._set_note("모니터링 일시정지" if paused else "모니터링 재개")
+            return
+        if ch == ord(" "):
             paused = not self.store.is_paused()
             self.store.set_paused(paused)
             self._set_note("모니터링 일시정지" if paused else "모니터링 재개")
@@ -9838,7 +10209,7 @@ class TuiApp:
                         self._last_max_h_top, self.h_offset_containers + 6
                     )
             else:
-                if ch in (ord("g"), ord("G")):
+                if ch in (ord("p"), ord("P")):
                     self._open_image_pull(snapshot)
                     return
                 if ch in (ord("d"), ord("D")):
@@ -10015,151 +10386,172 @@ class TuiApp:
                             self._set_note("패인 폭 회복으로 내부 터미널 자동 복원")
                         self._was_terminal_auto_hidden = False
 
-                    stdscr.erase()
-
-                    renderer.render_header(
-                        stdscr,
-                        layout.header,
-                        snapshot,
-                        self.store.get_interval(),
-                        self.store.is_paused(),
-                    )
-
-                    if layout.too_small:
-                        msg = f"터미널 크기가 너무 작습니다 (최소 {LayoutEngine.MIN_WIDTH}x{LayoutEngine.MIN_HEIGHT}, 현재 {max_x}x{max_y})"
-                        safe_addstr(stdscr, max(1, max_y // 2), 1, msg, colors["status_other"])
+                    if self._copy_view is not None:
+                        self._copy_view.render(stdscr, colors)
+                        stdscr.refresh()
+                        last_render_ts = time.monotonic()
                     else:
-                        cols = self.col_mgr.get_visible_columns(self.active_tab)
-                        skey, sasc = self.sort_state[self.active_tab]
-                        if self.active_tab == "containers":
-                            self.scroll_containers, self._last_max_h_top = renderer.render_top_panel(
-                                stdscr,
-                                layout.top_panel,
-                                snapshot,
-                                "containers",
-                                self.focus_panel == 0,
-                                cols,
-                                containers,
-                                self.sel_containers,
-                                self.scroll_containers,
-                                self.h_offset_containers,
-                                skey,
-                                sasc,
-                            )
+                        stdscr.erase()
+
+                        renderer.render_header(
+                            stdscr,
+                            layout.header,
+                            snapshot,
+                            self.store.get_interval(),
+                            self.store.is_paused(),
+                        )
+
+                        if layout.too_small:
+                            msg = f"터미널 크기가 너무 작습니다 (최소 {LayoutEngine.MIN_WIDTH}x{LayoutEngine.MIN_HEIGHT}, 현재 {max_x}x{max_y})"
+                            safe_addstr(stdscr, max(1, max_y // 2), 1, msg, colors["status_other"])
                         else:
-                            self.scroll_images, self._last_max_h_top = renderer.render_top_panel(
+                            cols = self.col_mgr.get_visible_columns(self.active_tab)
+                            skey, sasc = self.sort_state[self.active_tab]
+                            if self.active_tab == "containers":
+                                self.scroll_containers, self._last_max_h_top = renderer.render_top_panel(
+                                    stdscr,
+                                    layout.top_panel,
+                                    snapshot,
+                                    "containers",
+                                    self.focus_panel == 0,
+                                    cols,
+                                    containers,
+                                    self.sel_containers,
+                                    self.scroll_containers,
+                                    self.h_offset_containers,
+                                    skey,
+                                    sasc,
+                                )
+                            else:
+                                self.scroll_images, self._last_max_h_top = renderer.render_top_panel(
+                                    stdscr,
+                                    layout.top_panel,
+                                    snapshot,
+                                    "images",
+                                    self.focus_panel == 0,
+                                    cols,
+                                    images,
+                                    self.sel_images,
+                                    self.scroll_images,
+                                    self.h_offset_images,
+                                    skey,
+                                    sasc,
+                                )
+
+                            b_cols = self.col_mgr.get_visible_columns("bridges")
+                            b_skey, b_sasc = self.sort_state["bridges"]
+                            self.scroll_bridge, self._last_max_h_bridge = renderer.render_bridge_list(
                                 stdscr,
-                                layout.top_panel,
-                                snapshot,
-                                "images",
-                                self.focus_panel == 0,
-                                cols,
-                                images,
-                                self.sel_images,
-                                self.scroll_images,
-                                self.h_offset_images,
-                                skey,
-                                sasc,
+                                layout.bridge_list,
+                                b_cols,
+                                bridges,
+                                self.focus_panel == 1,
+                                self.sel_bridge,
+                                self.scroll_bridge,
+                                self.h_offset_bridge,
+                                b_skey,
+                                b_sasc,
                             )
 
-                        b_cols = self.col_mgr.get_visible_columns("bridges")
-                        b_skey, b_sasc = self.sort_state["bridges"]
-                        self.scroll_bridge, self._last_max_h_bridge = renderer.render_bridge_list(
-                            stdscr,
-                            layout.bridge_list,
-                            b_cols,
-                            bridges,
-                            self.focus_panel == 1,
-                            self.sel_bridge,
-                            self.scroll_bridge,
-                            self.h_offset_bridge,
-                            b_skey,
-                            b_sasc,
-                        )
-
-                        sel_net = (
-                            bridges[self.sel_bridge]
-                            if bridges and 0 <= self.sel_bridge < len(bridges)
-                            else None
-                        )
-                        self.detail_scroll = renderer.render_bridge_detail(
-                            stdscr,
-                            layout.bridge_detail,
-                            sel_net,
-                            self.focus_panel == 2,
-                            self.detail_scroll,
-                        )
-
-                        if layout.terminal_pane is not None:
-                            is_move_term = bool(
-                                self._drag_state and self._drag_state.get("kind") == "move_term"
-                            )
-                            drag_preview = (
-                                self._drag_state.get("preview")
-                                if is_move_term and self._drag_state is not None
+                            sel_net = (
+                                bridges[self.sel_bridge]
+                                if bridges and 0 <= self.sel_bridge < len(bridges)
                                 else None
                             )
-                            drag_source_id = (
-                                self._drag_state.get("src_id")
-                                if is_move_term and self._drag_state is not None
-                                else None
-                            )
-                            self._terminal_ws.render(
+                            self.detail_scroll = renderer.render_bridge_detail(
                                 stdscr,
-                                layout.terminal_pane,
-                                self.focus_panel == 3,
-                                colors,
-                                drag_preview=drag_preview,
-                                drag_source_id=drag_source_id if isinstance(drag_source_id, int) else None,
-                                hover_target=self._hover_target if self._drag_state is None else None,
+                                layout.bridge_detail,
+                                sel_net,
+                                self.focus_panel == 2,
+                                self.detail_scroll,
                             )
 
-                        if self._drag_state is not None:
-                            self._render_drag_overlay(stdscr, layout, colors)
-                        elif self._hover_target is not None:
-                            self._render_hover_overlay(stdscr, layout, colors)
+                            if layout.terminal_pane is not None:
+                                is_move_term = bool(
+                                    self._drag_state and self._drag_state.get("kind") == "move_term"
+                                )
+                                drag_preview = (
+                                    self._drag_state.get("preview")
+                                    if is_move_term and self._drag_state is not None
+                                    else None
+                                )
+                                drag_source_id = (
+                                    self._drag_state.get("src_id")
+                                    if is_move_term and self._drag_state is not None
+                                    else None
+                                )
+                                term_selection: Optional[Tuple[int, Tuple[int, int], Tuple[int, int]]] = None
+                                if (
+                                    self._drag_state is not None
+                                    and self._drag_state.get("kind") == "term_select"
+                                    and self._drag_state.get("moved")
+                                ):
+                                    sp_id = self._drag_state.get("pane_id")
+                                    st_pt = self._drag_state.get("start")
+                                    en_pt = self._drag_state.get("end")
+                                    if (
+                                        isinstance(sp_id, int)
+                                        and isinstance(st_pt, tuple)
+                                        and isinstance(en_pt, tuple)
+                                    ):
+                                        term_selection = (sp_id, st_pt, en_pt)
+                                self._terminal_ws.render(
+                                    stdscr,
+                                    layout.terminal_pane,
+                                    self.focus_panel == 3,
+                                    colors,
+                                    drag_preview=drag_preview,
+                                    drag_source_id=drag_source_id if isinstance(drag_source_id, int) else None,
+                                    hover_target=self._hover_target if self._drag_state is None else None,
+                                    selection=term_selection,
+                                )
 
-                    note = (
-                        self._status_note
-                        if time.monotonic() < self._status_note_until
-                        else self._hover_note
-                    )
-                    renderer.render_footer(
-                        stdscr,
-                        layout.footer,
-                        status_note=note,
-                        resize_mode=self._resize_mode,
-                        select_mode=self._select_mode,
-                        terminal_focused=(self.focus_panel == 3 and layout.terminal_pane is not None),
-                        terminal_eligible=layout.terminal_eligible,
-                        terminal_open=self._terminal_open,
-                        terminal_auto_hidden=layout.terminal_auto_hidden,
-                    )
+                            if self._drag_state is not None:
+                                self._render_drag_overlay(stdscr, layout, colors)
+                            elif self._hover_target is not None:
+                                self._render_hover_overlay(stdscr, layout, colors)
 
-                    modal_area_w = (
-                        layout.top_panel.w if layout.terminal_pane is not None else None
-                    )
-                    if self._sudo_modal is not None:
-                        self._sudo_modal.render(stdscr, colors, area_w=modal_area_w)
-                    elif self._log_modal is not None:
-                        self._log_modal.render(stdscr, colors, area_w=modal_area_w)
-                    elif self._action_modal is not None:
-                        self._action_modal.render(stdscr, colors, area_w=modal_area_w)
-                    elif self._image_pull_modal is not None:
-                        self._image_pull_modal.render(stdscr, colors, area_w=modal_area_w)
-                    elif self._bridge_modal is not None:
-                        self._bridge_modal.render(stdscr, colors, area_w=modal_area_w)
-                    elif self._settings_modal is not None:
-                        self._settings_modal.render(stdscr, colors, area_w=modal_area_w)
-                    elif self._inspect_modal is not None:
-                        self._inspect_modal.render(stdscr, colors, area_w=modal_area_w)
-                    elif self._col_modal is not None:
-                        self._col_modal.render(stdscr, colors, area_w=modal_area_w)
-                    elif self._context_menu is not None:
-                        self._context_menu.render(stdscr, colors, area_w=modal_area_w)
+                        note = (
+                            self._status_note
+                            if time.monotonic() < self._status_note_until
+                            else self._hover_note
+                        )
+                        renderer.render_footer(
+                            stdscr,
+                            layout.footer,
+                            status_note=note,
+                            resize_mode=self._resize_mode,
+                            select_mode=self._select_mode,
+                            terminal_focused=(self.focus_panel == 3 and layout.terminal_pane is not None),
+                            terminal_eligible=layout.terminal_eligible,
+                            terminal_open=self._terminal_open,
+                            terminal_auto_hidden=layout.terminal_auto_hidden,
+                        )
 
-                    stdscr.refresh()
-                    last_render_ts = time.monotonic()
+                        modal_area_w = (
+                            layout.top_panel.w if layout.terminal_pane is not None else None
+                        )
+                        if self._sudo_modal is not None:
+                            self._sudo_modal.render(stdscr, colors, area_w=modal_area_w)
+                        elif self._log_modal is not None:
+                            self._log_modal.render(stdscr, colors, area_w=modal_area_w)
+                        elif self._action_modal is not None:
+                            self._action_modal.render(stdscr, colors, area_w=modal_area_w)
+                        elif self._image_pull_modal is not None:
+                            self._image_pull_modal.render(stdscr, colors, area_w=modal_area_w)
+                        elif self._bridge_modal is not None:
+                            self._bridge_modal.render(stdscr, colors, area_w=modal_area_w)
+                        elif self._settings_modal is not None:
+                            self._settings_modal.render(stdscr, colors, area_w=modal_area_w)
+                        elif self._inspect_modal is not None:
+                            self._inspect_modal.render(stdscr, colors, area_w=modal_area_w)
+                        elif self._col_modal is not None:
+                            self._col_modal.render(stdscr, colors, area_w=modal_area_w)
+                        elif self._context_menu is not None:
+                            self._context_menu.render(stdscr, colors, area_w=modal_area_w)
+
+                        stdscr.refresh()
+                        last_render_ts = time.monotonic()
 
                 skip_redraw = False
                 is_term_active = self.focus_panel == 3 and layout.terminal_pane is not None
@@ -10348,12 +10740,12 @@ TUI 단축키:
   Shift+↑ / Shift+↓        [1]~[4] 상/하 패널 높이 조절 (config.json 자동 저장)
   Shift+← / Shift+→        [3],[4] 하단 브릿지/상세 패널 넓이 조절
   Ctrl+← / Ctrl+→          [1]~[4] 전체 좌/우 분할에서 왼쪽 대시보드 공간 넓이 조절
-  마우스 드래그             패널/터미널 경계선 드래그 리사이즈 · 내부 터미널 타이틀 드래그 5영역 도킹(Swap/상하좌우 분할)
+  마우스 드래그             패널/터미널 경계선 드래그 리사이즈 · 내부 터미널 타이틀 드래그 5영역 도킹 · [5] 터미널 내부 패인 한정 텍스트 드래그 복사
   w                        리사이즈 모드 토글 (일반 방향키 ↑/↓/←/→ 로 높이·넓이·터미널 비율 조절)
   [ / ]                    긴 컬럼 텍스트 가로 스크롤 ([1], [2], [3] 공통)
   Enter                    선택 항목 전체 필드 Inspect 상세 팝업 열기 ([1], [2] 그룹 포함, [3], [4] 공통)
-  y / Y (한글 ㅛ)          현재 선택 항목·상세 패널·팝업(Inspect/Issues/Logs) 텍스트 클립보드 복사 (OS 클립보드 + SSH OSC 52)
-  F9                       마우스 텍스트 선택 모드 토글 (마우스 캡처 일시 해제 → 드래그 자유 복사, F9/Esc 복귀)
+  y / Y (한글 ㅛ)          현재 선택 항목·상세 패널·팝업(Inspect/Issues/Logs) 텍스트 복사 (OS 클립보드 + SSH 무테두리 COPY VIEW)
+  F9                       현재 포커스 패널([1]~[5]) 전용 무테두리 COPY VIEW 열기 (마우스 드래그 자유 복사, F9/Esc 복귀)
   F2 또는 c                htop 스타일 컬럼 표시/순서 설정 모달 열기 (마우스 좌/우클릭 지원)
   F3 또는 o                프로그램 전체 설정 모달 열기 (휠 줄 수·갱신 주기·필터·분할 비율·터미널 임계값 저장)
   F4 / Ctrl+]              우측 내부 터미널([5]) 열기·숨김 토글(exit 시 즉시 닫기) / 터미널 포커스 탈출
@@ -10361,10 +10753,10 @@ TUI 단축키:
   Shift+Alt+↑↓←→ / F8      다중 분할 내부 터미널 방향 이동(Shift+Alt+방향키) 및 순환 이동(F8)
   [1] S/s, R/r, D/d, X/x, L/l
                            컨테이너 Start(down 재기동 포함) / Restart / Down / Stop / ANSI 컬러 실시간 로그
-  [2] G/g, D/d, t, Space   이미지 Get(Pull·중복검증) / 미사용 Delete / 트리·플랫 전환 / 그룹 접기·펼치기
+  [2] P/p, D/d, t, Space   이미지 Pull(중복·오입력 검증) / 미사용 Delete / 트리·플랫 전환 / 그룹 접기·펼치기
   [3] N/n, E/e, D/d        브릿지 네트워크 Create / Modify / Delete (IPv4/Subnet/중첩 검증)
   + / -                    실시간 갱신 주기 증가 / 감소
-  p 또는 Space             모니터링 일시정지 / 재개 ([2] 그룹 헤더에서는 Space가 접기/펼치기)
+  Space (또는 [1/3/4] p)   모니터링 일시정지 / 재개 ([2] 그룹 헤더에서는 Space가 접기/펼치기)
   F5 (또는 [2]~[4] r)      즉시 새로고침
   q                        종료 확인 팝업 열기 (y/Enter 종료, n/Esc 취소)
 
