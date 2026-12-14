@@ -28,6 +28,7 @@ except ImportError:
 import getpass
 import ipaddress
 import json
+import locale
 import os
 from pathlib import Path
 import platform
@@ -53,7 +54,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.14.1"
+SCRIPT_FILE_VERSION = "2026.12.14.2"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -3915,9 +3916,15 @@ class PanelRenderer:
 class InspectModal:
     """선택된 컨테이너/이미지/브릿지의 전체 필드를 줄바꿈 팝업으로 표시합니다."""
 
-    def __init__(self, title: str, fields: List[Tuple[str, str]]) -> None:
+    def __init__(
+        self,
+        title: str,
+        fields: List[Tuple[str, str]],
+        on_open_url: Optional[Callable[[], None]] = None,
+    ) -> None:
         self.title = title
         self.fields = fields
+        self.on_open_url = on_open_url
         self.scroll_y = 0
         self._last_max_scroll = 0
 
@@ -3963,7 +3970,11 @@ class InspectModal:
             attr = colors["col_header"] if is_lbl else colors["normal"]
             safe_addstr(stdscr, my + 1 + i, mx + 1, pad_display(text, inner_w), attr)
 
-        footer_text = " [↑/↓/PgUp/PgDn] Scroll   [Esc/Enter/q] Close "
+        footer_text = (
+            " [↑/↓/PgUp/PgDn] Scroll   [o] Open Browser   [Esc/Enter/q] Close "
+            if self.on_open_url is not None
+            else " [↑/↓/PgUp/PgDn] Scroll   [Esc/Enter/q] Close "
+        )
         safe_addstr(
             stdscr,
             my + mh - 2,
@@ -3975,6 +3986,9 @@ class InspectModal:
     def handle_key(self, ch: int) -> bool:
         if ch in (27, ord("q"), ord("Q"), 10, 13, curses.KEY_ENTER):
             return False
+        if ch in (ord("o"), ord("O")) and self.on_open_url is not None:
+            self.on_open_url()
+            return True
         if ch in (curses.KEY_UP, ord("k")):
             self.scroll_y = max(0, self.scroll_y - 1)
         elif ch in (curses.KEY_DOWN, ord("j")):
@@ -5404,8 +5418,12 @@ def _approx_256_color_key(idx: int) -> Tuple[str, bool]:
     return "ansi_white", gray >= 175
 
 
-def _curses_key_to_pty_bytes(ch: int, app_cursor_keys: bool = False) -> Optional[bytes]:
-    """curses 키 코드를 VT100/xterm PTY 입력 바이트로 변환합니다."""
+def _curses_key_to_pty_bytes(
+    ch: int, app_cursor_keys: bool = False, raw_char: str = ""
+) -> Optional[bytes]:
+    """curses 키 코드 및 UTF-8 문자를 VT100/xterm PTY 입력 바이트로 변환합니다."""
+    if raw_char and ord(raw_char[0]) >= 128:
+        return raw_char.encode("utf-8")
     prefix = b"\x1bO" if app_cursor_keys else b"\x1b["
     special: Dict[int, bytes] = {
         curses.KEY_UP: prefix + b"A",
@@ -6109,10 +6127,12 @@ class EmbeddedTerminalPane:
             except Exception:
                 pass
 
-    def send_key(self, ch: int) -> None:
+    def send_key(self, ch: int, raw_char: str = "") -> None:
         if not self.is_alive:
             return
-        data = _curses_key_to_pty_bytes(ch, app_cursor_keys=self.emulator.app_cursor_keys)
+        data = _curses_key_to_pty_bytes(
+            ch, app_cursor_keys=self.emulator.app_cursor_keys, raw_char=raw_char
+        )
         if data is None or self._master_fd is None:
             return
         self.emulator.scroll_offset = 0
@@ -6814,6 +6834,86 @@ def _is_ctrl_right(ch: int) -> bool:
     return _keyname_str(ch) in ("kRIT5", "kRIT6")
 
 
+_KOREAN_2SET_TO_ASCII: Dict[str, str] = {
+    # 한글 2벌식 호환 자모 (Compatibility Jamo U+3131~U+3163)
+    "ㅂ": "q", "ㅃ": "Q",
+    "ㅈ": "w", "ㅉ": "W",
+    "ㄷ": "e", "ㄸ": "E",
+    "ㄱ": "r", "ㄲ": "R",
+    "ㅅ": "t", "ㅆ": "T",
+    "ㅁ": "a",
+    "ㄴ": "s",
+    "ㅇ": "d",
+    "ㄹ": "f",
+    "ㅎ": "g",
+    "ㅋ": "z",
+    "ㅌ": "x",
+    "ㅊ": "c",
+    "ㅍ": "v",
+    "ㅛ": "y",
+    "ㅕ": "u",
+    "ㅑ": "i",
+    "ㅐ": "o", "ㅒ": "O",
+    "ㅔ": "p", "ㅖ": "P",
+    "ㅗ": "h",
+    "ㅓ": "j",
+    "ㅏ": "k",
+    "ㅣ": "l",
+    "ㅠ": "b",
+    "ㅜ": "n",
+    "ㅡ": "m",
+    # 한글 조합용 초성/중성 자모 (Hangul Jamo U+1100~U+1175, macOS NFD 등 대응)
+    "\u1100": "r", "\u1101": "R", "\u1102": "s", "\u1103": "e", "\u1104": "E",
+    "\u1105": "f", "\u1106": "a", "\u1107": "q", "\u1108": "Q", "\u1109": "t",
+    "\u110a": "T", "\u110b": "d", "\u110c": "w", "\u110d": "W", "\u110e": "c",
+    "\u110f": "z", "\u1110": "x", "\u1111": "v", "\u1112": "g",
+    "\u1161": "k", "\u1162": "o", "\u1163": "i", "\u1164": "O", "\u1165": "j",
+    "\u1166": "p", "\u1167": "u", "\u1168": "P", "\u1169": "h", "\u116d": "y",
+    "\u116e": "n", "\u1172": "b", "\u1173": "m", "\u1175": "l",
+}
+
+
+def normalize_shortcut_key(ch: int, raw_char: str = "") -> Tuple[int, Optional[str]]:
+    """한글 2벌식 자모 및 전각 영숫자/기호를 대응 영문 단축키 코드로 정규화합니다.
+
+    완성형 한글 음절(예: '요', '가')은 의도치 않은 연쇄 실행을 막기 위해 차단하고 안내 문구를 반환합니다.
+    """
+    char = raw_char
+    if not char and ch >= 0x1100:
+        try:
+            char = chr(ch)
+        except (ValueError, OverflowError):
+            char = ""
+    if not char or len(char) != 1:
+        return ch, None
+    cp = ord(char)
+    if cp < 128:
+        return ch, None
+    mapped = _KOREAN_2SET_TO_ASCII.get(char)
+    if mapped is not None:
+        return ord(mapped), None
+    if 0xFF01 <= cp <= 0xFF5E:
+        return cp - 0xFEE0, None
+    if cp == 0x3000:
+        return ord(" "), None
+    if 0xAC00 <= cp <= 0xD7A3:
+        return -1, f"한글 조합 입력('{char}')은 단축키로 실행되지 않습니다 (단일 자모 또는 한/영 전환 권장)"
+    return ch, None
+
+
+def _read_curses_key(stdscr: Any) -> Tuple[int, str]:
+    """curses get_wch()로 키 코드(int) 및 UTF-8 문자(str)를 함께 읽습니다 (타임아웃 시 -1, '')."""
+    try:
+        wch = stdscr.get_wch()
+    except curses.error:
+        return -1, ""
+    if isinstance(wch, int):
+        return wch, ""
+    if isinstance(wch, str) and wch:
+        return ord(wch[0]), wch
+    return -1, ""
+
+
 def _terminal_nav_direction_from_key(ch: int) -> Optional[str]:
     """Shift+Alt+방향키(수정자 4, 대표), Ctrl+Alt+방향키(수정자 7), Alt+방향키(수정자 3)를 내부 터미널 이동 방향으로 변환합니다."""
     kn = _keyname_str(ch)
@@ -7165,6 +7265,32 @@ class TuiApp:
         ok, msg = self._run_external_action(cmd, cwd=cwd, needs_sudo=needs_sudo)
         on_done(ok, msg)
 
+    @staticmethod
+    def _resolve_browser_opener() -> Optional[str]:
+        """현재 환경에서 그래픽 브라우저 실행기(open/xdg-open)를 사용할 수 있으면 경로를 반환합니다."""
+        is_macos = sys.platform == "darwin"
+        has_gui = is_macos or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+        if not has_gui:
+            return None
+        return shutil.which("open") if is_macos else (shutil.which("xdg-open") or shutil.which("open"))
+
+    def _launch_browser_url(self, url: str, note_prefix: str) -> bool:
+        """가용한 그래픽 브라우저 실행기로 외부 URL을 엽니다."""
+        opener = self._resolve_browser_opener()
+        if not opener:
+            return False
+        try:
+            subprocess.Popen(
+                [opener, url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._set_note(f"{note_prefix}: {url}", duration=5.0)
+            return True
+        except Exception:
+            return False
+
     def _open_external_url(
         self,
         url: str,
@@ -7172,36 +7298,29 @@ class TuiApp:
         url_label: str,
         note_prefix: str,
         extra_fields: Optional[Sequence[Tuple[str, str]]] = None,
+        always_modal: bool = False,
     ) -> None:
-        """외부 웹 URL을 기본 브라우저로 열거나 SSH/헤드리스 환경에서 모달로 안내합니다."""
-        is_macos = sys.platform == "darwin"
-        has_gui = is_macos or bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
-        opener = (
-            shutil.which("open") if is_macos else (shutil.which("xdg-open") or shutil.which("open"))
-        )
-        if has_gui and opener:
-            try:
-                subprocess.Popen(
-                    [opener, url],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                self._set_note(f"{note_prefix}: {url}", duration=5.0)
-                return
-            except Exception:
-                pass
-        # SSH/헤드리스 환경에서는 URL, 추가 안내, 기본 안내 순으로 팝업 제공
+        """외부 웹 URL을 기본 브라우저로 열거나 통합/폴백 안내 모달을 표시합니다."""
+        if not always_modal and self._launch_browser_url(url, note_prefix):
+            return
+        has_browser = self._resolve_browser_opener() is not None
         fields: List[Tuple[str, str]] = [(url_label, url)]
         if extra_fields:
             fields.extend(extra_fields)
-        fields.append(
-            (
-                "안내",
-                "현재 환경에서 그래픽 브라우저를 직접 열 수 없어 링크를 표시합니다.\n터미널에서 위 URL을 클릭하거나 복사하여 브라우저에서 열어주세요.",
+        if has_browser:
+            guide_note = (
+                "터미널에서 위 URL을 클릭·복사하거나 [o] 키를 눌러 기본 브라우저에서 바로 열 수 있습니다.\n"
+                "(환경 요약 정보를 먼저 복사한 뒤 브라우저에 붙여넣어 작성해 주세요.)"
             )
-        )
-        self._inspect_modal = InspectModal(modal_title, fields)
+            open_cb: Optional[Callable[[], None]] = lambda u=url, p=note_prefix: self._launch_browser_url(u, p)
+        else:
+            guide_note = (
+                "현재 환경에서 그래픽 브라우저를 직접 열 수 없어 링크를 표시합니다.\n"
+                "터미널에서 위 URL을 클릭하거나 복사하여 브라우저에서 열어주세요."
+            )
+            open_cb = None
+        fields.append(("안내", guide_note))
+        self._inspect_modal = InspectModal(modal_title, fields, on_open_url=open_cb)
 
     def _current_docker_mode_label(self) -> str:
         """현재 감지된 Docker 실행 모드(Rootful/Rootless) 라벨을 안전하게 조회합니다."""
@@ -7230,7 +7349,7 @@ class TuiApp:
         )
 
     def _open_issues_url(self) -> None:
-        """최상단 Issues 링크 클릭 시 GitHub Issues URL을 열거나 작성 안내 팝업을 표시합니다."""
+        """최상단 Issues 링크 클릭 시 모든 환경(GUI/SSH)에서 작성 안내 팝업을 통합 표시합니다."""
         self._open_external_url(
             ISSUES_URL,
             "DOCKMON ISSUES & FEEDBACK",
@@ -7242,6 +7361,7 @@ class TuiApp:
                     build_issue_report_guide(self._current_docker_mode_label()),
                 )
             ],
+            always_modal=True,
         )
 
     def _open_log_modal(self, containers: Sequence[ContainerRecord]) -> None:
@@ -8773,9 +8893,31 @@ class TuiApp:
         images: Sequence[ImageDisplayRow],
         bridges: Sequence[BridgeNetworkRecord],
         layout: Optional[DashboardLayout] = None,
+        raw_char: str = "",
     ) -> None:
         if ch == -1 or ch == curses.KEY_RESIZE:
             return
+
+        # 텍스트 입력 모달(비밀번호/이미지명/브릿지 폼)과 [5] 내부 터미널 입력을 제외한
+        # 모든 단축키 컨텍스트에서 한글 2벌식 자모·전각 문자를 대응 영문 단축키로 자동 정규화
+        term_visible = layout is not None and layout.terminal_pane is not None
+        is_text_input_modal = self._sudo_modal is not None or (
+            self._context_menu is None
+            and self._log_modal is None
+            and self._action_modal is None
+            and (self._image_pull_modal is not None or self._bridge_modal is not None)
+        )
+        is_term_focus = (
+            not self._has_open_modal()
+            and not self._resize_mode
+            and self.focus_panel == 3
+            and term_visible
+        )
+        if not is_text_input_modal and not is_term_focus:
+            ch, ime_note = normalize_shortcut_key(ch, raw_char)
+            if ime_note:
+                self._set_note(ime_note, duration=3.0)
+                return
 
         # 모달 키 라우팅 (우선순위: Sudo -> ContextMenu -> Log/Stream -> Action/Quit -> ImagePull -> BridgeForm -> Settings -> Inspect -> ColumnConfig)
         if self._sudo_modal is not None:
@@ -9002,7 +9144,7 @@ class TuiApp:
                 return
             active_leaf = self._terminal_ws.get_active_leaf()
             if active_leaf is not None:
-                active_leaf.pane.send_key(ch)
+                active_leaf.pane.send_key(ch, raw_char=raw_char)
             return
 
         # 글로벌 단축키
@@ -9498,7 +9640,7 @@ class TuiApp:
                 is_term_active = self.focus_panel == 3 and layout.terminal_pane is not None
                 stdscr.timeout(40 if is_term_active else 150)
                 try:
-                    ch = stdscr.getch()
+                    ch, raw_char = _read_curses_key(stdscr)
                 except KeyboardInterrupt:
                     break
 
@@ -9508,11 +9650,11 @@ class TuiApp:
                         _, mx, my, _, bstate = curses.getmouse()
                         events: List[Tuple[int, int, int]] = [(mx, my, bstate)]
                         if _is_pure_mouse_motion(bstate):
-                            # 연속된 마우스 이동 이벤트 Coalescing (클릭/릴리즈/키는 손실 없이 보존)
+                            # 연속된 마우스 이동 이벤트 Coalescing (클릭/릴리즈/키·UTF-8 문자는 손실 없이 보존)
                             stdscr.nodelay(True)
                             try:
                                 for _ in range(64):
-                                    nxt = stdscr.getch()
+                                    nxt, nxt_raw = _read_curses_key(stdscr)
                                     if nxt == -1:
                                         break
                                     if nxt == key_mouse:
@@ -9526,7 +9668,10 @@ class TuiApp:
                                         events.append((nmx, nmy, nbstate))
                                         break
                                     try:
-                                        curses.ungetch(nxt)
+                                        if nxt_raw and hasattr(curses, "unget_wch"):
+                                            curses.unget_wch(nxt_raw)
+                                        else:
+                                            curses.ungetch(nxt)
                                     except curses.error:
                                         pass
                                     break
@@ -9553,7 +9698,9 @@ class TuiApp:
                     if esc_nav is not None:
                         self._handle_terminal_nav(esc_nav, layout)
                         continue
-                self._handle_key(ch, snapshot, containers, images, bridges, layout=layout)
+                self._handle_key(
+                    ch, snapshot, containers, images, bridges, layout=layout, raw_char=raw_char
+                )
         finally:
             _set_pointer_shape("default")
             try:
@@ -9821,6 +9968,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     signal.signal(signal.SIGTERM, _tui_sig_handler)
 
     os.environ.setdefault("ESCDELAY", "25")
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
     app = TuiApp(store=store, col_mgr=col_mgr)
     try:
         return curses.wrapper(app.run)
