@@ -42,6 +42,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -55,7 +56,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.14.7"
+SCRIPT_FILE_VERSION = "2026.12.14.8"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -84,6 +85,15 @@ MIN_TERMINAL_SAFE_COLS = 90
 MAX_TERMINAL_MIN_COLS = 300
 DEFAULT_TERMINAL_MIN_COLS = 140
 DEFAULT_SPLIT_RATIO_TERMINAL = 0.56
+DEFAULT_CLIPBOARD_BRIDGE_PORT = 24891
+CLIPBOARD_BRIDGE_MAGIC = b"DOCKMON1"
+CLIPBOARD_BRIDGE_MAX_BYTES = 2 * 1024 * 1024
+
+
+def resolve_clipboard_bridge_socket_path() -> Path:
+    xdg_cache = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg_cache) if xdg_cache else (Path.home() / ".cache")
+    return base / APP_NAME / "clip.sock"
 
 
 def format_full_version_title() -> str:
@@ -443,6 +453,8 @@ class GeneralConfig:
     mouse_scroll_lines: int = DEFAULT_MOUSE_SCROLL_LINES
     terminal_min_cols: int = DEFAULT_TERMINAL_MIN_COLS
     split_ratio_terminal: float = DEFAULT_SPLIT_RATIO_TERMINAL
+    osc52_show_copy_popup: bool = True
+    clipboard_bridge_port: int = DEFAULT_CLIPBOARD_BRIDGE_PORT
 
 
 @dataclass
@@ -869,6 +881,14 @@ class ColumnManager:
             try:
                 t_ratio = float(gen.get("split_ratio_terminal", DEFAULT_SPLIT_RATIO_TERMINAL))
                 self.general.split_ratio_terminal = round(min(0.75, max(0.35, t_ratio)), 2)
+            except (TypeError, ValueError):
+                pass
+            if "osc52_show_copy_popup" in gen:
+                self.general.osc52_show_copy_popup = bool(gen["osc52_show_copy_popup"])
+            try:
+                b_port = int(gen.get("clipboard_bridge_port", DEFAULT_CLIPBOARD_BRIDGE_PORT))
+                if b_port == 0 or (1024 <= b_port <= 65535):
+                    self.general.clipboard_bridge_port = b_port
             except (TypeError, ValueError):
                 pass
 
@@ -2930,12 +2950,347 @@ def _copy_via_tkinter_helper(text: str) -> bool:
     return _spawn_clipboard_helper(_TKINTER_CLIP_HELPER_SCRIPT, text, env=os.environ.copy())
 
 
-def copy_to_clipboard(text: str) -> Tuple[bool, str]:
+def _recv_exact(conn: socket.socket, size: int) -> Optional[bytes]:
+    """소켓에서 정확히 size 바이트를 수신하거나 EOF/오류 시 None을 반환합니다."""
+    buf = bytearray()
+    while len(buf) < size:
+        chunk = conn.recv(size - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _send_bridge_payload(sock: socket.socket, payload: bytes) -> bool:
+    """Write-Only 클립보드 브릿지 프레임(DOCKMON1 + 4B len + UTF-8)을 전송하고 OK 응답을 확인합니다."""
+    header = CLIPBOARD_BRIDGE_MAGIC + struct.pack("!I", len(payload))
+    sock.sendall(header + payload)
+    resp = sock.recv(16)
+    return resp.startswith(b"OK")
+
+
+def _copy_via_ssh_bridge(
+    text: str,
+    port: int = DEFAULT_CLIPBOARD_BRIDGE_PORT,
+    socket_path: Optional[str] = None,
+    force: bool = False,
+) -> bool:
+    """원격 SSH 세션에서 SSH RemoteForward(Unix 소켓 또는 127.0.0.1 TCP)로 로컬 클립보드 브릿지에 전송합니다."""
+    env_sock = os.environ.get("DOCKMON_CLIP_SOCK", "").strip()
+    env_port_raw = os.environ.get("DOCKMON_CLIP_PORT", "").strip()
+    is_ssh = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+    if not (force or is_ssh or env_sock or env_port_raw):
+        return False
+
+    payload = text.encode("utf-8")
+    if not payload or len(payload) > CLIPBOARD_BRIDGE_MAX_BYTES:
+        return False
+
+    # 1) Unix 도메인 소켓 후보 시도 (존재하는 소켓 파일만)
+    if hasattr(socket, "AF_UNIX"):
+        sock_candidates: List[str] = []
+        if socket_path:
+            sock_candidates.append(socket_path)
+        if env_sock:
+            sock_candidates.append(env_sock)
+        try:
+            user_name = getpass.getuser()
+            sock_candidates.append(f"/tmp/dockmon-clip-{user_name}.sock")
+        except Exception:
+            pass
+        for sp in sock_candidates:
+            if not sp or not Path(sp).exists():
+                continue
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                s.settimeout(0.4)
+                s.connect(sp)
+                s.settimeout(1.5)
+                if _send_bridge_payload(s, payload):
+                    return True
+            except OSError as exc:
+                _debug_log(f"SSH 클립보드 브릿지 Unix 소켓 전송 실패({sp}): {exc}")
+            finally:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+    # 2) 루프백 TCP(127.0.0.1:<port>) 시도
+    eff_port = port
+    if env_port_raw:
+        try:
+            parsed = int(env_port_raw)
+            if 1024 <= parsed <= 65535:
+                eff_port = parsed
+        except ValueError:
+            pass
+    if 1024 <= eff_port <= 65535:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.settimeout(0.4)
+            s.connect(("127.0.0.1", eff_port))
+            s.settimeout(1.5)
+            if _send_bridge_payload(s, payload):
+                return True
+        except OSError as exc:
+            _debug_log(f"SSH 클립보드 브릿지 TCP 전송 실패(127.0.0.1:{eff_port}): {exc}")
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
+    return False
+
+
+def _handle_bridge_client(
+    conn: socket.socket,
+    copy_handler: Callable[[str], Tuple[bool, str]],
+) -> None:
+    """브릿지 클라이언트 단일 요청을 검증하고 로컬 OS 클립보드에 쓰기 전용으로 반영합니다."""
+    try:
+        conn.settimeout(3.0)
+        hdr = _recv_exact(conn, len(CLIPBOARD_BRIDGE_MAGIC) + 4)
+        if hdr is None or not hdr.startswith(CLIPBOARD_BRIDGE_MAGIC):
+            try:
+                conn.sendall(b"ERR\n")
+            except OSError:
+                pass
+            return
+        (length,) = struct.unpack("!I", hdr[len(CLIPBOARD_BRIDGE_MAGIC) :])
+        if length <= 0 or length > CLIPBOARD_BRIDGE_MAX_BYTES:
+            try:
+                conn.sendall(b"ERR\n")
+            except OSError:
+                pass
+            return
+        raw = _recv_exact(conn, length)
+        if raw is None:
+            return
+        text = raw.decode("utf-8", errors="replace")
+        ok, _ = copy_handler(text)
+        try:
+            conn.sendall(b"OK\n" if ok else b"ERR\n")
+        except OSError:
+            pass
+    except Exception as exc:
+        _debug_log(f"클립보드 브릿지 클라이언트 처리 오류: {exc}")
+        try:
+            conn.sendall(b"ERR\n")
+        except OSError:
+            pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def run_clipboard_bridge(
+    port: int = DEFAULT_CLIPBOARD_BRIDGE_PORT,
+    socket_path: Optional[Path] = None,
+    copy_handler: Optional[Callable[[str], Tuple[bool, str]]] = None,
+    stop_event: Optional[threading.Event] = None,
+    ready_event: Optional[threading.Event] = None,
+    install_signals: bool = True,
+) -> int:
+    """로컬 데스크톱에서 Write-Only 클립보드 브릿지 데몬(127.0.0.1 TCP + 선택적 Unix 소켓)을 실행합니다."""
+    handler = copy_handler or (
+        lambda txt: copy_to_clipboard(txt, allow_bridge=False, allow_osc52=False)
+    )
+    ev_stop = stop_event or threading.Event()
+    listeners: List[socket.socket] = []
+    created_sock_path: Optional[Path] = None
+
+    if install_signals:
+        def _sig_stop(_signum: int, _frame: Any) -> None:
+            ev_stop.set()
+
+        signal.signal(signal.SIGINT, _sig_stop)
+        signal.signal(signal.SIGTERM, _sig_stop)
+
+    try:
+        if port > 0:
+            tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp_sock.bind(("127.0.0.1", port))
+            tcp_sock.listen(16)
+            tcp_sock.setblocking(False)
+            listeners.append(tcp_sock)
+
+        if socket_path is not None and hasattr(socket, "AF_UNIX"):
+            socket_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(socket_path.parent, 0o700)
+            except OSError:
+                pass
+            try:
+                socket_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            u_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            u_sock.bind(str(socket_path))
+            os.chmod(socket_path, 0o600)
+            u_sock.listen(16)
+            u_sock.setblocking(False)
+            listeners.append(u_sock)
+            created_sock_path = socket_path
+
+        if not listeners:
+            print("[ERROR] 클립보드 브릿지 리스너(포트 또는 소켓)가 비활성 상태입니다.", file=sys.stderr)
+            return 1
+
+        if ready_event is not None:
+            ready_event.set()
+        _debug_log(
+            f"dockmon clipboard bridge listening (tcp=127.0.0.1:{port}, unix={created_sock_path})"
+        )
+
+        while not ev_stop.is_set():
+            try:
+                readable, _, _ = select.select(listeners, [], [], 0.25)
+            except (InterruptedError, OSError, ValueError):
+                if ev_stop.is_set():
+                    break
+                continue
+            for srv in readable:
+                try:
+                    conn, _ = srv.accept()
+                except OSError:
+                    continue
+                threading.Thread(
+                    target=_handle_bridge_client,
+                    args=(conn, handler),
+                    daemon=True,
+                ).start()
+        return 0
+    except OSError as exc:
+        print(f"[ERROR] 클립보드 브릿지 시작 실패: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        for srv in listeners:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        if created_sock_path is not None:
+            try:
+                created_sock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def setup_local_ssh_bridge(
+    bin_path: Optional[Path] = None,
+    port: int = DEFAULT_CLIPBOARD_BRIDGE_PORT,
+    home_dir: Optional[Path] = None,
+    enable_systemd: bool = True,
+) -> int:
+    """로컬 데스크톱 PC에 systemd --user 클립보드 브릿지 서비스와 ~/.ssh/config RemoteForward 블록을 설정합니다."""
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        print("[INFO] 원격 SSH 세션입니다. '--setup-ssh-bridge'는 로컬 데스크톱 PC에서 실행해 주세요.")
+        return 0
+    if sys.platform != "darwin" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        print("[INFO] GUI 디스플레이(DISPLAY/WAYLAND_DISPLAY)가 감지되지 않아 브릿지 설정을 건너뜁니다.")
+        return 0
+
+    home = home_dir or Path.home()
+    resolved_bin = bin_path or Path(sys.argv[0]).resolve()
+
+    # 1) ~/.ssh/config 마커 블록 적용 (0700 / 0600 권한 엄격 보장)
+    ssh_dir = home / ".ssh"
+    ssh_cfg = ssh_dir / "config"
+    ssh_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(ssh_dir, 0o700)
+    except OSError:
+        pass
+
+    start_m = "# >>> sciectl:tool:dockmon-ssh-clipboard >>>"
+    end_m = "# <<< sciectl:tool:dockmon-ssh-clipboard <<<"
+    block_lines = [
+        start_m,
+        "Host *",
+        f"    RemoteForward 127.0.0.1:{port} 127.0.0.1:{port}",
+        end_m,
+    ]
+    existing = ssh_cfg.read_text(encoding="utf-8", errors="replace").splitlines() if ssh_cfg.is_file() else []
+    out: List[str] = []
+    in_blk = False
+    replaced = False
+    for ln in existing:
+        s = ln.strip()
+        if not in_blk and s == start_m:
+            in_blk = True
+            replaced = True
+            out.extend(block_lines)
+            continue
+        if in_blk:
+            if s == end_m:
+                in_blk = False
+            continue
+        out.append(ln)
+    if not replaced:
+        if out and out[-1] != "":
+            out.append("")
+        out.extend(block_lines)
+    _atomic_write_text_0600(ssh_cfg, "\n".join(out) + "\n")
+    print(f"[OK] SSH RemoteForward 설정 완료: {ssh_cfg} (127.0.0.1:{port}, 0600)")
+
+    # 2) systemd --user 서비스 등록 및 기동 (Linux)
+    if sys.platform != "darwin":
+        unit_dir = home / ".config" / "systemd" / "user"
+        unit_path = unit_dir / "dockmon-clipboard-bridge.service"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        unit_body = (
+            "[Unit]\n"
+            "Description=dockmon SSH Clipboard Bridge (Write-Only Loopback)\n"
+            "After=graphical-session.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"ExecStart={resolved_bin} --clipboard-bridge --bridge-port {port}\n"
+            "Restart=on-failure\n"
+            "RestartSec=2\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+        unit_path.write_text(unit_body, encoding="utf-8")
+        try:
+            os.chmod(unit_path, 0o644)
+        except OSError:
+            pass
+        print(f"[OK] systemd --user 유닛 작성: {unit_path}")
+        if enable_systemd and shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
+            res = subprocess.run(
+                ["systemctl", "--user", "enable", "--now", "dockmon-clipboard-bridge.service"],
+                check=False,
+            )
+            if res.returncode == 0:
+                print("[OK] dockmon-clipboard-bridge.service 활성화 및 실행 완료")
+            else:
+                print(
+                    "[WARN] systemctl --user 자동 기동에 실패했습니다. "
+                    f"수동 실행: {resolved_bin} --clipboard-bridge &",
+                    file=sys.stderr,
+                )
+
+    print("[INFO] 이미 열려 있던 SSH 세션은 새 SSH 접속부터 즉시 무팝업 원격 복사가 적용됩니다.")
+    return 0
+
+
+def copy_to_clipboard(
+    text: str,
+    bridge_port: int = DEFAULT_CLIPBOARD_BRIDGE_PORT,
+    allow_bridge: bool = True,
+    allow_osc52: bool = True,
+) -> Tuple[bool, str]:
     """텍스트를 클립보드에 복사하고 (성공 여부, 사용된 채널 또는 오류 메시지)를 반환합니다.
 
     1) 로컬 GUI 클립보드 CLI(pbcopy / wl-copy / xclip / xsel / clip.exe) 우선 시도
     2) CLI 미설치 GUI/X11 환경(Ubuntu 기본 데스크톱, ssh -Y 등)에서는 내장 GTK3(gi) -> tkinter 헬퍼 시도
-    3) 헤드리스 SSH 환경에서는 터미널 OSC 52 시퀀스로 자동 폴백
+    3) 원격 SSH 환경에서는 SSH RemoteForward 로컬 클립보드 브릿지(ssh-bridge) 전송 시도
+    4) 브릿지 미연결 헤드리스 SSH 환경에서는 터미널 OSC 52 시퀀스로 자동 폴백
     """
     if not text:
         return False, "복사할 텍스트가 비어 있습니다."
@@ -2976,9 +3331,12 @@ def copy_to_clipboard(text: str) -> Tuple[bool, str]:
         if _copy_via_tkinter_helper(text):
             return True, "tkinter"
 
-    if _write_osc52_clipboard(text):
+    if allow_bridge and _copy_via_ssh_bridge(text, port=bridge_port):
+        return True, "ssh-bridge"
+
+    if allow_osc52 and _write_osc52_clipboard(text):
         return True, "OSC52"
-    return False, "클립보드 도구(wl-copy/xclip/xsel/pbcopy/gtk3/tkinter) 또는 TTY(OSC52)를 사용할 수 없습니다."
+    return False, "클립보드 도구(wl-copy/xclip/xsel/pbcopy/gtk3/tkinter/ssh-bridge) 또는 TTY(OSC52)를 사용할 수 없습니다."
 
 
 def format_container_copy_text(rec: ContainerRecord) -> str:
@@ -6058,6 +6416,7 @@ class GeneralSettingsModal:
         ("split_ratio_horizontal", "좌/우 하단 패널 분할 비율", "0.25 ~ 0.75 (기본: 0.44)"),
         ("terminal_min_cols", "내부 터미널 최소 폭 (cols)", "0: 제한 해제 / 90~300 cols (기본: 140 ≈ 1100px)"),
         ("split_ratio_terminal", "좌/우 내부 터미널 분할 비율", "0.35 ~ 0.75 (기본: 0.56)"),
+        ("osc52_show_copy_popup", "OSC52 복사 시 팝업 표시", "OFF: Konsole·Tabby 등에서 팝업 생략 / ON: VTE<0.78 안전 폴백"),
     ]
 
     def __init__(self, current: GeneralConfig, config_path: Path) -> None:
@@ -6086,6 +6445,8 @@ class GeneralSettingsModal:
             return f"< {self.draft.terminal_min_cols} cols >"
         if key == "split_ratio_terminal":
             return f"< {int(round(self.draft.split_ratio_terminal * 100))}% ({self.draft.split_ratio_terminal:.2f}) >"
+        if key == "osc52_show_copy_popup":
+            return "< ON (팝업 표시) >" if self.draft.osc52_show_copy_popup else "< OFF (즉시 복사) >"
         return "-"
 
     def _adjust(self, direction: int) -> None:
@@ -6124,6 +6485,8 @@ class GeneralSettingsModal:
             self.draft.split_ratio_terminal = round(
                 min(0.75, max(0.35, self.draft.split_ratio_terminal + (0.04 * direction))), 2
             )
+        elif key == "osc52_show_copy_popup":
+            self.draft.osc52_show_copy_popup = not self.draft.osc52_show_copy_popup
 
     def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
@@ -8155,16 +8518,23 @@ class TuiApp:
         self._set_note("복사 뷰 종료 (대시보드 복귀)", duration=2.0)
 
     def _copy_text(self, label: str, text: str) -> bool:
-        """지정 텍스트를 클립보드(OS CLI 우선, 미가용 시 OSC 52 + 무테두리 Copy View)로 복사합니다."""
-        ok, channel = copy_to_clipboard(text)
+        """지정 텍스트를 클립보드(OS CLI/GTK3/tkinter/SSH 브릿지 우선, 미가용 시 OSC 52)로 복사합니다."""
+        b_port = self.col_mgr.general.clipboard_bridge_port
+        if b_port == DEFAULT_CLIPBOARD_BRIDGE_PORT:
+            ok, channel = copy_to_clipboard(text)
+        else:
+            ok, channel = copy_to_clipboard(text, bridge_port=b_port)
+        line_cnt = text.count("\n") + 1
+        char_cnt = len(text)
+        detail = f"{line_cnt}줄, {char_cnt}자" if line_cnt > 1 else f"{char_cnt}자"
         if ok and channel != "OSC52":
-            line_cnt = text.count("\n") + 1
-            char_cnt = len(text)
-            detail = f"{line_cnt}줄, {char_cnt}자" if line_cnt > 1 else f"{char_cnt}자"
             self._set_note(f"복사 완료 [{channel}]: {label} ({detail})", duration=4.0)
             return True
         if ok and channel == "OSC52":
-            # SSH·Terminator(libvte<0.78) 등 OSC 52 무시 터미널에서도 100% 복사 가능하도록 무테두리 Copy View 자동 오픈
+            if not self.col_mgr.general.osc52_show_copy_popup:
+                self._set_note(f"복사 완료 [OSC52]: {label} ({detail})", duration=4.0)
+                return True
+            # Terminator(libvte<0.78) 등 OSC 52 무시 터미널에서도 복사 가능하도록 전체폭 Copy View 자동 오픈
             self._open_copy_view(label, text, osc52_sent=True)
             return True
         if text:
@@ -11661,6 +12031,10 @@ def print_help() -> None:
   --no-dangling-images     중간 레이어(<none>) 이미지 제외 (기본값: 전체 이미지 표시)
   --once                   TUI를 열지 않고 현재 스냅샷을 1회 출력 후 종료
   --format <table|json>    --once 모드 출력 형식 지정 (기본값: table)
+  --clipboard-bridge       로컬 데스크톱용 Write-Only SSH 클립보드 브릿지 데몬 실행
+  --bridge-port <PORT>     클립보드 브릿지 루프백 TCP 포트 지정 (기본값: 24891, 0: 비활성)
+  --bridge-socket <PATH>   클립보드 브릿지 Unix 소켓 경로 지정 (선택)
+  --setup-ssh-bridge       로컬 PC에 systemd --user 브릿지 및 ~/.ssh/config RemoteForward 설정
   --verbose                진단용 상세 로그를 표준 에러(stderr)로 출력
   --version                버전 정보 출력 후 종료
   --help                   이 도움말을 출력하고 종료
@@ -11717,6 +12091,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--no-dangling-images", action="store_true")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--format", dest="output_format", choices=("table", "json"), default="table")
+    parser.add_argument("--clipboard-bridge", action="store_true")
+    parser.add_argument("--bridge-port", type=int, default=None)
+    parser.add_argument("--bridge-socket", type=str, default="")
+    parser.add_argument("--setup-ssh-bridge", action="store_true")
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--version", action="store_true")
     parser.add_argument("--help", action="store_true")
@@ -11756,6 +12134,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         )
         sys.exit(1)
 
+    if args.bridge_port is not None and not (
+        args.bridge_port == 0 or (1024 <= args.bridge_port <= 65535)
+    ):
+        print(
+            "[ERROR] --bridge-port 값은 0(비활성) 또는 1024 ~ 65535 사이 정수여야 합니다.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     return args
 
 
@@ -11765,6 +12152,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     _VERBOSE_MODE = bool(args.verbose)
     config_path = Path(args.config).expanduser() if args.config else None
     col_mgr = ColumnManager(config_path=config_path)
+
+    eff_bridge_port = (
+        args.bridge_port
+        if args.bridge_port is not None
+        else col_mgr.general.clipboard_bridge_port
+    )
+    if args.clipboard_bridge:
+        sock_path = Path(args.bridge_socket).expanduser() if args.bridge_socket else resolve_clipboard_bridge_socket_path()
+        return run_clipboard_bridge(port=eff_bridge_port, socket_path=sock_path)
+    if args.setup_ssh_bridge:
+        return setup_local_ssh_bridge(port=eff_bridge_port)
 
     if args.mouse_scroll_lines is not None:
         col_mgr.general.mouse_scroll_lines = args.mouse_scroll_lines

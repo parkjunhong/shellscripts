@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : dockmon.post-install: SSH 원격 클립보드 브릿지 자동 구성 후처리 훅
+# @description  : 로컬 데스크톱 PC 설치 시 Write-Only SSH 클립보드 브릿지(systemd --user) 및 ~/.ssh/config RemoteForward 블록을 자동 등록합니다. 원격 SSH 서버에서는 자동 건너뜁니다.
+# @license      : Apache License 2.0
+# @since        : 2026-12-14
+# @desc         : support Ubuntu 24.04+, RockyOS 9+, RHEL 9+, Linux Desktop (sciectl post-install hook)
+# @installation : sciectl install --tool docker/dockmon --target local
+# ==============================================================================
+readonly SCRIPT_FILE_VERSION="2026.12.14.8"
+
+set -u
+
+BRIDGE_PORT="${DOCKMON_CLIP_PORT:-24891}"
+DEST_BIN="${SCIECTL_DEST_BIN:-$HOME/.local/bin/dockmon}"
+
+_log_info() {
+  if declare -F echo_i >/dev/null 2>&1; then
+    echo_i "$1"
+  else
+    printf "[INFO] %s\n" "$1"
+  fi
+}
+
+_log_warn() {
+  if declare -F echo_w >/dev/null 2>&1; then
+    echo_w "$1"
+  else
+    printf "[WARN] %s\n" "$1" >&2
+  fi
+}
+
+# 1) 원격 SSH 세션에서는 브릿지 데몬/SSH 클라이언트 설정을 건드리지 않고 즉시 종료
+if [[ -n "${SSH_CONNECTION:-}" || -n "${SSH_TTY:-}" ]]; then
+  _log_info " - [dockmon] 원격 SSH 세션 감지 — 로컬 SSH 클립보드 브릿지 설정을 건너뜁니다."
+  exit 0
+fi
+
+# 2) GUI 디스플레이가 없는 헤드리스 서버에서는 건너뜀
+if [[ "${OSTYPE:-}" != "darwin"* ]] && [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" ]]; then
+  _log_info " - [dockmon] 헤드리스 환경(무-GUI) 감지 — 로컬 SSH 클립보드 브릿지 설정을 건너뜁니다."
+  exit 0
+fi
+
+# 3) ~/.ssh/config 마커 블록 등록 (0700 / 0600 권한 엄격 보장)
+SSH_DIR="$HOME/.ssh"
+SSH_CONFIG_FILE="$SSH_DIR/config"
+mkdir -p "$SSH_DIR"
+chmod 700 "$SSH_DIR" 2>/dev/null || true
+
+if declare -F sciectl_apply_shell_block >/dev/null 2>&1; then
+  sciectl_apply_shell_block "dockmon-ssh-clipboard" "$SSH_CONFIG_FILE" <<EOF
+Host *
+    RemoteForward 127.0.0.1:${BRIDGE_PORT} 127.0.0.1:${BRIDGE_PORT}
+EOF
+  chmod 600 "$SSH_CONFIG_FILE" 2>/dev/null || true
+  _log_info " - $SSH_CONFIG_FILE 에 dockmon SSH 클립보드 RemoteForward(127.0.0.1:${BRIDGE_PORT})를 등록(추적)했습니다."
+else
+  if [[ -x "$DEST_BIN" ]]; then
+    "$DEST_BIN" --setup-ssh-bridge --bridge-port "$BRIDGE_PORT" || true
+  fi
+  exit 0
+fi
+
+# 4) Linux 데스크톱: systemd --user Write-Only 클립보드 브릿지 서비스 등록 및 기동
+if [[ "${OSTYPE:-}" != "darwin"* ]]; then
+  UNIT_DIR="$HOME/.config/systemd/user"
+  UNIT_FILE="$UNIT_DIR/dockmon-clipboard-bridge.service"
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_FILE" <<EOF
+[Unit]
+Description=dockmon SSH Clipboard Bridge (Write-Only Loopback)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=${DEST_BIN} --clipboard-bridge --bridge-port ${BRIDGE_PORT}
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+EOF
+  chmod 644 "$UNIT_FILE" 2>/dev/null || true
+  if declare -F sciectl_track_file >/dev/null 2>&1; then
+    sciectl_track_file "$UNIT_FILE"
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
+    if systemctl --user enable --now dockmon-clipboard-bridge.service 2>/dev/null; then
+      _log_info " - systemd --user 'dockmon-clipboard-bridge.service' 활성화 및 실행 완료"
+    else
+      _log_warn " - systemd --user 서비스 자동 실행에 실패했습니다. 수동 실행: ${DEST_BIN} --clipboard-bridge &"
+    fi
+  fi
+fi
+
+if declare -F _add_notice >/dev/null 2>&1; then
+  _add_notice " - [dockmon] SSH 원격 즉시 복사 브릿지가 구성되었습니다. 새로 SSH 접속하는 세션부터 팝업 없이 바로 복사됩니다."
+fi
+
+exit 0
