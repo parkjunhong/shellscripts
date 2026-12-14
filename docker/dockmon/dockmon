@@ -56,7 +56,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.14.8"
+SCRIPT_FILE_VERSION = "2026.12.14.9"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -453,7 +453,7 @@ class GeneralConfig:
     mouse_scroll_lines: int = DEFAULT_MOUSE_SCROLL_LINES
     terminal_min_cols: int = DEFAULT_TERMINAL_MIN_COLS
     split_ratio_terminal: float = DEFAULT_SPLIT_RATIO_TERMINAL
-    osc52_show_copy_popup: bool = True
+    osc52_copy_popup: str = "auto"  # 'auto' | 'off' | 'on'
     clipboard_bridge_port: int = DEFAULT_CLIPBOARD_BRIDGE_PORT
 
 
@@ -883,8 +883,12 @@ class ColumnManager:
                 self.general.split_ratio_terminal = round(min(0.75, max(0.35, t_ratio)), 2)
             except (TypeError, ValueError):
                 pass
-            if "osc52_show_copy_popup" in gen:
-                self.general.osc52_show_copy_popup = bool(gen["osc52_show_copy_popup"])
+            if "osc52_copy_popup" in gen:
+                mode_raw = str(gen.get("osc52_copy_popup", "auto")).strip().lower()
+                if mode_raw in ("auto", "off", "on"):
+                    self.general.osc52_copy_popup = mode_raw
+            elif "osc52_show_copy_popup" in gen:
+                self.general.osc52_copy_popup = "auto" if bool(gen["osc52_show_copy_popup"]) else "off"
             try:
                 b_port = int(gen.get("clipboard_bridge_port", DEFAULT_CLIPBOARD_BRIDGE_PORT))
                 if b_port == 0 or (1024 <= b_port <= 65535):
@@ -2799,6 +2803,91 @@ def strip_ansi_codes(text: str) -> str:
 _OSC52_MAX_BYTES = 100 * 1024  # 100KB 안전 상한
 
 
+_DA2_RESPONSE_RE = re.compile(r"\x1b\[>(\d+);(\d+);(\d+)c")
+
+
+def parse_da2_osc52_support(raw: str) -> Optional[bool]:
+    """터미널의 표준 Secondary Device Attributes(DA2, ESC[>c) 응답을 해석해 OSC 52 지원 여부를 판별합니다.
+
+    - VTE 계열(65;<ver>;<fw>c): ver < 7800 (Ubuntu 24.04 libvte 0.76 등) -> False (OSC 52 미지원)
+    - VTE 계열(65;<ver>;<fw>c): ver >= 7800 (libvte 0.78+) -> True (OSC 52 지원)
+    - 기타 표준 에뮬레이터 응답(Konsole, Tabby/xterm.js, tmux, Kitty, WezTerm, iTerm2 등) -> True
+    - 미응답/해석 불가 -> None (안전 폴백)
+    """
+    if not raw:
+        return None
+    m = _DA2_RESPONSE_RE.search(raw)
+    if not m:
+        return None
+    term_type = int(m.group(1))
+    version_num = int(m.group(2))
+    if term_type == 65:
+        return version_num >= 7800
+    return True
+
+
+def _detect_osc52_from_env() -> Optional[bool]:
+    """DA2 질의가 불가능하거나 무응답일 때 보조 환경변수로 OSC 52 지원 여부를 추정합니다."""
+    vte_ver = os.environ.get("VTE_VERSION", "").strip()
+    if vte_ver.isdigit():
+        return int(vte_ver) >= 7800
+    for key in (
+        "KONSOLE_VERSION",
+        "TABBY_CONFIG_DIRECTORY",
+        "KITTY_WINDOW_ID",
+        "WEZTERM_EXECUTABLE",
+        "WT_SESSION",
+        "ITERM_SESSION_ID",
+        "ALACRITTY_SOCKET",
+    ):
+        if os.environ.get(key):
+            return True
+    return None
+
+
+def detect_terminal_osc52_support(timeout: float = 0.12) -> Optional[bool]:
+    """TUI 시작 직전 1회 표준 DA2(ESC[>c) 질의로 호스트 터미널의 OSC 52 지원 여부를 자동 판별합니다."""
+    if termios is None or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return _detect_osc52_from_env()
+    fd = sys.stdin.fileno()
+    old_attrs = None
+    try:
+        old_attrs = termios.tcgetattr(fd)
+        new_attrs = list(old_attrs)
+        # 비정규(non-canonical)·무에코 모드로 전환하여 DA2 응답만 안전하게 수신
+        new_attrs[3] = new_attrs[3] & ~(termios.ICANON | termios.ECHO)
+        termios.tcsetattr(fd, termios.TCSANOW, new_attrs)
+        os.write(sys.stdout.fileno(), b"\x1b[>c")
+        buf = bytearray()
+        deadline = time.monotonic() + max(0.03, timeout)
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            rlist, _, _ = select.select([fd], [], [], rem)
+            if not rlist:
+                break
+            chunk = os.read(fd, 64)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if b"c" in chunk and b"\x1b[>" in buf:
+                break
+        parsed = parse_da2_osc52_support(buf.decode("ascii", errors="ignore"))
+        _debug_log(f"DA2 터미널 판별: raw={bytes(buf)!r}, osc52_supported={parsed}")
+        if parsed is not None:
+            return parsed
+    except Exception as exc:
+        _debug_log(f"DA2 터미널 판별 실패: {exc}")
+    finally:
+        if old_attrs is not None:
+            try:
+                termios.tcsetattr(fd, termios.TCSANOW, old_attrs)
+            except Exception:
+                pass
+    return _detect_osc52_from_env()
+
+
 def _write_osc52_clipboard(text: str) -> bool:
     """터미널 OSC 52 이스케이프 시퀀스로 원격/로컬 클립보드에 UTF-8 텍스트를 전송합니다."""
     raw = text.encode("utf-8")
@@ -3210,7 +3299,7 @@ def setup_local_ssh_bridge(
     end_m = "# <<< sciectl:tool:dockmon-ssh-clipboard <<<"
     block_lines = [
         start_m,
-        "Host *",
+        "Host * !github.com !*.github.com !gitlab.com !*.gitlab.com !gitlab.* !bitbucket.org",
         f"    RemoteForward 127.0.0.1:{port} 127.0.0.1:{port}",
         end_m,
     ]
@@ -4920,7 +5009,12 @@ class CopyBufferView:
             if max_scroll > 0
             else ""
         )
-        footer = f" 총 {len(self.lines)}줄 ({len(self.text)}자){scroll_info}  |  [↑/↓] 스크롤  [Esc/Enter/q] 닫기 "
+        bridge_tip = (
+            "  |  무팝업 복사: 로컬 PC에서 dockmon --setup-ssh-bridge"
+            if (self.osc52_sent and mw >= 120)
+            else ""
+        )
+        footer = f" 총 {len(self.lines)}줄 ({len(self.text)}자){scroll_info}  |  [↑/↓] 스크롤  [Esc/Enter/q] 닫기{bridge_tip} "
         safe_addstr(stdscr, my + mh - 2, 0, pad_display(footer, mw), colors["footer"])
         safe_addstr(stdscr, my + mh - 1, 0, "━" * mw, colors["border_focus"])
 
@@ -6416,7 +6510,7 @@ class GeneralSettingsModal:
         ("split_ratio_horizontal", "좌/우 하단 패널 분할 비율", "0.25 ~ 0.75 (기본: 0.44)"),
         ("terminal_min_cols", "내부 터미널 최소 폭 (cols)", "0: 제한 해제 / 90~300 cols (기본: 140 ≈ 1100px)"),
         ("split_ratio_terminal", "좌/우 내부 터미널 분할 비율", "0.35 ~ 0.75 (기본: 0.56)"),
-        ("osc52_show_copy_popup", "OSC52 복사 시 팝업 표시", "OFF: Konsole·Tabby 등에서 팝업 생략 / ON: VTE<0.78 안전 폴백"),
+        ("osc52_copy_popup", "OSC52 복사 시 팝업 표시", "AUTO: DA2 자동 판별(Konsole·Tabby 생략 / VTE<0.78 폴백) · OFF · ON"),
     ]
 
     def __init__(self, current: GeneralConfig, config_path: Path) -> None:
@@ -6445,8 +6539,13 @@ class GeneralSettingsModal:
             return f"< {self.draft.terminal_min_cols} cols >"
         if key == "split_ratio_terminal":
             return f"< {int(round(self.draft.split_ratio_terminal * 100))}% ({self.draft.split_ratio_terminal:.2f}) >"
-        if key == "osc52_show_copy_popup":
-            return "< ON (팝업 표시) >" if self.draft.osc52_show_copy_popup else "< OFF (즉시 복사) >"
+        if key == "osc52_copy_popup":
+            mode = self.draft.osc52_copy_popup
+            if mode == "off":
+                return "< OFF (항상 생략) >"
+            if mode == "on":
+                return "< ON (항상 표시) >"
+            return "< AUTO (자동 판별) >"
         return "-"
 
     def _adjust(self, direction: int) -> None:
@@ -6485,8 +6584,10 @@ class GeneralSettingsModal:
             self.draft.split_ratio_terminal = round(
                 min(0.75, max(0.35, self.draft.split_ratio_terminal + (0.04 * direction))), 2
             )
-        elif key == "osc52_show_copy_popup":
-            self.draft.osc52_show_copy_popup = not self.draft.osc52_show_copy_popup
+        elif key == "osc52_copy_popup":
+            modes = ("auto", "off", "on")
+            cur_idx = modes.index(self.draft.osc52_copy_popup) if self.draft.osc52_copy_popup in modes else 0
+            self.draft.osc52_copy_popup = modes[(cur_idx + (1 if direction >= 0 else -1)) % len(modes)]
 
     def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
@@ -8446,9 +8547,15 @@ def _is_pure_mouse_motion(bstate: int) -> bool:
 class TuiApp:
     """curses 기반 dockmon 메인 TUI 애플리케이션입니다."""
 
-    def __init__(self, store: DataStore, col_mgr: ColumnManager) -> None:
+    def __init__(
+        self,
+        store: DataStore,
+        col_mgr: ColumnManager,
+        osc52_supported: Optional[bool] = None,
+    ) -> None:
         self.store = store
         self.col_mgr = col_mgr
+        self._osc52_supported: Optional[bool] = osc52_supported
         self.active_tab: str = "containers"  # 'containers' | 'images'
         self.focus_panel: int = 0  # 0: top, 1: bridge_list, 2: bridge_detail, 3: terminal_pane
         self.sel_containers: int = 0
@@ -8531,7 +8638,12 @@ class TuiApp:
             self._set_note(f"복사 완료 [{channel}]: {label} ({detail})", duration=4.0)
             return True
         if ok and channel == "OSC52":
-            if not self.col_mgr.general.osc52_show_copy_popup:
+            popup_mode = self.col_mgr.general.osc52_copy_popup
+            show_popup = (
+                popup_mode == "on"
+                or (popup_mode == "auto" and self._osc52_supported is not True)
+            )
+            if not show_popup:
                 self._set_note(f"복사 완료 [OSC52]: {label} ({detail})", duration=4.0)
                 return True
             # Terminator(libvte<0.78) 등 OSC 52 무시 터미널에서도 복사 가능하도록 전체폭 Copy View 자동 오픈
@@ -12227,7 +12339,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         locale.setlocale(locale.LC_ALL, "")
     except locale.Error:
         pass
-    app = TuiApp(store=store, col_mgr=col_mgr)
+    osc52_supported = detect_terminal_osc52_support()
+    app = TuiApp(store=store, col_mgr=col_mgr, osc52_supported=osc52_supported)
     try:
         return curses.wrapper(app.run)
     except KeyboardInterrupt:

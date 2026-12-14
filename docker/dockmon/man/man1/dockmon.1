@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-14" "dockmon v1.1.0 (2026.12.14.8)" "User Commands"
+.TH DOCKMON 1 "2026-12-14" "dockmon v1.1.0 (2026.12.14.9)" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -155,7 +155,7 @@ UI 입력 블로킹을 방지합니다.
 .TP
 .B y / Y (한글 ㅛ)
 현재 포커스된 패널(\fB[1]\fR~\fB[4]\fR) 선택 항목 또는 팝업(\fBInspect\fR/\fBIssues\fR/\fBLogs\fR)의 텍스트를 복사합니다.
-로컬 OS 클립보드(\fBpbcopy\fR/\fBwl-copy\fR/\fBxclip\fR/\fBxsel\fR, 내장 \fBGTK3(gi)\fR·\fBtkinter\fR) 또는 원격 SSH \fBRemoteForward\fR Write\-Only 브릿지(\fBssh\-bridge\fR)로 팝업 없이 즉시 복사하며, 브릿지 미연결 환경에서는 \fBOSC 52\fR를 전송합니다(\fBF3/o\fR 전체 설정에서 \fBOSC52 복사 시 팝업 표시\fR ON/OFF 전환 가능; ON 시 전체폭 세로 컴팩트 \fBCOPY VIEW\fR 드로어 표시).
+로컬 OS 클립보드(\fBpbcopy\fR/\fBwl-copy\fR/\fBxclip\fR/\fBxsel\fR, 내장 \fBGTK3(gi)\fR·\fBtkinter\fR) 또는 원격 SSH \fBRemoteForward\fR Write\-Only 브릿지(\fBssh\-bridge\fR)로 팝업 없이 즉시 복사하며, 브릿지 미연결 환경에서는 \fBOSC 52\fR를 전송합니다. 시작 시 \fBDA2\fR 터미널 자동 판별(\fBauto\fR 기본값)로 Konsole·Tabby·VTE 0.78+ 등 지원 터미널은 팝업 없이 즉시 복사하고, VTE 0.76 등 미지원 터미널에서만 안전 폴백 \fBCOPY VIEW\fR 드로어를 표시합니다(\fBF3/o\fR에서 \fBauto/off/on\fR 전환 가능).
 .TP
 .B F9
 현재 포커스 패널(\fB[1]\fR~\fB[5]\fR) 또는 열린 팝업만의 순수 텍스트를 전체폭 세로 컴팩트 무좌우테두리 \fBCOPY VIEW\fR 드로어(열 0 정렬·\fBclrtoeol\fR)로 열어 바깥 여백·공백 혼입 없이 드래그 복사 허용(\fBF9/Esc/Enter/q\fR 복귀).
