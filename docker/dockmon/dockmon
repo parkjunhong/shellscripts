@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import codecs
 from collections import deque
 from contextlib import contextmanager
@@ -54,7 +55,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.14.2"
+SCRIPT_FILE_VERSION = "2026.12.14.3"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -2631,6 +2632,167 @@ _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])")
 _ANSI_OTHER_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
 
+def strip_ansi_codes(text: str) -> str:
+    """ANSI 이스케이프 시퀀스(OSC/CSI/ESC)를 제거한 순수 평문 텍스트를 반환합니다."""
+    if not text or "\x1b" not in text:
+        return text
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_OTHER_ESC_RE.sub("", cleaned)
+    return cleaned
+
+
+_OSC52_MAX_BYTES = 100 * 1024  # 100KB 안전 상한
+
+
+def _write_osc52_clipboard(text: str) -> bool:
+    """터미널 OSC 52 이스케이프 시퀀스로 원격/로컬 클립보드에 UTF-8 텍스트를 전송합니다."""
+    raw = text.encode("utf-8")
+    if len(raw) > _OSC52_MAX_BYTES:
+        raw = raw[-_OSC52_MAX_BYTES:]
+    b64 = base64.b64encode(raw).decode("ascii")
+    if os.environ.get("TMUX"):
+        seq = f"\x1bPtmux;\x1b\x1b]52;c;{b64}\x07\x1b\\"
+    else:
+        seq = f"\x1b]52;c;{b64}\x07"
+    try:
+        if sys.stdout.isatty():
+            sys.stdout.write(seq)
+            sys.stdout.flush()
+            return True
+    except Exception:
+        pass
+    try:
+        with open("/dev/tty", "w", encoding="ascii") as tty:
+            tty.write(seq)
+            tty.flush()
+        return True
+    except Exception:
+        return False
+
+
+def copy_to_clipboard(text: str) -> Tuple[bool, str]:
+    """텍스트를 클립보드에 복사하고 (성공 여부, 사용된 채널 또는 오류 메시지)를 반환합니다.
+
+    1) 로컬 GUI 클립보드 CLI(pbcopy / wl-copy / xclip / xsel / clip.exe) 우선 시도
+    2) SSH·헤드리스 또는 CLI 미설치 환경에서는 터미널 OSC 52 시퀀스로 자동 폴백
+    """
+    if not text:
+        return False, "복사할 텍스트가 비어 있습니다."
+
+    candidates: List[Tuple[str, List[str]]] = []
+    if sys.platform == "darwin":
+        if shutil.which("pbcopy"):
+            candidates.append(("pbcopy", ["pbcopy"]))
+    else:
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            candidates.append(("wl-copy", ["wl-copy"]))
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                candidates.append(("xclip", ["xclip", "-selection", "clipboard"]))
+            if shutil.which("xsel"):
+                candidates.append(("xsel", ["xsel", "--clipboard", "--input"]))
+        if (os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP")) and shutil.which("clip.exe"):
+            candidates.append(("clip.exe", ["clip.exe"]))
+
+    for label, cmd in candidates:
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=text.encode("utf-8"),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, label
+        except Exception:
+            continue
+
+    if _write_osc52_clipboard(text):
+        return True, "OSC52"
+    return False, "클립보드 도구(wl-copy/xclip/xsel/pbcopy) 또는 TTY(OSC52)를 사용할 수 없습니다."
+
+
+def format_container_copy_text(rec: ContainerRecord) -> str:
+    """[1] CONTAINERS 선택 컨테이너의 복사 가능한 순수 텍스트 요약을 생성합니다."""
+    lines = [
+        f"NAMES        : {rec.names}",
+        f"CONTAINER ID : {rec.id_full}",
+        f"STATUS       : {rec.status}",
+        f"IMAGE        : {rec.image}",
+        f"LAUNCH       : {rec.launch.summary()}",
+        f"PORTS        : {rec.ports or '-'}",
+        f"NETWORKS     : {rec.networks or '-'}",
+        f"COMMAND      : {rec.command or '-'}",
+        f"CREATED      : {rec.created or '-'}",
+        f"MOUNTS       : {rec.mounts or '-'}",
+        f"SIZE         : {rec.size or '-'}",
+    ]
+    if rec.launch.compose_workdir:
+        lines.append(f"WORKDIR      : {rec.launch.compose_workdir}")
+    if rec.launch.compose_files:
+        lines.append(f"COMPOSE FILES: {', '.join(rec.launch.compose_files)}")
+    if rec.launch.systemd_unit:
+        lines.append(f"SYSTEMD UNIT : {rec.launch.systemd_unit} ({rec.launch.systemd_scope or 'system'})")
+    return "\n".join(lines)
+
+
+def format_image_copy_text(row: ImageDisplayRow) -> str:
+    """[2] IMAGES 선택 행(개별 이미지 또는 Repository 그룹)의 복사 텍스트를 생성합니다."""
+    if row.is_group_header or row.image is None:
+        return "\n".join(
+            [
+                f"REPOSITORY : {row.group_repo}",
+                f"TAG COUNT  : {row.tag_count}",
+                f"DISK USAGE : {row.summary_size}",
+                f"EXTRA      : {'U (In Use)' if row.summary_extra == 'U' else '-'}",
+            ]
+        )
+    img = row.image
+    return "\n".join(
+        [
+            f"IMAGE      : {img.repository}:{img.tag}",
+            f"IMAGE ID   : {img.id_full}",
+            f"CREATED    : {img.created}",
+            f"DISK USAGE : {img.disk_usage or img.size}",
+            f"EXTRA      : {'U (In Use)' if img.extra == 'U' else '-'}",
+            f"DIGEST     : {img.digest or '-'}",
+            f"CONTAINERS : {img.containers or '-'}",
+        ]
+    )
+
+
+def format_bridge_containers_copy_text(net: BridgeNetworkRecord) -> str:
+    """브릿지 네트워크에 연결된 컨테이너 이름/ID/IPv4/MAC 목록 텍스트를 생성합니다."""
+    if not net.containers:
+        return "(연결된 컨테이너 없음)"
+    lines: List[str] = []
+    for ep in net.containers:
+        lines.append(
+            f"- {ep.name} (ID: {ep.container_id}) | IPv4: {ep.ipv4_address} | MAC: {ep.mac_address}"
+        )
+    return "\n".join(lines)
+
+
+def format_bridge_copy_text(net: BridgeNetworkRecord) -> str:
+    """[3] BRIDGE NETWORKS 및 [4] NETWORK 상세 정보 전체 텍스트를 생성합니다."""
+    lines = [
+        f"NETWORK    : {net.name} ({net.id_short})",
+        f"NETWORK ID : {net.net_id}",
+        f"DRIVER     : {net.driver}",
+        f"SCOPE      : {net.scope}",
+        f"BRIDGE DEV : {net.bridge_dev}",
+        f"SUBNET     : {net.subnet}",
+        f"GATEWAY    : {net.gateway}",
+        f"TRAFFIC    : RX {format_rate(net.rx_bps)}/s (Total {format_rate(net.rx_total)}) / TX {format_rate(net.tx_bps)}/s (Total {format_rate(net.tx_total)})",
+        f"CONTAINERS ({len(net.containers)}):",
+        format_bridge_containers_copy_text(net),
+    ]
+    return "\n".join(lines)
+
+
 _ANSI_COLOR_KEYS = (
     "ansi_black",
     "ansi_red",
@@ -3384,14 +3546,21 @@ class PanelRenderer:
         rect: PanelRect,
         status_note: str = "",
         resize_mode: bool = False,
+        select_mode: bool = False,
         terminal_focused: bool = False,
         terminal_eligible: bool = False,
         terminal_open: bool = False,
         terminal_auto_hidden: bool = False,
     ) -> None:
-        if terminal_focused:
+        if select_mode:
             text = (
-                " [TERMINAL] 입력->쉘 | [F6/F7] 분할  [Shift+Alt+방향키/F8] 이동  [Ctrl+]] 복귀  [F4] 숨김"
+                " [SELECT MODE] 마우스 드래그로 자유 텍스트 선택·복사 가능 | [F9/Esc] 복귀"
+            )
+            if status_note:
+                text = f" [SELECT MODE] {status_note} | [F9/Esc] 복귀"
+        elif terminal_focused:
+            text = (
+                " [TERMINAL] 입력->쉘 | [R-Click] 복사/분할  [F6/F7] 분할  [Shift+Alt+방향키/F8] 이동  [F9] 선택  [Ctrl+]] 복귀  [F4] 숨김"
             )
             if status_note:
                 text = f" {status_note} | [Ctrl+]] 복귀"
@@ -3411,9 +3580,10 @@ class PanelRenderer:
                 term_hint = "  [5/F4] Term"
             elif terminal_eligible:
                 term_hint = "  [F4] Term"
+            sel_hint = " [F9] Sel" if rect.w >= 150 else ""
             text = (
-                " [Tab|1-4|Click] Panel  [Enter] Inspect  [R-Click] Menu"
-                f"  [F2/c] Cols  [F3/o] Set{term_hint}  [q] Quit"
+                " [Tab|1-4] Panel [Enter] Inspect [y] Copy [R-Click] Menu"
+                f" [F2/c] Cols [F3/o] Set{term_hint}{sel_hint} [q] Quit"
             )
         usable_w = max(0, rect.w - 1)
         cap_txt = "◀"
@@ -3921,12 +4091,21 @@ class InspectModal:
         title: str,
         fields: List[Tuple[str, str]],
         on_open_url: Optional[Callable[[], None]] = None,
+        on_copy: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.title = title
         self.fields = fields
         self.on_open_url = on_open_url
+        self.on_copy = on_copy
         self.scroll_y = 0
         self._last_max_scroll = 0
+
+    def get_plain_text(self) -> str:
+        """팝업에 표시된 전체 필드 텍스트를 복사 가능한 순수 문자열로 조합합니다."""
+        parts: List[str] = []
+        for label, value in self.fields:
+            parts.append(f"[{label}]\n{value if value else '-'}")
+        return "\n\n".join(parts)
 
     def _build_wrapped_lines(self, inner_w: int) -> List[Tuple[str, bool]]:
         lines: List[Tuple[str, bool]] = []
@@ -3970,11 +4149,13 @@ class InspectModal:
             attr = colors["col_header"] if is_lbl else colors["normal"]
             safe_addstr(stdscr, my + 1 + i, mx + 1, pad_display(text, inner_w), attr)
 
-        footer_text = (
-            " [↑/↓/PgUp/PgDn] Scroll   [o] Open Browser   [Esc/Enter/q] Close "
-            if self.on_open_url is not None
-            else " [↑/↓/PgUp/PgDn] Scroll   [Esc/Enter/q] Close "
-        )
+        footer_parts = ["[↑/↓] Scroll"]
+        if self.on_copy is not None:
+            footer_parts.append("[y] Copy")
+        if self.on_open_url is not None:
+            footer_parts.append("[o] Open Browser")
+        footer_parts.append("[Esc/Enter/q] Close")
+        footer_text = " " + "   ".join(footer_parts) + " "
         safe_addstr(
             stdscr,
             my + mh - 2,
@@ -3986,6 +4167,9 @@ class InspectModal:
     def handle_key(self, ch: int) -> bool:
         if ch in (27, ord("q"), ord("Q"), 10, 13, curses.KEY_ENTER):
             return False
+        if ch in (ord("y"), ord("Y")) and self.on_copy is not None:
+            self.on_copy(self.get_plain_text())
+            return True
         if ch in (ord("o"), ord("O")) and self.on_open_url is not None:
             self.on_open_url()
             return True
@@ -4502,11 +4686,13 @@ class CommandStreamModal:
         cmd: List[str],
         close_keys: Tuple[int, ...] = (27, ord("q"), ord("Q")),
         on_done: Optional[Callable[[bool], None]] = None,
+        on_copy: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.title_prefix = title_prefix
         self.cmd = list(cmd)
         self.close_keys = close_keys
         self.on_done = on_done
+        self.on_copy = on_copy
         self._lock = threading.Lock()
         self._lines: Deque[str] = deque(maxlen=2500)
         self._stop_event = threading.Event()
@@ -4666,13 +4852,26 @@ class CommandStreamModal:
                     colors,
                 )
 
-        footer = " [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow  [Esc/q] Close "
+        footer = (
+            " [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow  [y] Copy  [Esc/q] Close "
+            if getattr(self, "on_copy", None) is not None
+            else " [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow  [Esc/q] Close "
+        )
         safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
+
+    def get_plain_text(self) -> str:
+        """현재 스트림 버퍼의 모든 로그 줄에서 ANSI 제어 코드를 제거한 평문 텍스트를 반환합니다."""
+        with self._lock:
+            lines = list(self._lines)
+        return "\n".join(strip_ansi_codes(line) for line in lines)
 
     def handle_key(self, ch: int) -> bool:
         if ch in self.close_keys:
             self.close()
             return False
+        if ch in (ord("y"), ord("Y")) and getattr(self, "on_copy", None) is not None:
+            self.on_copy(self.get_plain_text())
+            return True
         if ch in (curses.KEY_UP, ord("k")):
             self.follow = False
             self.scroll_y = max(0, self.scroll_y - 1)
@@ -4717,6 +4916,7 @@ class ContainerLogModal(CommandStreamModal):
         container_name: str,
         container_id: str = "",
         tail_lines: int = 200,
+        on_copy: Optional[Callable[[str], None]] = None,
     ) -> None:
         self.container_name = container_name
         self.attached_container_id = container_id
@@ -4727,6 +4927,7 @@ class ContainerLogModal(CommandStreamModal):
             title_prefix=f"LOGS (tail -f): {container_name}",
             cmd=["docker", "logs", "-f", "--tail", str(tail_lines), container_name],
             close_keys=(27, ord("q"), ord("Q"), ord("l"), ord("L")),
+            on_copy=on_copy,
         )
 
     def _stream_status_display(
@@ -5974,6 +6175,18 @@ class MiniTerminalEmulator:
             lines.append(txt.rstrip())
         return lines
 
+    def get_plain_text(self, include_scrollback: bool = False) -> str:
+        """내부 터미널 화면(또는 스크롤백 전체)의 순수 텍스트를 추출합니다."""
+        if include_scrollback:
+            with self._lock:
+                rows = list(self.scrollback) + [list(r) for r in self.grid]
+            lines = ["".join(ch for ch, _, _ in row if ch).rstrip() for row in rows]
+        else:
+            lines = self.plain_lines()
+        while lines and not lines[-1]:
+            lines.pop()
+        return "\n".join(lines)
+
 
 class EmbeddedTerminalPane:
     """우측 분할 패인에 실제 대화형 쉘($SHELL)을 PTY로 임베딩하는 컴포넌트입니다."""
@@ -7030,6 +7243,7 @@ class TuiApp:
         self.image_tree_mode: bool = True
         self.collapsed_image_repos: Set[str] = set()
         self._resize_mode: bool = False
+        self._select_mode: bool = False
         self._status_note: str = ""
         self._status_note_until: float = 0.0
         self._running: bool = True
@@ -7038,6 +7252,108 @@ class TuiApp:
     def _set_note(self, text: str, duration: float = 4.0) -> None:
         self._status_note = text
         self._status_note_until = time.monotonic() + duration
+
+    def _copy_text(self, label: str, text: str) -> bool:
+        """지정 텍스트를 클립보드(OS CLI 또는 OSC 52)로 복사하고 하단 상태바에 결과를 알립니다."""
+        ok, channel = copy_to_clipboard(text)
+        if ok:
+            line_cnt = text.count("\n") + 1
+            char_cnt = len(text)
+            detail = f"{line_cnt}줄, {char_cnt}자" if line_cnt > 1 else f"{char_cnt}자"
+            self._set_note(f"복사 완료 [{channel}]: {label} ({detail})", duration=4.0)
+            return True
+        self._set_note(f"복사 실패: {channel}", duration=5.0)
+        return False
+
+    def _copy_focused_panel(
+        self,
+        containers: Sequence[ContainerRecord],
+        images: Sequence[ImageDisplayRow],
+        bridges: Sequence[BridgeNetworkRecord],
+    ) -> None:
+        """현재 포커스된 패널([1]~[4])의 선택 항목 텍스트를 클립보드로 복사합니다."""
+        if self.focus_panel == 0:
+            if self.active_tab == "containers":
+                if not containers:
+                    self._set_note("복사할 컨테이너 정보가 없습니다.")
+                    return
+                idx = min(self.sel_containers, len(containers) - 1)
+                rec = containers[idx]
+                self._copy_text(f"Container {rec.names}", format_container_copy_text(rec))
+                return
+            if not images:
+                self._set_note("복사할 이미지 정보가 없습니다.")
+                return
+            idx = min(self.sel_images, len(images) - 1)
+            row = images[idx]
+            lbl = (
+                f"Image Group {row.group_repo}"
+                if row.is_group_header or row.image is None
+                else f"Image {row.image.repository}:{row.image.tag}"
+            )
+            self._copy_text(lbl, format_image_copy_text(row))
+            return
+
+        if self.focus_panel in (1, 2):
+            if not bridges:
+                self._set_note("복사할 브릿지 네트워크 정보가 없습니다.")
+                return
+            idx = min(self.sel_bridge, len(bridges) - 1)
+            net = bridges[idx]
+            self._copy_text(f"Network {net.name}", format_bridge_copy_text(net))
+            return
+
+        if self.focus_panel == 3:
+            leaf = self._terminal_ws.get_active_leaf()
+            if leaf is not None:
+                self._copy_text(
+                    f"Terminal [5.{leaf.pane_id}]",
+                    leaf.pane.emulator.get_plain_text(include_scrollback=False),
+                )
+
+    def _set_mouse_tracking(self, enabled: bool) -> None:
+        """curses 마우스 이벤트 및 xterm Any-Event Mouse Tracking을 활성/비활성화합니다."""
+        try:
+            if enabled:
+                wheel_up = getattr(curses, "BUTTON4_PRESSED", 0)
+                wheel_down = getattr(curses, "BUTTON5_PRESSED", 0x200000)
+                report_pos = getattr(curses, "REPORT_MOUSE_POSITION", 0)
+                curses.mousemask(
+                    curses.BUTTON1_CLICKED
+                    | curses.BUTTON1_PRESSED
+                    | curses.BUTTON1_RELEASED
+                    | curses.BUTTON3_CLICKED
+                    | curses.BUTTON3_PRESSED
+                    | wheel_up
+                    | wheel_down
+                    | report_pos
+                )
+                curses.mouseinterval(0)
+                sys.stdout.write("\x1b[?1003h")
+            else:
+                curses.mousemask(0)
+                sys.stdout.write("\x1b[?1003l\x1b[?1002l")
+            sys.stdout.flush()
+        except Exception:
+            pass
+
+    def _toggle_select_mode(self, enable: Optional[bool] = None) -> None:
+        """마우스 트래킹을 일시 해제해 터미널 기본 마우스 드래그 복사를 허용하는 모드를 전환합니다."""
+        target = (not self._select_mode) if enable is None else enable
+        if target == self._select_mode:
+            return
+        self._select_mode = target
+        if target:
+            self._drag_state = None
+            self._clear_hover()
+            self._set_mouse_tracking(False)
+            self._set_note(
+                "텍스트 선택 모드 활성 — 마우스 드래그로 자유 복사 후 [F9/Esc]로 복귀",
+                duration=6.0,
+            )
+        else:
+            self._set_mouse_tracking(True)
+            self._set_note("텍스트 선택 모드 해제 (마우스 제어 복귀)")
 
     def _init_colors(self) -> Dict[str, int]:
         curses.start_color()
@@ -7320,7 +7636,12 @@ class TuiApp:
             )
             open_cb = None
         fields.append(("안내", guide_note))
-        self._inspect_modal = InspectModal(modal_title, fields, on_open_url=open_cb)
+        self._inspect_modal = InspectModal(
+            modal_title,
+            fields,
+            on_open_url=open_cb,
+            on_copy=lambda txt, t=modal_title: self._copy_text(t, txt),
+        )
 
     def _current_docker_mode_label(self) -> str:
         """현재 감지된 Docker 실행 모드(Rootful/Rootless) 라벨을 안전하게 조회합니다."""
@@ -7373,7 +7694,12 @@ class TuiApp:
         if rec.is_virtual_down:
             self._set_note(f"'{rec.names}' 컨테이너는 down 상태여서 로그를 조회할 수 없습니다.")
             return
-        self._log_modal = ContainerLogModal(rec.names, container_id=rec.id_short, tail_lines=200)
+        self._log_modal = ContainerLogModal(
+            rec.names,
+            container_id=rec.id_short,
+            tail_lines=200,
+            on_copy=lambda txt, n=rec.names: self._copy_text(f"Logs {n}", txt),
+        )
 
     def _trigger_container_action(
         self, containers: Sequence[ContainerRecord], action: str
@@ -7637,6 +7963,7 @@ class TuiApp:
             cmd=["docker", "pull", full_ref],
             close_keys=(27, ord("q"), ord("Q")),
             on_done=_on_pull_done,
+            on_copy=lambda txt, r=full_ref: self._copy_text(f"Pull Log {r}", txt),
         )
 
     def _open_image_pull(self, snapshot: MonitorSnapshot) -> None:
@@ -7714,7 +8041,11 @@ class TuiApp:
                     ("SIZE", c.size or "-"),
                     ("LABELS", c.labels or "-"),
                 ]
-                self._inspect_modal = InspectModal(f"INSPECT CONTAINER: {c.names}", fields)
+                self._inspect_modal = InspectModal(
+                    f"INSPECT CONTAINER: {c.names}",
+                    fields,
+                    on_copy=lambda txt, n=c.names: self._copy_text(f"Inspect {n}", txt),
+                )
             else:
                 if not images:
                     return
@@ -7726,10 +8057,12 @@ class TuiApp:
                         ("TAG COUNT", str(row.tag_count)),
                         ("TOTAL DISK USAGE (UNIQUE ID)", row.summary_size),
                         ("IN USE (EXTRA)", "U (하위 태그 중 사용 중 존재)" if row.summary_extra == "U" else "-"),
-                        ("안내", "Enter 또는 Space 키로 이 Repository 그룹을 접거나 펼칠 수 있습니다."),
+                        ("안내", "Space 키로 이 Repository 그룹을 접거나 펼칠 수 있습니다."),
                     ]
                     self._inspect_modal = InspectModal(
-                        f"INSPECT IMAGE GROUP: {row.group_repo}", fields
+                        f"INSPECT IMAGE GROUP: {row.group_repo}",
+                        fields,
+                        on_copy=lambda txt, r=row.group_repo: self._copy_text(f"Inspect {r}", txt),
                     )
                     return
                 img = row.image
@@ -7744,7 +8077,9 @@ class TuiApp:
                     ("CONTAINERS", img.containers or "-"),
                 ]
                 self._inspect_modal = InspectModal(
-                    f"INSPECT IMAGE: {img.repository}:{img.tag}", fields
+                    f"INSPECT IMAGE: {img.repository}:{img.tag}",
+                    fields,
+                    on_copy=lambda txt, ref=f"{img.repository}:{img.tag}": self._copy_text(f"Inspect {ref}", txt),
                 )
         else:
             if not bridges:
@@ -7771,7 +8106,11 @@ class TuiApp:
                 ),
                 ("CONNECTED CONTAINERS", ep_lines),
             ]
-            self._inspect_modal = InspectModal(f"INSPECT BRIDGE: {net.name}", fields)
+            self._inspect_modal = InspectModal(
+                f"INSPECT BRIDGE: {net.name}",
+                fields,
+                on_copy=lambda txt, n=net.name: self._copy_text(f"Inspect {n}", txt),
+            )
 
     def _open_column_modal(self) -> None:
         target_table = self.active_tab if self.focus_panel == 0 else "bridges"
@@ -8585,6 +8924,34 @@ class TuiApp:
                                     cs, is_, bs
                                 ),
                             ),
+                            ContextMenuItem(
+                                key="y",
+                                label="[Y] Copy All Info",
+                                enabled=True,
+                                action=lambda r=rec: self._copy_text(
+                                    f"Container {r.names}", format_container_copy_text(r)
+                                ),
+                            ),
+                            ContextMenuItem(
+                                key="",
+                                label="Copy Name",
+                                enabled=bool(rec.names),
+                                action=lambda r=rec: self._copy_text("Container Name", r.names),
+                            ),
+                            ContextMenuItem(
+                                key="",
+                                label="Copy Container ID",
+                                enabled=bool(rec.id_short and rec.id_short != "-"),
+                                action=lambda r=rec: self._copy_text("Container ID", r.id_short),
+                            ),
+                            ContextMenuItem(
+                                key="",
+                                label="Copy Image",
+                                enabled=bool(rec.image),
+                                action=lambda r=rec: self._copy_text(
+                                    "Container Image", strip_image_digest(r.image)
+                                ),
+                            ),
                         ]
                         self._context_menu = ContextMenuModal(
                             title=f"CONTAINER: {truncate_display(rec.names, 22)}",
@@ -8632,6 +8999,20 @@ class TuiApp:
                                     cs, is_, bs
                                 ),
                             ),
+                            ContextMenuItem(
+                                key="y",
+                                label="[Y] Copy Group Info",
+                                enabled=True,
+                                action=lambda rw=row: self._copy_text(
+                                    f"Image Group {rw.group_repo}", format_image_copy_text(rw)
+                                ),
+                            ),
+                            ContextMenuItem(
+                                key="",
+                                label="Copy Repository",
+                                enabled=bool(row.group_repo),
+                                action=lambda repo=row.group_repo: self._copy_text("Repository", repo),
+                            ),
                         ]
                         self._context_menu = ContextMenuModal(
                             title=f"GROUP: {truncate_display(row.group_repo, 24)}",
@@ -8667,6 +9048,28 @@ class TuiApp:
                                 action=lambda cs=c_snap, is_=i_snap, bs=b_snap: self._open_inspect_modal(
                                     cs, is_, bs
                                 ),
+                            ),
+                            ContextMenuItem(
+                                key="y",
+                                label="[Y] Copy All Info",
+                                enabled=True,
+                                action=lambda rw=row, im=img: self._copy_text(
+                                    f"Image {im.repository}:{im.tag}", format_image_copy_text(rw)
+                                ),
+                            ),
+                            ContextMenuItem(
+                                key="",
+                                label="Copy Image:Tag",
+                                enabled=True,
+                                action=lambda im=img: self._copy_text(
+                                    "Image:Tag", f"{im.repository}:{im.tag}"
+                                ),
+                            ),
+                            ContextMenuItem(
+                                key="",
+                                label="Copy Image ID",
+                                enabled=bool(img.id_short),
+                                action=lambda im=img: self._copy_text("Image ID", im.id_short),
                             ),
                         ]
                         ref_title = f"{img.repository}:{img.tag}"
@@ -8741,6 +9144,32 @@ class TuiApp:
                                 cs, is_, bs
                             ),
                         ),
+                        ContextMenuItem(
+                            key="y",
+                            label="[Y] Copy All Info",
+                            enabled=True,
+                            action=lambda n=net: self._copy_text(
+                                f"Bridge {n.name}", format_bridge_copy_text(n)
+                            ),
+                        ),
+                        ContextMenuItem(
+                            key="",
+                            label="Copy Name",
+                            enabled=bool(net.name),
+                            action=lambda n=net: self._copy_text("Bridge Name", n.name),
+                        ),
+                        ContextMenuItem(
+                            key="",
+                            label="Copy Subnet",
+                            enabled=bool(net.subnet and net.subnet != "-"),
+                            action=lambda n=net: self._copy_text("Subnet", n.subnet),
+                        ),
+                        ContextMenuItem(
+                            key="",
+                            label="Copy Gateway",
+                            enabled=bool(net.gateway and net.gateway != "-"),
+                            action=lambda n=net: self._copy_text("Gateway", n.gateway),
+                        ),
                     ]
                     self._context_menu = ContextMenuModal(
                         title=f"BRIDGE: {truncate_display(net.name, 22)}",
@@ -8764,6 +9193,105 @@ class TuiApp:
                 anchor_x=mx,
                 anchor_y=my,
             )
+            return
+
+        # 3) 하단 우측 [4] NETWORK 상세 영역 우클릭
+        bd = layout.bridge_detail
+        if bd.y <= my < bd.y + bd.h and bd.x <= mx < bd.x + bd.w:
+            self.focus_panel = 2
+            if bridges and 0 <= self.sel_bridge < len(bridges):
+                net = bridges[self.sel_bridge]
+                c_snap = list(containers)
+                i_snap = list(images)
+                b_snap = list(bridges)
+                items = [
+                    ContextMenuItem(
+                        key="y",
+                        label="[Y] Copy Network Detail",
+                        enabled=True,
+                        action=lambda n=net: self._copy_text(
+                            f"Network {n.name}", format_bridge_copy_text(n)
+                        ),
+                    ),
+                    ContextMenuItem(
+                        key="",
+                        label="Copy Subnet / Gateway",
+                        enabled=bool(net.subnet and net.subnet != "-"),
+                        action=lambda n=net: self._copy_text(
+                            f"Subnet/GW ({n.name})", f"Subnet: {n.subnet}\nGateway: {n.gateway}"
+                        ),
+                    ),
+                    ContextMenuItem(
+                        key="",
+                        label="Copy Containers IPs",
+                        enabled=bool(net.containers),
+                        action=lambda n=net: self._copy_text(
+                            f"Containers ({n.name})", format_bridge_containers_copy_text(n)
+                        ),
+                    ),
+                    ContextMenuItem(
+                        key="",
+                        label="[Enter] Inspect",
+                        enabled=True,
+                        action=lambda cs=c_snap, is_=i_snap, bs=b_snap: self._open_inspect_modal(
+                            cs, is_, bs
+                        ),
+                    ),
+                ]
+                self._context_menu = ContextMenuModal(
+                    title=f"NETWORK: {truncate_display(net.name, 22)}",
+                    items=items,
+                    anchor_x=mx,
+                    anchor_y=my,
+                )
+            return
+
+        # 4) 우측 [5] TERMINAL 영역 우클릭 (화면·스크롤백 복사 및 분할 메뉴)
+        tp_term = layout.terminal_pane
+        if tp_term is not None and tp_term.y <= my < tp_term.y + tp_term.h and tp_term.x <= mx < tp_term.x + tp_term.w:
+            self.focus_panel = 3
+            leaf = self._terminal_ws.find_leaf_at(mx, my) or self._terminal_ws.get_active_leaf()
+            if leaf is not None:
+                self._terminal_ws.active_pane_id = leaf.pane_id
+                lay_snap = layout
+                items = [
+                    ContextMenuItem(
+                        key="y",
+                        label="[Y] Copy Visible Screen",
+                        enabled=True,
+                        action=lambda lf=leaf: self._copy_text(
+                            f"Terminal [5.{lf.pane_id}] Screen",
+                            lf.pane.emulator.get_plain_text(include_scrollback=False),
+                        ),
+                    ),
+                    ContextMenuItem(
+                        key="a",
+                        label="[A] Copy All Scrollback",
+                        enabled=True,
+                        action=lambda lf=leaf: self._copy_text(
+                            f"Terminal [5.{lf.pane_id}] All",
+                            lf.pane.emulator.get_plain_text(include_scrollback=True),
+                        ),
+                    ),
+                    ContextMenuItem(
+                        key="",
+                        label="[F6] Split Horizontal (─)",
+                        enabled=True,
+                        action=lambda ly=lay_snap: self._split_terminal("H", ly),
+                    ),
+                    ContextMenuItem(
+                        key="",
+                        label="[F7] Split Vertical (│)",
+                        enabled=True,
+                        action=lambda ly=lay_snap: self._split_terminal("V", ly),
+                    ),
+                ]
+                self._context_menu = ContextMenuModal(
+                    title=f"TERMINAL [5.{leaf.pane_id}]",
+                    items=items,
+                    anchor_x=mx,
+                    anchor_y=my,
+                )
 
     def _handle_mouse(
         self,
@@ -8896,6 +9424,12 @@ class TuiApp:
         raw_char: str = "",
     ) -> None:
         if ch == -1 or ch == curses.KEY_RESIZE:
+            return
+
+        # 마우스 텍스트 선택 모드([F9]): F9 또는 Esc 입력 시 즉시 마우스 제어 복귀
+        if self._select_mode:
+            if ch in (curses.KEY_F9, 27):
+                self._toggle_select_mode(False)
             return
 
         # 텍스트 입력 모달(비밀번호/이미지명/브릿지 폼)과 [5] 내부 터미널 입력을 제외한
@@ -9138,6 +9672,9 @@ class TuiApp:
                 if new_id is not None:
                     self._set_note(f"내부 터미널 [5.{new_id}] 포커스 이동", duration=2.0)
                 return
+            if ch == curses.KEY_F9:
+                self._toggle_select_mode(True)
+                return
             nav_dir = _terminal_nav_direction_from_key(ch)
             if nav_dir is not None:
                 self._handle_terminal_nav(nav_dir, layout)
@@ -9150,6 +9687,12 @@ class TuiApp:
         # 글로벌 단축키
         if ch in (ord("q"), ord("Q")):
             self._action_modal = ConfirmQuitModal()
+            return
+        if ch in (ord("y"), ord("Y")):
+            self._copy_focused_panel(containers, images, bridges)
+            return
+        if ch == curses.KEY_F9:
+            self._toggle_select_mode(True)
             return
         if ch in (ord("w"), ord("W")):
             self._resize_mode = True
@@ -9397,26 +9940,7 @@ class TuiApp:
             pass
         stdscr.keypad(True)
         stdscr.timeout(150)
-        try:
-            wheel_up = getattr(curses, "BUTTON4_PRESSED", 0)
-            wheel_down = getattr(curses, "BUTTON5_PRESSED", 0x200000)
-            report_pos = getattr(curses, "REPORT_MOUSE_POSITION", 0)
-            curses.mousemask(
-                curses.BUTTON1_CLICKED
-                | curses.BUTTON1_PRESSED
-                | curses.BUTTON1_RELEASED
-                | curses.BUTTON3_CLICKED
-                | curses.BUTTON3_PRESSED
-                | wheel_up
-                | wheel_down
-                | report_pos
-            )
-            curses.mouseinterval(0)
-            # xterm Any-Event Mouse Tracking (Hover 및 드래그 이동 좌표 실시간 수신)
-            sys.stdout.write("\x1b[?1003h")
-            sys.stdout.flush()
-        except Exception:
-            pass
+        self._set_mouse_tracking(True)
         colors = self._init_colors()
         renderer = PanelRenderer(colors)
 
@@ -9605,6 +10129,7 @@ class TuiApp:
                         layout.footer,
                         status_note=note,
                         resize_mode=self._resize_mode,
+                        select_mode=self._select_mode,
                         terminal_focused=(self.focus_panel == 3 and layout.terminal_pane is not None),
                         terminal_eligible=layout.terminal_eligible,
                         terminal_open=self._terminal_open,
@@ -9817,7 +10342,7 @@ TUI 단축키:
   1 / 2 / 3 / 4 / 5        [1] 컨테이너 / [2] 이미지 / [3] 브릿지 / [4] 상세 / [5] 내부 터미널 이동
   마우스 좌클릭             패널·탭·행 선택, 컬럼 헤더 클릭 정렬 토글(▲/▼), 최상단 타이틀 클릭 도움말 열기
   마우스 휠 상/하           커서 위치 패널·내부 터미널 및 모달 상/하 스크롤 (기본 3줄, 포커스 변경 없음)
-  마우스 우클릭             [1]/[2]/[3] 컨텍스트 메뉴 열기, 컬럼 설정(F2/c) 좌측 해제·우측 설정 (터미널 메뉴: Shift+우클릭)
+  마우스 우클릭             [1]~[5] 컨텍스트 메뉴(제어·세부 텍스트 복사) 열기, 컬럼 설정(F2/c) 좌측 해제·우측 설정 (터미널 기본 메뉴: Shift+우클릭)
   ↑ / ↓ / PgUp / PgDn      행 선택 및 스크롤 이동
   ← / →                    [1],[2] 포커스 시 Panel [1]<->[2] 전환 / [3],[4] 포커스 시 넓이 조절
   Shift+↑ / Shift+↓        [1]~[4] 상/하 패널 높이 조절 (config.json 자동 저장)
@@ -9827,6 +10352,8 @@ TUI 단축키:
   w                        리사이즈 모드 토글 (일반 방향키 ↑/↓/←/→ 로 높이·넓이·터미널 비율 조절)
   [ / ]                    긴 컬럼 텍스트 가로 스크롤 ([1], [2], [3] 공통)
   Enter                    선택 항목 전체 필드 Inspect 상세 팝업 열기 ([1], [2] 그룹 포함, [3], [4] 공통)
+  y / Y (한글 ㅛ)          현재 선택 항목·상세 패널·팝업(Inspect/Issues/Logs) 텍스트 클립보드 복사 (OS 클립보드 + SSH OSC 52)
+  F9                       마우스 텍스트 선택 모드 토글 (마우스 캡처 일시 해제 → 드래그 자유 복사, F9/Esc 복귀)
   F2 또는 c                htop 스타일 컬럼 표시/순서 설정 모달 열기 (마우스 좌/우클릭 지원)
   F3 또는 o                프로그램 전체 설정 모달 열기 (휠 줄 수·갱신 주기·필터·분할 비율·터미널 임계값 저장)
   F4 / Ctrl+]              우측 내부 터미널([5]) 열기·숨김 토글(exit 시 즉시 닫기) / 터미널 포커스 탈출
