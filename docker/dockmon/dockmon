@@ -56,7 +56,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.14.9"
+SCRIPT_FILE_VERSION = "2026.12.14.10"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -455,6 +455,7 @@ class GeneralConfig:
     split_ratio_terminal: float = DEFAULT_SPLIT_RATIO_TERMINAL
     osc52_copy_popup: str = "auto"  # 'auto' | 'off' | 'on'
     clipboard_bridge_port: int = DEFAULT_CLIPBOARD_BRIDGE_PORT
+    drag_select_action: str = "menu"  # 'menu' | 'auto_copy'
 
 
 @dataclass
@@ -895,6 +896,10 @@ class ColumnManager:
                     self.general.clipboard_bridge_port = b_port
             except (TypeError, ValueError):
                 pass
+            if "drag_select_action" in gen:
+                ds_act = str(gen.get("drag_select_action", "menu")).strip().lower()
+                if ds_act in ("menu", "auto_copy"):
+                    self.general.drag_select_action = ds_act
 
         tables = data.get("tables", {})
         if isinstance(tables, dict):
@@ -6511,6 +6516,7 @@ class GeneralSettingsModal:
         ("terminal_min_cols", "내부 터미널 최소 폭 (cols)", "0: 제한 해제 / 90~300 cols (기본: 140 ≈ 1100px)"),
         ("split_ratio_terminal", "좌/우 내부 터미널 분할 비율", "0.35 ~ 0.75 (기본: 0.56)"),
         ("osc52_copy_popup", "OSC52 복사 시 팝업 표시", "AUTO: DA2 자동 판별(Konsole·Tabby 생략 / VTE<0.78 폴백) · OFF · ON"),
+        ("drag_select_action", "드래그 선택 완료 동작", "MENU: Copy/Paste 미니 메뉴 표시 / AUTO: 놓자마자 즉시 복사"),
     ]
 
     def __init__(self, current: GeneralConfig, config_path: Path) -> None:
@@ -6546,6 +6552,12 @@ class GeneralSettingsModal:
             if mode == "on":
                 return "< ON (항상 표시) >"
             return "< AUTO (자동 판별) >"
+        if key == "drag_select_action":
+            return (
+                "< AUTO (즉시 복사) >"
+                if self.draft.drag_select_action == "auto_copy"
+                else "< MENU (미니 메뉴) >"
+            )
         return "-"
 
     def _adjust(self, direction: int) -> None:
@@ -6588,6 +6600,10 @@ class GeneralSettingsModal:
             modes = ("auto", "off", "on")
             cur_idx = modes.index(self.draft.osc52_copy_popup) if self.draft.osc52_copy_popup in modes else 0
             self.draft.osc52_copy_popup = modes[(cur_idx + (1 if direction >= 0 else -1)) % len(modes)]
+        elif key == "drag_select_action":
+            self.draft.drag_select_action = (
+                "auto_copy" if self.draft.drag_select_action == "menu" else "menu"
+            )
 
     def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
         max_y, max_x = stdscr.getmaxyx()
@@ -7667,6 +7683,17 @@ class EmbeddedTerminalPane:
         except OSError:
             pass
 
+    def send_bytes(self, data: bytes) -> bool:
+        """UTF-8 텍스트 또는 Bracketed Paste 바이트 시퀀스를 PTY에 안전하게 전송합니다."""
+        if not self.is_alive or not data or self._master_fd is None:
+            return False
+        self.emulator.scroll_offset = 0
+        try:
+            os.write(self._master_fd, data)
+            return True
+        except OSError:
+            return False
+
     def scroll_wheel(self, delta: int) -> None:
         self.emulator.scroll_wheel(delta)
 
@@ -8588,6 +8615,7 @@ class TuiApp:
         self._terminal_ws: TerminalWorkspace = TerminalWorkspace()
         self._was_terminal_auto_hidden: bool = False
         self._drag_state: Optional[Dict[str, Any]] = None
+        self._pending_selection: Optional[Dict[str, Any]] = None
         self._hover_target: Optional[Tuple[Any, ...]] = None
         self._hover_note: str = ""
         self._pointer_shape: str = "default"
@@ -10122,6 +10150,99 @@ class TuiApp:
 
         return False
 
+    def _paste_text_to_terminal(self, text: str) -> bool:
+        """선택된 텍스트를 활성 내부 터미널([5.x])에 안전하게 붙여넣습니다.
+        단일 줄은 끝 개행을 제거하고, 다중 줄은 Bracketed Paste로 감싸 의도치 않은 즉시 실행을 방지합니다.
+        """
+        if not self._terminal_open:
+            self._set_note("내부 터미널([5])이 열려 있지 않습니다.")
+            return False
+        leaf = self._terminal_ws.find_leaf(self._terminal_ws.active_pane_id)
+        if leaf is None:
+            leaves = self._terminal_ws.all_leaves()
+            leaf = leaves[0] if leaves else None
+        if leaf is None:
+            self._set_note("활성 내부 터미널을 찾을 수 없습니다.")
+            return False
+
+        clean = text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+        if not clean:
+            self._set_note("붙여넣을 텍스트가 비어 있습니다.")
+            return False
+
+        if "\n" in clean:
+            safe_body = clean.replace("\x1b[201~", "")
+            payload = ("\x1b[200~" + safe_body + "\x1b[201~").encode("utf-8")
+        else:
+            payload = clean.encode("utf-8")
+
+        if not leaf.pane.send_bytes(payload):
+            self._set_note(f"터미널 [5.{leaf.pane_id}] 붙여넣기 실패 (세션 비활성)")
+            return False
+
+        self.focus_panel = 3
+        self._terminal_ws.active_pane_id = leaf.pane_id
+        line_cnt = clean.count("\n") + 1
+        char_cnt = len(clean)
+        detail = f"{line_cnt}줄, {char_cnt}자" if line_cnt > 1 else f"{char_cnt}자"
+        self._set_note(f"터미널 [5.{leaf.pane_id}]에 붙여넣기 완료 ({detail})", duration=4.0)
+        return True
+
+    def _open_selection_context_menu(
+        self,
+        label: str,
+        selected_txt: str,
+        anchor_x: int,
+        anchor_y: int,
+        layout: DashboardLayout,
+        selection_meta: Dict[str, Any],
+    ) -> None:
+        """Ctrl+좌클릭 드래그 완료 시 선택 하이라이트를 유지한 채 Copy / Paste to Terminal / Cancel 미니 메뉴를 엽니다."""
+        self._pending_selection = selection_meta
+        line_cnt = selected_txt.count("\n") + 1
+        char_cnt = len(selected_txt)
+        summary = f"{line_cnt}줄, {char_cnt}자" if line_cnt > 1 else f"{char_cnt}자"
+
+        items: List[ContextMenuItem] = [
+            ContextMenuItem(
+                key="y",
+                label="[Enter/Y] Copy",
+                enabled=True,
+                action=lambda lbl=label, txt=selected_txt: self._copy_text(f"{lbl} Selection", txt),
+            )
+        ]
+
+        if self._terminal_open and layout.terminal_pane is not None:
+            active_leaf = self._terminal_ws.find_leaf(self._terminal_ws.active_pane_id)
+            if active_leaf is None:
+                leaves = self._terminal_ws.all_leaves()
+                active_leaf = leaves[0] if leaves else None
+            pane_tag = f"[5.{active_leaf.pane_id}]" if active_leaf is not None else "[5]"
+            items.append(
+                ContextMenuItem(
+                    key="p",
+                    label=f"[P] Paste to {pane_tag}",
+                    enabled=(active_leaf is not None and active_leaf.pane.is_alive),
+                    action=lambda txt=selected_txt: self._paste_text_to_terminal(txt),
+                )
+            )
+
+        items.append(
+            ContextMenuItem(
+                key="q",
+                label="[Esc] Cancel",
+                enabled=True,
+                action=None,
+            )
+        )
+
+        self._context_menu = ContextMenuModal(
+            title=f"SELECTION ({summary})",
+            items=items,
+            anchor_x=anchor_x,
+            anchor_y=anchor_y,
+        )
+
     def _finish_drag(
         self,
         mx: int,
@@ -10165,7 +10286,22 @@ class TuiApp:
                         int(start[0]), int(start[1]), int(end[0]), int(end[1])
                     )
                     if selected_txt.strip():
-                        self._copy_text(f"Terminal [5.{pane_id}] Selection", selected_txt)
+                        if self.col_mgr.general.drag_select_action == "auto_copy":
+                            self._copy_text(f"Terminal [5.{pane_id}] Selection", selected_txt)
+                        else:
+                            self._open_selection_context_menu(
+                                f"Terminal [5.{pane_id}]",
+                                selected_txt,
+                                mx,
+                                my,
+                                layout,
+                                {
+                                    "kind": "term_select",
+                                    "pane_id": pane_id,
+                                    "start": start,
+                                    "end": end,
+                                },
+                            )
             return
         elif kind == "panel_select":
             moved = bool(ds.get("moved"))
@@ -10185,7 +10321,22 @@ class TuiApp:
                     inner_rect, int(start[0]), int(start[1]), int(end[0]), int(end[1])
                 )
                 if selected_txt.strip():
-                    self._copy_text(f"{label} Selection", selected_txt)
+                    if self.col_mgr.general.drag_select_action == "auto_copy":
+                        self._copy_text(f"{label} Selection", selected_txt)
+                    else:
+                        self._open_selection_context_menu(
+                            label,
+                            selected_txt,
+                            mx,
+                            my,
+                            layout,
+                            {
+                                "kind": "panel_select",
+                                "inner_rect": inner_rect,
+                                "start": start,
+                                "end": end,
+                            },
+                        )
             elif not moved and renderer is not None:
                 # 이동 없는 단순 좌클릭은 기존 행 선택·컬럼 헤더 정렬·포커스 전환으로 위임
                 self._handle_mouse(click_x, click_y, layout, renderer, containers, images, bridges)
@@ -10273,13 +10424,24 @@ class TuiApp:
     def _render_panel_selection_overlay(
         self, stdscr: Any, colors: Dict[str, int]
     ) -> None:
-        """[1]~[4] 패널 내부 드래그 텍스트 선택 영역을 A_REVERSE 반전 하이라이트로 표시합니다."""
-        ds = self._drag_state
-        if ds is None or ds.get("kind") != "panel_select" or not ds.get("moved"):
+        """[1]~[4] 패널 내부 드래그 텍스트 선택 영역(드래그 중 또는 미니 메뉴 대기 중)을 A_REVERSE 반전 하이라이트로 표시합니다."""
+        src: Optional[Dict[str, Any]] = None
+        if (
+            self._drag_state is not None
+            and self._drag_state.get("kind") == "panel_select"
+            and self._drag_state.get("moved")
+        ):
+            src = self._drag_state
+        elif (
+            self._pending_selection is not None
+            and self._pending_selection.get("kind") == "panel_select"
+        ):
+            src = self._pending_selection
+        if src is None:
             return
-        inner = ds.get("inner_rect")
-        start = ds.get("start")
-        end = ds.get("end")
+        inner = src.get("inner_rect")
+        start = src.get("start")
+        end = src.get("end")
         if not (isinstance(inner, PanelRect) and isinstance(start, tuple) and isinstance(end, tuple)):
             return
         r1, c1 = int(start[1]), int(start[0])
@@ -10560,6 +10722,7 @@ class TuiApp:
             return
 
         self._context_menu = None
+        self._pending_selection = None
         if layout.too_small:
             return
 
@@ -11015,6 +11178,7 @@ class TuiApp:
             keep_open, action = self._context_menu.handle_click(mx, my)
             if not keep_open:
                 self._context_menu = None
+                self._pending_selection = None
                 if action is not None:
                     action()
             return
@@ -11189,6 +11353,7 @@ class TuiApp:
             keep_open, action = self._context_menu.handle_key(ch)
             if not keep_open:
                 self._context_menu = None
+                self._pending_selection = None
                 if action is not None:
                     action()
             return
@@ -11855,14 +12020,22 @@ class TuiApp:
                                     else None
                                 )
                                 term_selection: Optional[Tuple[int, Tuple[int, int], Tuple[int, int]]] = None
+                                term_sel_src: Optional[Dict[str, Any]] = None
                                 if (
                                     self._drag_state is not None
                                     and self._drag_state.get("kind") == "term_select"
                                     and self._drag_state.get("moved")
                                 ):
-                                    sp_id = self._drag_state.get("pane_id")
-                                    st_pt = self._drag_state.get("start")
-                                    en_pt = self._drag_state.get("end")
+                                    term_sel_src = self._drag_state
+                                elif (
+                                    self._pending_selection is not None
+                                    and self._pending_selection.get("kind") == "term_select"
+                                ):
+                                    term_sel_src = self._pending_selection
+                                if term_sel_src is not None:
+                                    sp_id = term_sel_src.get("pane_id")
+                                    st_pt = term_sel_src.get("start")
+                                    en_pt = term_sel_src.get("end")
                                     if (
                                         isinstance(sp_id, int)
                                         and isinstance(st_pt, tuple)
@@ -11885,6 +12058,11 @@ class TuiApp:
                                     self._render_panel_selection_overlay(stdscr, colors)
                                 else:
                                     self._render_drag_overlay(stdscr, layout, colors)
+                            elif (
+                                self._pending_selection is not None
+                                and self._pending_selection.get("kind") == "panel_select"
+                            ):
+                                self._render_panel_selection_overlay(stdscr, colors)
                             elif self._hover_target is not None:
                                 self._render_hover_overlay(stdscr, layout, colors)
 
