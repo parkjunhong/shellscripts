@@ -55,7 +55,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.14.5"
+SCRIPT_FILE_VERSION = "2026.12.14.6"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -4332,14 +4332,14 @@ class PanelRenderer:
 # ==============================================================================
 
 class CopyBufferView:
-    """SSH·Terminator(libvte<0.78) 등 OSC 52 미지원 환경에서도 테두리·타패널 간섭 없이
-    마우스 드래그+Ctrl+Shift+C로 깨끗하게 복사할 수 있는 중앙 컴팩트 무좌우테두리 팝업 뷰입니다."""
+    """SSH·Terminator(libvte<0.78) 등 OSC 52 미지원 환경에서도 바깥쪽 여백·테두리·공백 오염 없이
+    마우스 드래그+Ctrl+Shift+C로 100% 깨끗하게 복사할 수 있는 세로 컴팩트 가로 시트(x=0 + clrtoeol) 팝업 뷰입니다."""
 
     def __init__(self, title: str, text: str, osc52_sent: bool = False) -> None:
         self.title = title
         self.text = text
         self.osc52_sent = osc52_sent
-        self.lines: List[str] = text.splitlines() if text else [""]
+        self.lines: List[str] = [ln.rstrip() for ln in text.splitlines()] if text else [""]
         self.scroll_y: int = 0
         self._last_rect: Optional[PanelRect] = None
 
@@ -4347,71 +4347,83 @@ class CopyBufferView:
     def _wrap_lines_for_width(lines: Sequence[str], max_w: int) -> List[str]:
         """지정된 표시 폭을 초과하는 긴 줄이 잘리지 않도록 표시 폭 단위로 소프트 줄바꿈합니다."""
         if max_w <= 4:
-            return list(lines)
+            return [ln.rstrip() for ln in lines]
         wrapped: List[str] = []
         for raw in lines:
-            if not raw or display_width(raw) <= max_w:
-                wrapped.append(raw)
+            clean = raw.rstrip()
+            if not clean or display_width(clean) <= max_w:
+                wrapped.append(clean)
                 continue
             buf: List[str] = []
             w = 0
-            for ch in raw:
+            for ch in clean:
                 cw = char_width(ch)
                 if w + cw > max_w and buf:
-                    wrapped.append("".join(buf))
+                    wrapped.append("".join(buf).rstrip())
                     buf = [ch]
                     w = cw
                 else:
                     buf.append(ch)
                     w += cw
             if buf:
-                wrapped.append("".join(buf))
+                wrapped.append("".join(buf).rstrip())
         return wrapped if wrapped else [""]
+
+    @staticmethod
+    def _clear_row_eol(stdscr: Any, row: int) -> None:
+        """행 전체를 공백 문자 대신 clrtoeol(ANSI EL)로 비워 VTE 드래그 시 우측 빈 공간 선택을 방지합니다."""
+        if hasattr(stdscr, "move") and hasattr(stdscr, "clrtoeol"):
+            try:
+                stdscr.move(row, 0)
+                stdscr.clrtoeol()
+            except curses.error:
+                pass
 
     def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
         max_y, max_x = stdscr.getmaxyx()
         if max_y < 6 or max_x < 24:
             return
 
-        # 텍스트 길이에 맞춘 컴팩트 중앙 팝업 크기 산출 (최소 58열, 최대 max_x - 4열)
-        max_popup_w = max(24, max_x - 4)
-        min_popup_w = min(58, max_popup_w)
-        raw_max_w = max((display_width(ln) for ln in self.lines), default=0)
-        mw = max(min_popup_w, min(max_popup_w, raw_max_w + 4))
-        inner_w = max(16, mw - 4)
-
+        # 본문은 열 0(x=0)부터 출력하고 각 줄 끝은 clrtoeol()로 비워
+        # VTE/Terminator 스트림 드래그 시 좌·우 바깥 여백이나 선행·후행 공백이 전혀 선택되지 않도록 보장
+        inner_w = max(16, max_x - 2)
         display_lines = self._wrap_lines_for_width(self.lines, inner_w)
+        raw_max_w = max((display_width(ln) for ln in display_lines), default=0)
+        max_bar_w = max(24, max_x - 1)
+        min_bar_w = min(64, max_bar_w)
+        mw = max(min_bar_w, min(max_bar_w, raw_max_w + 4))
+
         max_body_h = max(3, min(max_y - 6, max(12, int(max_y * 0.65))))
         body_h = max(3, min(max_body_h, len(display_lines)))
         mh = min(max_y - 2, body_h + 4)
         body_h = max(1, mh - 4)
 
         my = max(1, (max_y - mh) // 2)
-        mx = max(0, (max_x - mw) // 2)
+        mx = 0
         self._last_rect = PanelRect(my, mx, mh, mw)
 
-        # 팝업이 차지하는 행(my .. my+mh-1)만 좌우 여백 전체를 공백으로 비워
-        # 다중 행 드래그 복사 시 인접 패널 문자나 │ 테두리가 절대 혼입되지 않도록 보장
-        # (상·하 배경 대시보드는 그대로 유지하여 중앙 팝업 시각 유지)
-        full_blank = " " * max_x
+        # 팝업이 차지하는 행(my .. my+mh-1)만 clrtoeol()로 정리 (상·하 대시보드 배경은 그대로 유지)
         for r in range(my, min(max_y, my + mh)):
-            safe_addstr(stdscr, r, 0, full_blank, colors["normal"])
+            self._clear_row_eol(stdscr, r)
 
-        # 상단 수평 구분선(━) + 타이틀 배지 (좌·우 세로 │ 벽 없음)
-        safe_addstr(stdscr, my, mx, "━" * mw, colors["border_focus"])
+        # 상단 수평 구분선(━) + 타이틀 배지 (좌측 정렬, 좌·우 세로 │ 벽 없음)
+        safe_addstr(stdscr, my, 0, "━" * mw, colors["border_focus"])
         tag = "OSC52 · " if self.osc52_sent else ""
-        title_badge = truncate_display(f" COPY: {self.title} ({tag}드래그 + Ctrl+Shift+C) ", max(8, mw - 4))
-        safe_addstr(stdscr, my, mx + 2, title_badge, colors["tab_active"])
+        title_badge = truncate_display(
+            f" COPY: {self.title} ({tag}드래그 + Ctrl+Shift+C) ", max(8, mw - 2)
+        )
+        safe_addstr(stdscr, my, 1, title_badge, colors["tab_active"])
 
         max_scroll = max(0, len(display_lines) - body_h)
         self.scroll_y = max(0, min(self.scroll_y, max_scroll))
-        # 좌·우 테두리(│) 없이 순수 텍스트만 중앙 팝업 본문에 출력
+        # 열 0부터 후행 공백 없이 순수 텍스트만 출력하여 다중 줄 드래그 시 100% 원문 일치 보장
         for i in range(body_h):
             idx = self.scroll_y + i
             if idx >= len(display_lines):
                 break
-            line_txt = truncate_display(display_lines[idx], inner_w, ellipsis="")
-            safe_addstr(stdscr, my + 1 + i, mx + 2, line_txt, colors["normal"])
+            line_txt = truncate_display(display_lines[idx], inner_w, ellipsis="").rstrip()
+            if line_txt:
+                safe_addstr(stdscr, my + 1 + i, 0, line_txt, colors["normal"])
 
         # 하단 안내 바 + 하단 수평 구분선(━)
         scroll_info = (
@@ -4420,8 +4432,8 @@ class CopyBufferView:
             else ""
         )
         footer = f" 총 {len(self.lines)}줄 ({len(self.text)}자){scroll_info}  |  [↑/↓] 스크롤  [Esc/Enter/q] 닫기 "
-        safe_addstr(stdscr, my + mh - 2, mx, pad_display(footer, mw), colors["footer"])
-        safe_addstr(stdscr, my + mh - 1, mx, "━" * mw, colors["border_focus"])
+        safe_addstr(stdscr, my + mh - 2, 0, pad_display(footer, mw), colors["footer"])
+        safe_addstr(stdscr, my + mh - 1, 0, "━" * mw, colors["border_focus"])
 
     def handle_key(self, ch: int) -> bool:
         if ch in (27, 10, 13, curses.KEY_ENTER, ord("q"), ord("Q"), curses.KEY_F9):
@@ -6120,9 +6132,20 @@ class ContextMenuModal:
                 self.selected_idx = cand
                 return
 
-    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
+    def render(
+        self,
+        stdscr: Any,
+        colors: Dict[str, int],
+        area_w: Optional[int] = None,
+        area_x: int = 0,
+    ) -> None:
         max_y, max_x = stdscr.getmaxyx()
-        avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
+        min_x = max(0, min(max_x - 1, area_x))
+        avail_w = (
+            max(12, min(max_x - min_x, area_w))
+            if area_w is not None
+            else max(12, max_x - min_x)
+        )
         content_w = max(
             [display_width(self.title) + 4]
             + [display_width(f"  {it.label}  ") for it in self.items]
@@ -6133,7 +6156,8 @@ class ContextMenuModal:
         if mw < 10 or mh < 3:
             return
 
-        mx = min(max(0, self.anchor_x), max(0, avail_w - mw))
+        max_mx = max(min_x, min_x + avail_w - mw)
+        mx = min(max(min_x, self.anchor_x), max_mx)
         my = min(max(1, self.anchor_y), max(1, max_y - mh - 1))
         rect = PanelRect(my, mx, mh, mw)
         self._last_rect = rect
@@ -9358,11 +9382,21 @@ class TuiApp:
 
         return None
 
-    def _try_start_drag(self, mx: int, my: int, layout: DashboardLayout, is_pressed: bool) -> bool:
-        """경계선·터미널 타이틀바 드래그 및 전 패널([1]~[5]) 내부 경계 한정 텍스트 드래그 선택을 시작합니다."""
+    def _try_start_drag(
+        self,
+        mx: int,
+        my: int,
+        layout: DashboardLayout,
+        is_pressed: bool,
+        is_ctrl: bool = False,
+        is_shift: bool = False,
+    ) -> bool:
+        """경계선·터미널 타이틀바 드래그 및 전 패널([1]~[5]) Ctrl+좌클릭 내부 한정 텍스트 드래그 선택을 시작합니다."""
+        if is_shift:
+            return False
         hit = self._detect_hit_target(mx, my, layout)
         if hit is None:
-            if is_pressed:
+            if is_pressed and is_ctrl:
                 sel_target = self._find_selectable_panel_at(mx, my, layout)
                 if sel_target is not None:
                     label, inner_rect, pane_id, focus_idx = sel_target
@@ -9757,7 +9791,11 @@ class TuiApp:
             is_pressed = bool(bstate & curses.BUTTON1_PRESSED) and not bool(
                 bstate & curses.BUTTON1_CLICKED
             )
-            if self._try_start_drag(mx, my, layout, is_pressed=is_pressed):
+            is_ctrl = bool(bstate & getattr(curses, "BUTTON_CTRL", 0))
+            is_shift = bool(bstate & getattr(curses, "BUTTON_SHIFT", 0))
+            if self._try_start_drag(
+                mx, my, layout, is_pressed=is_pressed, is_ctrl=is_ctrl, is_shift=is_shift
+            ):
                 return True
             self._clear_hover()
             self._handle_mouse(mx, my, layout, renderer, containers, images, bridges)
@@ -11274,7 +11312,20 @@ class TuiApp:
                         elif self._col_modal is not None:
                             self._col_modal.render(stdscr, colors, area_w=modal_area_w)
                         elif self._context_menu is not None:
-                            self._context_menu.render(stdscr, colors, area_w=modal_area_w)
+                            if (
+                                layout.terminal_pane is not None
+                                and self._context_menu.anchor_x >= layout.terminal_pane.x
+                            ):
+                                self._context_menu.render(
+                                    stdscr,
+                                    colors,
+                                    area_x=layout.terminal_pane.x,
+                                    area_w=layout.terminal_pane.w,
+                                )
+                            else:
+                                self._context_menu.render(
+                                    stdscr, colors, area_x=0, area_w=modal_area_w
+                                )
 
                         if self._copy_view is not None:
                             self._copy_view.render(stdscr, colors)
