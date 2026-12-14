@@ -1,4 +1,4 @@
-.TH DOCKMON 1 "2026-12-14" "dockmon v1.1.0 (2026.12.14.4)" "User Commands"
+.TH DOCKMON 1 "2026-12-14" "dockmon v1.1.0 (2026.12.14.5)" "User Commands"
 .SH NAME
 dockmon \- Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링 도구
 
@@ -44,7 +44,7 @@ UI 입력 블로킹을 방지합니다.
 \fB[L/l]\fR로 \fBdocker logs \-f\fR ANSI 컬러 실시간 스트리밍 로그를 조회하며(컨테이너 종료 시 \fBWAITING\fR 대기 및 재시작/재생성 시 자동 재연결),
 \fBsystemd\fR 관리자 권한이 필요한 경우 TUI 내부 마스킹 비밀번호 모달로 인증합니다.
 \fB[2] IMAGES\fR에서 동일 Repository 다중 태그 트리 시각화(\fBt\fR 토글, \fBSpace\fR 접기/펼치기, 기본 \fBREPOSITORY\fR→\fBTAG\fR 알파벳 오름차순 정렬),
-\fB[G/g]\fR 이미지 다운로드(로컬 중복 검증 + 실시간 Pull), \fB[D/d]\fR 미사용 이미지 삭제를 지원합니다.
+\fB[P/p]\fR 이미지 Pull(로컬 중복 검증 + PTY 기반 실시간 레이어 진행률 바), \fB[D/d]\fR 미사용 이미지 삭제를 지원합니다.
 마우스 좌클릭(패널·탭·행 선택, 컬럼 헤더 클릭 정렬 토글, 최상단 버전 타이틀 도움말 링크),
 마우스 휠 상/하 스크롤(패널·모달 공통, 포커스 유지, 기본 3줄),
 마우스 우클릭 컨텍스트 메뉴 및 \fBF3\fR/\fBo\fR 전체 설정 모달을 지원합니다.
@@ -130,7 +130,7 @@ UI 입력 블로킹을 방지합니다.
 .B 마우스 드래그
 패널·내부 터미널 경계선 좌클릭 드래그로 실시간 높이/넓이 조절,
 내부 터미널 타이틀바 드래그로 다른 터미널에 5영역 도킹(중앙 위치 교환 / 상·하·좌·우 가장자리 재분할 배치),
-\fB[5] TERMINAL\fR 내부 드래그 시 해당 패인 경계 안쪽만 텍스트 선택·복사.
+\fB[1]\fR~\fB[5]\fR 모든 패널 내부 좌클릭 드래그 시 해당 패널 경계 안쪽만 텍스트 선택·복사(이동 없는 단순 클릭은 행 선택·컬럼 정렬 유지).
 .TP
 .B w
 리사이즈 모드 토글 (일반 방향키 \fB↑/↓/←/→\fR로 패널 높이·넓이 조절 및 \fBEsc/w\fR 종료).
@@ -143,10 +143,10 @@ UI 입력 블로킹을 방지합니다.
 .TP
 .B y / Y (한글 ㅛ)
 현재 포커스된 패널(\fB[1]\fR~\fB[4]\fR) 선택 항목 또는 팝업(\fBInspect\fR/\fBIssues\fR/\fBLogs\fR)의 텍스트를 복사합니다.
-로컬 OS 클립보드(\fBpbcopy\fR/\fBwl-copy\fR/\fBxclip\fR/\fBxsel\fR)로 즉시 복사하며, SSH·Terminator(\fBlibvte<0.78\fR) 등 OS CLI 미가용 환경에서는 \fBOSC 52\fR 전송과 동시에 좌·우 테두리 없는 전체폭 무테두리 \fBCOPY VIEW\fR를 자동 표시합니다.
+로컬 OS 클립보드(\fBpbcopy\fR/\fBwl-copy\fR/\fBxclip\fR/\fBxsel\fR)로 즉시 복사하며, SSH·Terminator(\fBlibvte<0.78\fR) 등 OS CLI 미가용 환경에서는 \fBOSC 52\fR 전송과 동시에 좌·우 테두리 없는 중앙 컴팩트 \fBCOPY VIEW\fR 팝업을 자동 표시합니다.
 .TP
 .B F9
-현재 포커스 패널(\fB[1]\fR~\fB[5]\fR) 또는 열린 팝업만의 순수 텍스트를 무테두리 \fBCOPY VIEW\fR 전체화면으로 열어 마우스 드래그 자유 복사 허용(\fBF9/Esc/Enter/q\fR 복귀).
+현재 포커스 패널(\fB[1]\fR~\fB[5]\fR) 또는 열린 팝업만의 순수 텍스트를 중앙 컴팩트 무좌우테두리 \fBCOPY VIEW\fR 팝업으로 열어 마우스 드래그 자유 복사 허용(\fBF9/Esc/Enter/q\fR 복귀).
 .TP
 .B F2 / c
 \fBhtop\fR 스타일 컬럼 표시 및 순서 설정 모달 열기 (\fB[1]\fR, \fB[2]\fR, \fB[3]\fR 공통, 마우스 좌/우클릭 지원).
@@ -168,7 +168,7 @@ UI 입력 블로킹을 방지합니다.
 Restart(재시작), Down(\fBcompose\fR 전용, \fBdown\fR 항목은 관리 목록 제거), Stop 제어 및 ANSI 컬러 실시간 로그(\fBtail \-f\fR) 모달 열기.
 .TP
 .B [2] P/p, D/d, t, Space
-이미지 Pull(\fBdocker pull\fR, 마우스 클릭·방향키 커서 편집·\fBdocker pull\fR 자동 제거·중복 및 OCI 메타데이터 태그 검증·실패 잔여 더미 자동 정리), 미사용 이미지(\fBEXTRA!=U\fR) 삭제 확인,
+이미지 Pull(\fBdocker pull\fR, PTY 기반 실시간 레이어 진행률 바 표시·마우스 클릭·방향키 커서 편집·\fBdocker pull\fR 자동 제거·중복 및 OCI 메타데이터 태그 검증·실패 잔여 더미 자동 정리), 미사용 이미지(\fBEXTRA!=U\fR) 삭제 확인,
 트리/플랫 뷰 전환(\fBt\fR), 다중 태그 Repository 그룹 접기/펼치기(\fBSpace\fR).
 .TP
 .B [3] N/n, E/e, D/d

@@ -55,13 +55,24 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.14.4"
+SCRIPT_FILE_VERSION = "2026.12.14.5"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
 CONFIG_SCHEMA_VERSION = 1
 DOCS_URL = "https://github.com/parkjunhong/shellscripts/blob/main/docker/dockmon/README.md"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
+
+_VERBOSE_MODE: bool = False
+
+
+def _debug_log(msg: str) -> None:
+    """--verbose 모드 활성화 시 진단 로그를 표준 에러(stderr)로 기록합니다."""
+    if _VERBOSE_MODE:
+        try:
+            print(f"[DEBUG] {msg}", file=sys.stderr)
+        except Exception:
+            pass
 
 MIN_REFRESH_INTERVAL = 0.5
 MAX_REFRESH_INTERVAL = 60.0
@@ -641,9 +652,38 @@ def _file_signature(path: Path) -> Optional[Tuple[int, int, int]]:
         return None
 
 
+def _atomic_write_text_0600(target_path: Path, content: str) -> None:
+    """소유자 전용 권한(0600)으로 임시 파일을 생성·기록 후 원자적으로 교체하며, 실패 시 tmp를 정리합니다."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.parent / f"{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd: Optional[int] = None
+    try:
+        fd = os.open(str(tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.chmod(str(tmp_path), 0o600)
+        except OSError:
+            pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = None
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 @contextmanager
 def _interprocess_lock(target_path: Path) -> Iterator[None]:
-    """전용 .lock 파일에 fcntl.flock 배타 락을 획득해 다중 인스턴스 간 원자적 RMW를 보장합니다."""
+    """전용 .lock 파일(0600)에 fcntl.flock 배타 락을 획득해 다중 인스턴스 간 원자적 RMW를 보장합니다."""
     if fcntl is None:
         yield
         return
@@ -651,9 +691,15 @@ def _interprocess_lock(target_path: Path) -> Iterator[None]:
     fh = None
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = open(lock_path, "a+", encoding="utf-8")
+        lfd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            os.chmod(str(lock_path), 0o600)
+        except OSError:
+            pass
+        fh = os.fdopen(lfd, "a+", encoding="utf-8")
         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-    except Exception:
+    except Exception as exc:
+        _debug_log(f"interprocess lock failed ({lock_path}): {exc}")
         if fh is not None:
             try:
                 fh.close()
@@ -666,8 +712,8 @@ def _interprocess_lock(target_path: Path) -> Iterator[None]:
         if fh is not None:
             try:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            except Exception:
-                pass
+            except Exception as exc:
+                _debug_log(f"interprocess unlock failed ({lock_path}): {exc}")
             try:
                 fh.close()
             except Exception:
@@ -875,16 +921,14 @@ class ColumnManager:
         }
         try:
             with _interprocess_lock(self.config_path):
-                self.config_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_path = self.config_path.parent / f"{self.config_path.name}.{os.getpid()}.tmp"
-                tmp_path.write_text(
+                _atomic_write_text_0600(
+                    self.config_path,
                     json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-                    encoding="utf-8",
                 )
-                os.replace(tmp_path, self.config_path)
                 self._last_sig = _file_signature(self.config_path)
             return True, str(self.config_path)
         except Exception as exc:
+            _debug_log(f"config save failed ({self.config_path}): {exc}")
             return False, str(exc)
 
     def get_visible_columns(self, table_name: str) -> List[ColumnSpec]:
@@ -1630,6 +1674,35 @@ def detect_container_launch_info(
     return LaunchInfo(mode="docker")
 
 
+_SAFE_SYSTEMD_UNIT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._:-]{0,254}$")
+
+
+def _is_safe_cli_token(val: str) -> bool:
+    """옵션 주입('-' 시작) 및 제어문자(NUL/개행)를 차단하는 안전한 CLI 인자 토큰 검증."""
+    if not val or val.startswith("-"):
+        return False
+    if any(ord(c) < 32 or ord(c) == 127 for c in val):
+        return False
+    return True
+
+
+def _is_safe_systemd_unit(unit: str) -> bool:
+    return bool(unit and _SAFE_SYSTEMD_UNIT_RE.match(unit))
+
+
+def _validate_compose_launch(launch: LaunchInfo) -> Optional[str]:
+    if launch.compose_project and not _is_safe_cli_token(launch.compose_project):
+        return f"안전하지 않은 compose project 이름입니다: {launch.compose_project}"
+    if launch.compose_service and not _is_safe_cli_token(launch.compose_service):
+        return f"안전하지 않은 compose service 이름입니다: {launch.compose_service}"
+    for cf in launch.compose_files:
+        if not _is_safe_cli_token(cf):
+            return f"안전하지 않은 compose 파일 경로입니다: {cf}"
+    if launch.compose_workdir and not _is_safe_cli_token(launch.compose_workdir):
+        return f"안전하지 않은 compose 작업 디렉토리 경로입니다: {launch.compose_workdir}"
+    return None
+
+
 def build_container_action_command(
     rec: ContainerRecord, action: str
 ) -> Tuple[Optional[List[str]], Optional[str], bool, str]:
@@ -1641,10 +1714,15 @@ def build_container_action_command(
         if rec.is_running:
             return None, None, False, "이미 실행 중인 컨테이너입니다."
         if launch.mode == "systemd" and launch.systemd_unit:
+            if not _is_safe_systemd_unit(launch.systemd_unit):
+                return None, None, False, f"유효하지 않은 systemd 유닛 이름입니다: {launch.systemd_unit}"
             if launch.systemd_scope == "user":
-                return ["systemctl", "--user", "start", launch.systemd_unit], None, False, ""
-            return ["systemctl", "start", launch.systemd_unit], None, (os.geteuid() != 0), ""
+                return ["systemctl", "--user", "start", "--", launch.systemd_unit], None, False, ""
+            return ["systemctl", "start", "--", launch.systemd_unit], None, (os.geteuid() != 0), ""
         if launch.mode == "compose":
+            v_err = _validate_compose_launch(launch)
+            if v_err:
+                return None, None, False, v_err
             cmd = ["docker", "compose"]
             for cf in launch.compose_files:
                 cmd.extend(["-f", cf])
@@ -1656,18 +1734,22 @@ def build_container_action_command(
             else:
                 cmd.append("start")
             if launch.compose_service:
-                cmd.append(launch.compose_service)
+                cmd.extend(["--", launch.compose_service])
             cwd = launch.compose_workdir if (launch.compose_workdir and Path(launch.compose_workdir).is_dir()) else None
             return cmd, cwd, False, ""
         if rec.is_virtual_down:
             return None, None, False, "단독 docker down 항목은 재기동 명령을 복원할 수 없습니다."
-        return ["docker", "start", rec.names], None, False, ""
+        if not _is_safe_cli_token(rec.names):
+            return None, None, False, f"유효하지 않은 컨테이너 이름입니다: {rec.names}"
+        return ["docker", "start", "--", rec.names], None, False, ""
 
     if action == "restart":
         if launch.mode == "systemd" and launch.systemd_unit:
+            if not _is_safe_systemd_unit(launch.systemd_unit):
+                return None, None, False, f"유효하지 않은 systemd 유닛 이름입니다: {launch.systemd_unit}"
             if launch.systemd_scope == "user":
-                return ["systemctl", "--user", "restart", launch.systemd_unit], None, False, ""
-            return ["systemctl", "restart", launch.systemd_unit], None, (os.geteuid() != 0), ""
+                return ["systemctl", "--user", "restart", "--", launch.systemd_unit], None, False, ""
+            return ["systemctl", "restart", "--", launch.systemd_unit], None, (os.geteuid() != 0), ""
         if rec.is_virtual_down:
             return (
                 None,
@@ -1676,6 +1758,9 @@ def build_container_action_command(
                 "down 상태 항목은 컨테이너가 없어 Restart할 수 없습니다 ([S/s] Start로 기동하세요).",
             )
         if launch.mode == "compose":
+            v_err = _validate_compose_launch(launch)
+            if v_err:
+                return None, None, False, v_err
             cmd = ["docker", "compose"]
             for cf in launch.compose_files:
                 cmd.extend(["-f", cf])
@@ -1683,19 +1768,26 @@ def build_container_action_command(
                 cmd.extend(["-p", launch.compose_project])
             cmd.append("restart")
             if launch.compose_service:
-                cmd.append(launch.compose_service)
+                cmd.extend(["--", launch.compose_service])
             cwd = launch.compose_workdir if (launch.compose_workdir and Path(launch.compose_workdir).is_dir()) else None
             return cmd, cwd, False, ""
-        return ["docker", "restart", rec.names], None, False, ""
+        if not _is_safe_cli_token(rec.names):
+            return None, None, False, f"유효하지 않은 컨테이너 이름입니다: {rec.names}"
+        return ["docker", "restart", "--", rec.names], None, False, ""
 
     if action == "stop":
         if rec.is_virtual_down or not rec.is_running:
             return None, None, False, "이미 중지(또는 down)된 컨테이너입니다."
         if launch.mode == "systemd" and launch.systemd_unit:
+            if not _is_safe_systemd_unit(launch.systemd_unit):
+                return None, None, False, f"유효하지 않은 systemd 유닛 이름입니다: {launch.systemd_unit}"
             if launch.systemd_scope == "user":
-                return ["systemctl", "--user", "stop", launch.systemd_unit], None, False, ""
-            return ["systemctl", "stop", launch.systemd_unit], None, (os.geteuid() != 0), ""
+                return ["systemctl", "--user", "stop", "--", launch.systemd_unit], None, False, ""
+            return ["systemctl", "stop", "--", launch.systemd_unit], None, (os.geteuid() != 0), ""
         if launch.mode == "compose":
+            v_err = _validate_compose_launch(launch)
+            if v_err:
+                return None, None, False, v_err
             cmd = ["docker", "compose"]
             for cf in launch.compose_files:
                 cmd.extend(["-f", cf])
@@ -1703,10 +1795,12 @@ def build_container_action_command(
                 cmd.extend(["-p", launch.compose_project])
             cmd.append("stop")
             if launch.compose_service:
-                cmd.append(launch.compose_service)
+                cmd.extend(["--", launch.compose_service])
             cwd = launch.compose_workdir if (launch.compose_workdir and Path(launch.compose_workdir).is_dir()) else None
             return cmd, cwd, False, ""
-        return ["docker", "stop", rec.names], None, False, ""
+        if not _is_safe_cli_token(rec.names):
+            return None, None, False, f"유효하지 않은 컨테이너 이름입니다: {rec.names}"
+        return ["docker", "stop", "--", rec.names], None, False, ""
 
     if action == "down":
         if rec.is_virtual_down:
@@ -1718,6 +1812,9 @@ def build_container_action_command(
                 False,
                 f"'{launch.mode}' 실행 방식은 Down을 지원하지 않습니다 (docker compose 전용).",
             )
+        v_err = _validate_compose_launch(launch)
+        if v_err:
+            return None, None, False, v_err
         cmd = ["docker", "compose"]
         for cf in launch.compose_files:
             cmd.extend(["-f", cf])
@@ -1801,6 +1898,7 @@ class ContainerRegistry:
         self._entries: Dict[str, Dict[str, Any]] = {}
         self._last_sig: Optional[Tuple[int, int, int]] = None
         self._last_reconcile: float = 0.0
+        self.last_error: str = ""
         self.load()
         self.reconcile(force=True)
 
@@ -1829,19 +1927,21 @@ class ContainerRegistry:
         return False
 
     def _save_locked(self) -> None:
-        """self._lock 및 _interprocess_lock 보유 상태에서 원자적으로 저장하고 시그니처를 갱신합니다."""
+        """self._lock 및 _interprocess_lock 보유 상태에서 원자적(0600)으로 저장하고 시그니처를 갱신합니다."""
         payload = {
             "version": 1,
             "containers": copy.deepcopy(self._entries),
         }
         try:
-            self.registry_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.registry_path.parent / f"{self.registry_path.name}.{os.getpid()}.tmp"
-            tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-            os.replace(tmp, self.registry_path)
+            _atomic_write_text_0600(
+                self.registry_path,
+                json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+            )
             self._last_sig = _file_signature(self.registry_path)
-        except Exception:
-            pass
+            self.last_error = ""
+        except Exception as exc:
+            self.last_error = str(exc)
+            _debug_log(f"registry save failed ({self.registry_path}): {exc}")
 
     def load(self) -> None:
         with self._lock:
@@ -2616,9 +2716,25 @@ class DataStore:
     def _worker_loop(self) -> None:
         while not self._stop_event.is_set():
             if not self.is_paused():
-                snap = self.collector.collect_once()
-                with self._lock:
-                    self._snapshot = snap
+                try:
+                    snap = self.collector.collect_once()
+                    with self._lock:
+                        self._snapshot = snap
+                except Exception as exc:
+                    _debug_log(f"DataStore worker collect_once error: {exc}")
+                    with self._lock:
+                        prev = self._snapshot
+                        self._snapshot = MonitorSnapshot(
+                            timestamp=datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            is_rootless=prev.is_rootless,
+                            mode_label=prev.mode_label,
+                            rootlesskit_pid=prev.rootlesskit_pid,
+                            containers=prev.containers,
+                            images=prev.images,
+                            networks=prev.networks,
+                            error=f"수집 스레드 오류: {exc}",
+                            docker_ok=False,
+                        )
             interval = self.get_interval()
             self._wake_event.wait(timeout=interval)
             self._wake_event.clear()
@@ -2631,14 +2747,32 @@ class DataStore:
 _ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _ANSI_CSI_RE = re.compile(r"\x1b\[([0-9;?]*)([A-Za-z])")
 _ANSI_OTHER_ESC_RE = re.compile(r"\x1b[@-Z\\-_]")
+_C1_CSI_RE = re.compile(r"\x9b[0-9;?]*[A-Za-z]")
+_CTRL_ALL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CTRL_KEEP_ESC_RE = re.compile(r"[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]")
+
+
+def sanitize_terminal_text(text: str) -> str:
+    """외부 Docker 출력의 터미널 이스케이프 시퀀스(OSC/CSI/ESC) 및 C0·C1 제어문자를 일괄 제거합니다."""
+    if not text:
+        return ""
+    cleaned = _ANSI_OSC_RE.sub("", text)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_OTHER_ESC_RE.sub("", cleaned)
+    cleaned = _C1_CSI_RE.sub("", cleaned)
+    cleaned = _CTRL_ALL_RE.sub("", cleaned)
+    return cleaned
+
 
 def strip_ansi_codes(text: str) -> str:
-    """ANSI 이스케이프 시퀀스(OSC/CSI/ESC)를 제거한 순수 평문 텍스트를 반환합니다."""
-    if not text or "\x1b" not in text:
+    """ANSI 이스케이프 시퀀스(OSC/CSI/ESC) 및 NUL/C1 제어문자를 제거한 순수 평문 텍스트를 반환합니다."""
+    if not text:
         return text
     cleaned = _ANSI_OSC_RE.sub("", text)
     cleaned = _ANSI_CSI_RE.sub("", cleaned)
     cleaned = _ANSI_OTHER_ESC_RE.sub("", cleaned)
+    cleaned = _C1_CSI_RE.sub("", cleaned)
+    cleaned = cleaned.replace("\x00", "")
     return cleaned
 
 
@@ -2845,6 +2979,8 @@ def parse_ansi_segments(
     if not line:
         return []
     cleaned = _ANSI_OSC_RE.sub("", line)
+    cleaned = _C1_CSI_RE.sub("", cleaned)
+    cleaned = _CTRL_KEEP_ESC_RE.sub("", cleaned)
     col_map = colors or {}
     default_attr = col_map.get("normal", 0)
 
@@ -3397,8 +3533,106 @@ class LayoutEngine:
 # [UI: Curses Safe Drawing & Panel Renderer]
 # ==============================================================================
 
+class ScreenTextBuffer:
+    """대시보드 패널([1]~[4])에 렌더링된 화면 문자를 (y, x) 셀 단위로 미러링하는 버퍼입니다.
+    모든 패널에서 패인 내부 경계로 한정된 마우스 드래그 텍스트 선택·추출에 사용됩니다."""
+
+    def __init__(self, rows: int = 24, cols: int = 80) -> None:
+        self.rows: int = max(1, rows)
+        self.cols: int = max(1, cols)
+        self.grid: List[List[str]] = [[" "] * self.cols for _ in range(self.rows)]
+
+    def resize_and_clear(self, rows: int, cols: int) -> None:
+        self.rows = max(1, rows)
+        self.cols = max(1, cols)
+        self.grid = [[" "] * self.cols for _ in range(self.rows)]
+
+    def write(self, y: int, x: int, text: str) -> None:
+        if y < 0 or y >= self.rows or not text:
+            return
+        row = self.grid[y]
+        cx = x
+        cols = self.cols
+        for ch in text:
+            if cx >= cols:
+                break
+            w = char_width(ch)
+            if w == 0:
+                continue
+            if cx >= 0:
+                if w == 2:
+                    if cx + 1 >= cols:
+                        break
+                    # 기존 와이드 문자의 뒷셀을 덮어쓸 때 앞셀 잔여물 정리
+                    if row[cx] == "" and cx > 0:
+                        row[cx - 1] = " "
+                    if cx + 2 < cols and row[cx + 2] == "":
+                        row[cx + 2] = " "
+                    row[cx] = ch
+                    row[cx + 1] = ""
+                else:
+                    if row[cx] == "" and cx > 0:
+                        row[cx - 1] = " "
+                    if cx + 1 < cols and row[cx + 1] == "":
+                        row[cx + 1] = " "
+                    row[cx] = ch
+            cx += w
+
+    def get_row_segment(self, sy: int, x_start: int, x_end: int) -> Tuple[int, str]:
+        """(sy, x_start..x_end) 범위의 화면 문자를 와이드 문자 경계 안전하게 추출합니다."""
+        if sy < 0 or sy >= self.rows:
+            return x_start, ""
+        row = self.grid[sy]
+        lo = max(0, min(self.cols - 1, x_start))
+        hi = max(0, min(self.cols - 1, x_end))
+        if lo > hi:
+            return lo, ""
+        if row[lo] == "" and lo > 0:
+            lo -= 1
+        chars: List[str] = []
+        c = lo
+        while c <= hi:
+            ch = row[c]
+            if ch:
+                chars.append(ch)
+            c += 1
+        return lo, "".join(chars)
+
+    def get_selected_text(
+        self, rect: PanelRect, start_col: int, start_row: int, end_col: int, end_row: int
+    ) -> str:
+        """지정된 패널 내부 영역(rect) 안의 (start..end) 상대 좌표 텍스트만 추출합니다."""
+        if rect.h <= 0 or rect.w <= 0:
+            return ""
+        r1, c1 = start_row, start_col
+        r2, c2 = end_row, end_col
+        if (r1, c1) > (r2, c2):
+            r1, c1, r2, c2 = r2, c2, r1, c1
+        r1 = max(0, min(rect.h - 1, r1))
+        r2 = max(0, min(rect.h - 1, r2))
+        out_lines: List[str] = []
+        for r in range(r1, r2 + 1):
+            sy = rect.y + r
+            if sy < 0 or sy >= self.rows:
+                out_lines.append("")
+                continue
+            lo = max(0, c1) if r == r1 else 0
+            hi = min(rect.w - 1, c2) if r == r2 else rect.w - 1
+            if lo > hi:
+                out_lines.append("")
+                continue
+            _, seg = self.get_row_segment(sy, rect.x + lo, rect.x + hi)
+            out_lines.append(seg.rstrip())
+        return "\n".join(out_lines)
+
+
+_ACTIVE_SCREEN_BUFFER: Optional[ScreenTextBuffer] = None
+
+
 def safe_addstr(stdscr: Any, y: int, x: int, text: str, attr: int = 0) -> None:
-    """터미널 경계를 벗어나지 않도록 안전하게 문자열을 출력합니다."""
+    """터미널 경계를 벗어나지 않도록 안전하게 문자열을 출력합니다 (NUL 제거 및 ValueError 방어 포함)."""
+    if "\x00" in text:
+        text = text.replace("\x00", "")
     max_y, max_x = stdscr.getmaxyx()
     if y < 0 or y >= max_y or x >= max_x:
         return
@@ -3413,9 +3647,11 @@ def safe_addstr(stdscr: Any, y: int, x: int, text: str, attr: int = 0) -> None:
     clipped = truncate_display(text, avail, ellipsis="")
     if not clipped:
         return
+    if _ACTIVE_SCREEN_BUFFER is not None:
+        _ACTIVE_SCREEN_BUFFER.write(y, x, clipped)
     try:
         stdscr.addstr(y, x, clipped, attr)
-    except curses.error:
+    except (curses.error, ValueError):
         pass
 
 
@@ -4097,7 +4333,7 @@ class PanelRenderer:
 
 class CopyBufferView:
     """SSH·Terminator(libvte<0.78) 등 OSC 52 미지원 환경에서도 테두리·타패널 간섭 없이
-    마우스 드래그+Ctrl+Shift+C로 100% 깨끗하게 복사할 수 있는 전체폭 무테두리 복사 뷰입니다."""
+    마우스 드래그+Ctrl+Shift+C로 깨끗하게 복사할 수 있는 중앙 컴팩트 무좌우테두리 팝업 뷰입니다."""
 
     def __init__(self, title: str, text: str, osc52_sent: bool = False) -> None:
         self.title = title
@@ -4105,37 +4341,87 @@ class CopyBufferView:
         self.osc52_sent = osc52_sent
         self.lines: List[str] = text.splitlines() if text else [""]
         self.scroll_y: int = 0
+        self._last_rect: Optional[PanelRect] = None
+
+    @staticmethod
+    def _wrap_lines_for_width(lines: Sequence[str], max_w: int) -> List[str]:
+        """지정된 표시 폭을 초과하는 긴 줄이 잘리지 않도록 표시 폭 단위로 소프트 줄바꿈합니다."""
+        if max_w <= 4:
+            return list(lines)
+        wrapped: List[str] = []
+        for raw in lines:
+            if not raw or display_width(raw) <= max_w:
+                wrapped.append(raw)
+                continue
+            buf: List[str] = []
+            w = 0
+            for ch in raw:
+                cw = char_width(ch)
+                if w + cw > max_w and buf:
+                    wrapped.append("".join(buf))
+                    buf = [ch]
+                    w = cw
+                else:
+                    buf.append(ch)
+                    w += cw
+            if buf:
+                wrapped.append("".join(buf))
+        return wrapped if wrapped else [""]
 
     def render(self, stdscr: Any, colors: Dict[str, int]) -> None:
         max_y, max_x = stdscr.getmaxyx()
-        stdscr.erase()
-        tag = "OSC52 전송됨 · " if self.osc52_sent else ""
-        header = (
-            f" [COPY VIEW: {self.title}] {tag}마우스 드래그 + Ctrl+Shift+C 복사 | "
-            "[↑/↓/PgUp/PgDn] 스크롤  [Esc/Enter/q] 복귀 "
-        )
-        safe_addstr(stdscr, 0, 0, pad_display(header, max_x), colors["header"])
+        if max_y < 6 or max_x < 24:
+            return
 
-        body_h = max(1, max_y - 2)
-        max_scroll = max(0, len(self.lines) - body_h)
+        # 텍스트 길이에 맞춘 컴팩트 중앙 팝업 크기 산출 (최소 58열, 최대 max_x - 4열)
+        max_popup_w = max(24, max_x - 4)
+        min_popup_w = min(58, max_popup_w)
+        raw_max_w = max((display_width(ln) for ln in self.lines), default=0)
+        mw = max(min_popup_w, min(max_popup_w, raw_max_w + 4))
+        inner_w = max(16, mw - 4)
+
+        display_lines = self._wrap_lines_for_width(self.lines, inner_w)
+        max_body_h = max(3, min(max_y - 6, max(12, int(max_y * 0.65))))
+        body_h = max(3, min(max_body_h, len(display_lines)))
+        mh = min(max_y - 2, body_h + 4)
+        body_h = max(1, mh - 4)
+
+        my = max(1, (max_y - mh) // 2)
+        mx = max(0, (max_x - mw) // 2)
+        self._last_rect = PanelRect(my, mx, mh, mw)
+
+        # 팝업이 차지하는 행(my .. my+mh-1)만 좌우 여백 전체를 공백으로 비워
+        # 다중 행 드래그 복사 시 인접 패널 문자나 │ 테두리가 절대 혼입되지 않도록 보장
+        # (상·하 배경 대시보드는 그대로 유지하여 중앙 팝업 시각 유지)
+        full_blank = " " * max_x
+        for r in range(my, min(max_y, my + mh)):
+            safe_addstr(stdscr, r, 0, full_blank, colors["normal"])
+
+        # 상단 수평 구분선(━) + 타이틀 배지 (좌·우 세로 │ 벽 없음)
+        safe_addstr(stdscr, my, mx, "━" * mw, colors["border_focus"])
+        tag = "OSC52 · " if self.osc52_sent else ""
+        title_badge = truncate_display(f" COPY: {self.title} ({tag}드래그 + Ctrl+Shift+C) ", max(8, mw - 4))
+        safe_addstr(stdscr, my, mx + 2, title_badge, colors["tab_active"])
+
+        max_scroll = max(0, len(display_lines) - body_h)
         self.scroll_y = max(0, min(self.scroll_y, max_scroll))
-        # 좌·우 테두리(│) 및 선행 여백 없이 열 0부터 순수 평문만 출력하여 드래그 복사 오염 원천 차단
+        # 좌·우 테두리(│) 없이 순수 텍스트만 중앙 팝업 본문에 출력
         for i in range(body_h):
             idx = self.scroll_y + i
-            if idx >= len(self.lines):
+            if idx >= len(display_lines):
                 break
-            line_txt = self.lines[idx]
-            if max_x > 1:
-                line_txt = truncate_display(line_txt, max_x - 1, ellipsis="")
-            safe_addstr(stdscr, 1 + i, 0, line_txt, colors["normal"])
+            line_txt = truncate_display(display_lines[idx], inner_w, ellipsis="")
+            safe_addstr(stdscr, my + 1 + i, mx + 2, line_txt, colors["normal"])
 
-        footer = (
-            f" 총 {len(self.lines)}줄 ({len(self.text)}자)"
-            + (f"  |  줄 {self.scroll_y + 1}-{min(len(self.lines), self.scroll_y + body_h)}/{len(self.lines)}" if max_scroll > 0 else "")
-            + "  |  [Esc/Enter/q/F9] 대시보드 복귀 "
+        # 하단 안내 바 + 하단 수평 구분선(━)
+        scroll_info = (
+            f"  |  줄 {self.scroll_y + 1}-{min(len(display_lines), self.scroll_y + body_h)}/{len(display_lines)}"
+            if max_scroll > 0
+            else ""
         )
-        if max_y >= 2:
-            safe_addstr(stdscr, max_y - 1, 0, pad_display(footer, max_x), colors["footer"])
+        footer = f" 총 {len(self.lines)}줄 ({len(self.text)}자){scroll_info}  |  [↑/↓] 스크롤  [Esc/Enter/q] 닫기 "
+        safe_addstr(stdscr, my + mh - 2, mx, pad_display(footer, mw), colors["footer"])
+        safe_addstr(stdscr, my + mh - 1, mx, "━" * mw, colors["border_focus"])
 
     def handle_key(self, ch: int) -> bool:
         if ch in (27, 10, 13, curses.KEY_ENTER, ord("q"), ord("Q"), curses.KEY_F9):
@@ -4750,7 +5036,7 @@ class BridgeFormModal:
 
 
 class CommandStreamModal:
-    """외부 명령어(docker logs -f / docker pull 등) 출력을 ANSI 컬러 지원으로 실시간 스트리밍하는 모달입니다."""
+    """외부 명령어(docker logs -f / docker pull 등) 출력을 ANSI 컬러·PTY 진행률 지원으로 실시간 스트리밍하는 모달입니다."""
 
     def __init__(
         self,
@@ -4759,17 +5045,23 @@ class CommandStreamModal:
         close_keys: Tuple[int, ...] = (27, ord("q"), ord("Q")),
         on_done: Optional[Callable[[bool], None]] = None,
         on_copy: Optional[Callable[[str], None]] = None,
+        use_pty: bool = False,
     ) -> None:
         self.title_prefix = title_prefix
         self.cmd = list(cmd)
         self.close_keys = close_keys
         self.on_done = on_done
         self.on_copy = on_copy
+        self.use_pty: bool = bool(use_pty and pty is not None)
         self._lock = threading.Lock()
         self._lines: Deque[str] = deque(maxlen=2500)
         self._stop_event = threading.Event()
         self._proc: Optional[subprocess.Popen] = None
         self._thread: Optional[threading.Thread] = None
+        self._master_fd: Optional[int] = None
+        self._emulator: Optional["MiniTerminalEmulator"] = None
+        self._pty_rows: int = 24
+        self._pty_cols: int = 100
         self.follow: bool = True
         self.scroll_y: int = 0
         self._last_max_scroll: int = 0
@@ -4779,7 +5071,33 @@ class CommandStreamModal:
         self._returncode: Optional[int] = None
         self.start()
 
+    def _apply_pty_winsize(self, fd: int, rows: int, cols: int) -> None:
+        if fcntl is None or termios is None:
+            return
+        try:
+            winsz = struct.pack("HHHH", max(4, rows), max(20, cols), 0, 0)
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, winsz)
+        except Exception as exc:
+            _debug_log(f"CommandStreamModal TIOCSWINSZ 설정 실패: {exc}")
+
+    def _resize_pty(self, rows: int, cols: int) -> None:
+        rows = max(4, rows)
+        cols = max(20, cols)
+        if rows == self._pty_rows and cols == self._pty_cols:
+            return
+        self._pty_rows = rows
+        self._pty_cols = cols
+        if self._emulator is not None:
+            self._emulator.resize(rows, cols)
+        with self._lock:
+            fd = self._master_fd
+        if fd is not None:
+            self._apply_pty_winsize(fd, rows, cols)
+
     def start(self) -> None:
+        if self.use_pty and pty is not None:
+            self._start_pty()
+            return
         try:
             self._proc = subprocess.Popen(
                 self.cmd,
@@ -4805,17 +5123,19 @@ class CommandStreamModal:
                 for line in proc.stdout:
                     if self._stop_event.is_set():
                         break
-                    # CR 진행 덮어쓰기 시 가시 텍스트가 있는 마지막 세그먼트 선택
+                    # CR 진행 덮어쓰기 시 가시 텍스트가 있는 마지막 세그먼트 선택 + NUL/C1 제어문자 차단
                     cr_parts = line.rstrip("\r\n").split("\r")
                     raw_seg = cr_parts[-1]
                     for part in reversed(cr_parts):
                         if any(t for t, _ in parse_ansi_segments(part)):
                             raw_seg = part
                             break
-                    clean = raw_seg.replace("\t", "    ")
+                    raw_seg = _C1_CSI_RE.sub("", raw_seg)
+                    clean = _CTRL_KEEP_ESC_RE.sub("", raw_seg.replace("\x00", "").replace("\t", "    "))
                     with self._lock:
                         self._lines.append(clean)
             except Exception as exc:
+                _debug_log(f"CommandStreamModal 파이프 읽기 예외: {exc}")
                 with self._lock:
                     self._lines.append(f"[ERROR] 스트림 읽기 중단: {exc}")
             finally:
@@ -4830,10 +5150,115 @@ class CommandStreamModal:
                 if self.on_done is not None and not self._stop_event.is_set():
                     try:
                         self.on_done(rc == 0)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _debug_log(f"CommandStreamModal on_done 콜백 예외: {exc}")
 
         self._thread = threading.Thread(target=_reader, daemon=True)
+        self._thread.start()
+
+    def _start_pty(self) -> None:
+        """PTY + MiniTerminalEmulator로 docker pull 등 다중 레이어 실시간 진행률 바를 렌더링합니다."""
+        master_fd: Optional[int] = None
+        slave_fd: Optional[int] = None
+        try:
+            master_fd, slave_fd = pty.openpty()
+            self._apply_pty_winsize(master_fd, self._pty_rows, self._pty_cols)
+            env = os.environ.copy()
+            env.setdefault("TERM", "xterm-256color")
+            self._proc = subprocess.Popen(
+                self.cmd,
+                shell=False,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            slave_fd = None
+            with self._lock:
+                self._master_fd = master_fd
+                self._emulator = MiniTerminalEmulator(rows=self._pty_rows, cols=self._pty_cols)
+        except Exception as exc:
+            _debug_log(f"CommandStreamModal PTY 시작 실패: {exc}")
+            for fd in (slave_fd, master_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            with self._lock:
+                self._master_fd = None
+                self._emulator = None
+                self._lines.append(f"[ERROR] PTY 명령 실행 실패: {exc}")
+                self._ended = True
+                self._returncode = 1
+            return
+
+        def _pty_reader() -> None:
+            proc = self._proc
+            emu = self._emulator
+            fd = master_fd
+            if proc is None or emu is None or fd is None:
+                return
+            try:
+                while not self._stop_event.is_set():
+                    try:
+                        rlist, _, _ = select.select([fd], [], [], 0.1)
+                    except (OSError, ValueError):
+                        break
+                    if rlist:
+                        try:
+                            chunk = os.read(fd, 4096)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        emu.feed_bytes(chunk)
+                    elif proc.poll() is not None:
+                        # 프로세스 종료 직후 남은 PTY 버퍼를 끝까지 소진
+                        while True:
+                            try:
+                                r2, _, _ = select.select([fd], [], [], 0.02)
+                            except (OSError, ValueError):
+                                break
+                            if not r2:
+                                break
+                            try:
+                                tail = os.read(fd, 4096)
+                            except OSError:
+                                break
+                            if not tail:
+                                break
+                            emu.feed_bytes(tail)
+                        break
+            except Exception as exc:
+                _debug_log(f"CommandStreamModal PTY 읽기 예외: {exc}")
+                emu.feed(f"\r\n[ERROR] PTY 스트림 읽기 중단: {exc}\r\n")
+            finally:
+                with self._lock:
+                    cur_fd = self._master_fd
+                    self._master_fd = None
+                if cur_fd is not None:
+                    try:
+                        os.close(cur_fd)
+                    except OSError:
+                        pass
+                rc = proc.wait() if proc.poll() is None else proc.returncode
+                ended_ts = datetime.datetime.now(datetime.timezone.utc).strftime(
+                    "%Y-%m-%dT%H:%M:%SZ"
+                )
+                with self._lock:
+                    self._ended = True
+                    self._ended_utc_ts = ended_ts
+                    self._returncode = rc
+                if self.on_done is not None and not self._stop_event.is_set():
+                    try:
+                        self.on_done(rc == 0)
+                    except Exception as exc:
+                        _debug_log(f"CommandStreamModal PTY on_done 예외: {exc}")
+
+        self._thread = threading.Thread(target=_pty_reader, daemon=True)
         self._thread.start()
 
     def close(self) -> None:
@@ -4851,6 +5276,14 @@ class CommandStreamModal:
             except Exception:
                 pass
             self._proc = None
+        with self._lock:
+            fd = self._master_fd
+            self._master_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         if self._thread is not None:
             self._thread.join(timeout=1.0)
             self._thread = None
@@ -4888,18 +5321,71 @@ class CommandStreamModal:
         self._last_rect = rect
 
         clear_rect(stdscr, rect, colors["modal_bg"])
+        inner_w = mw - 2
+        content_h = mh - 3
+
         with self._lock:
+            emu = self._emulator
             snapshot_lines = list(self._lines)
             ended = self._ended
             rc = self._returncode
 
-        follow_tag = "FOLLOW: ON" if self.follow else "FOLLOW: OFF"
         stream_tag, title_attr = self._stream_status_display(ended, rc, colors)
+
+        if emu is not None:
+            self._resize_pty(content_h, inner_w)
+            view, _, _, _, scroll_off = emu.snapshot_view()
+            follow_tag = "FOLLOW: ON" if scroll_off == 0 else f"SCROLL: -{scroll_off}"
+            title = f"{self.title_prefix} [{stream_tag} | {follow_tag} | PTY]"
+            draw_box_border(stdscr, rect, colors["border_focus"], title=title, title_attr=title_attr)
+
+            has_any_text = False
+            for r_idx in range(min(content_h, len(view))):
+                row_cells = view[r_idx]
+                y = my + 1 + r_idx
+                c_idx = 0
+                while c_idx < min(inner_w, len(row_cells)):
+                    ch_txt, fg_key, flags = row_cells[c_idx]
+                    if ch_txt == "":
+                        c_idx += 1
+                        continue
+                    if ch_txt != " ":
+                        has_any_text = True
+                    base_attr = colors.get(fg_key, colors["normal"]) | flags
+                    run_chars = [ch_txt]
+                    run_w = display_width(ch_txt)
+                    nxt = c_idx + (2 if run_w == 2 else 1)
+                    while nxt < min(inner_w, len(row_cells)):
+                        n_ch, n_fg, n_fl = row_cells[nxt]
+                        if n_ch == "":
+                            nxt += 1
+                            continue
+                        n_w = display_width(n_ch)
+                        if (n_fg, n_fl) != (fg_key, flags) or (c_idx + run_w + n_w) > inner_w:
+                            break
+                        if n_ch != " ":
+                            has_any_text = True
+                        run_chars.append(n_ch)
+                        run_w += n_w
+                        nxt += (2 if n_w == 2 else 1)
+                    safe_addstr(stdscr, y, mx + 1 + c_idx, "".join(run_chars), base_attr)
+                    c_idx = nxt
+
+            if not has_any_text and not ended:
+                safe_addstr(stdscr, my + 1, mx + 2, "(출력 대기 중...)", colors["dim"])
+
+            footer = (
+                " [↑/↓/PgUp/PgDn] Scroll  [f/End] Follow  [y] Copy  [Esc/q] Close "
+                if getattr(self, "on_copy", None) is not None
+                else " [↑/↓/PgUp/PgDn] Scroll  [f/End] Follow  [Esc/q] Close "
+            )
+            safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
+            return
+
+        follow_tag = "FOLLOW: ON" if self.follow else "FOLLOW: OFF"
         title = f"{self.title_prefix} [{stream_tag} | {follow_tag} | {len(snapshot_lines)} lines]"
         draw_box_border(stdscr, rect, colors["border_focus"], title=title, title_attr=title_attr)
 
-        inner_w = mw - 2
-        content_h = mh - 3
         max_scroll = max(0, len(snapshot_lines) - content_h)
         self._last_max_scroll = max_scroll
         if self.follow:
@@ -4934,7 +5420,10 @@ class CommandStreamModal:
     def get_plain_text(self) -> str:
         """현재 스트림 버퍼의 모든 로그 줄에서 ANSI 제어 코드를 제거한 평문 텍스트를 반환합니다."""
         with self._lock:
+            emu = self._emulator
             lines = list(self._lines)
+        if emu is not None:
+            return emu.get_plain_text(include_scrollback=True)
         return "\n".join(strip_ansi_codes(line) for line in lines)
 
     def handle_key(self, ch: int) -> bool:
@@ -4943,6 +5432,19 @@ class CommandStreamModal:
             return False
         if ch in (ord("y"), ord("Y")) and getattr(self, "on_copy", None) is not None:
             self.on_copy(self.get_plain_text())
+            return True
+        if self._emulator is not None:
+            if ch in (curses.KEY_UP, ord("k")):
+                self._emulator.scroll_wheel(-1)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                self._emulator.scroll_wheel(1)
+            elif ch == curses.KEY_PPAGE:
+                self._emulator.scroll_wheel(-12)
+            elif ch == curses.KEY_NPAGE:
+                self._emulator.scroll_wheel(12)
+            elif ch in (curses.KEY_END, ord("f"), ord("F")):
+                with self._emulator._lock:
+                    self._emulator.scroll_offset = 0
             return True
         if ch in (curses.KEY_UP, ord("k")):
             self.follow = False
@@ -4968,6 +5470,9 @@ class CommandStreamModal:
         return True
 
     def handle_wheel(self, delta: int) -> None:
+        if self._emulator is not None:
+            self._emulator.scroll_wheel(delta)
+            return
         if delta < 0:
             self.follow = False
             self.scroll_y = max(0, self.scroll_y + delta)
@@ -5212,14 +5717,14 @@ class SudoPasswordModal:
                 stdscr,
                 my + 7,
                 mx + 2,
-                pad_display("※ 비밀번호는 화면에 마스킹되며 인증 즉시 메모리에서 파기됩니다.", inner_w - 2),
+                pad_display("※ 비밀번호는 화면에 마스킹되며 인증 완료 후 참조를 즉시 해제합니다.", inner_w - 2),
                 colors["dim"],
             )
 
         footer = " [Enter] 인증 및 실행   [Backspace] 삭제   [Ctrl+U] 지우기   [Esc] 취소 "
         safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
 
-    def handle_key(self, ch: int) -> Tuple[bool, Optional[str]]:
+    def handle_key(self, ch: int, raw_char: str = "") -> Tuple[bool, Optional[str]]:
         """(모달 유지 여부, 제출된 비밀번호 또는 None)을 반환합니다."""
         if ch == 27:
             self.password = ""
@@ -5238,6 +5743,10 @@ class SudoPasswordModal:
             return True, None
         if ch in (curses.KEY_BACKSPACE, 127, 8):
             self.password = self.password[:-1]
+            self.error = ""
+            return True, None
+        if raw_char and len(raw_char) == 1 and ord(raw_char) >= 32 and raw_char.isprintable():
+            self.password += raw_char
             self.error = ""
             return True, None
         if 32 <= ch <= 126:
@@ -7462,6 +7971,7 @@ class TuiApp:
         self._resize_mode: bool = False
         self._select_mode: bool = False
         self._copy_view: Optional[CopyBufferView] = None
+        self._screen_buf: ScreenTextBuffer = ScreenTextBuffer(24, 80)
         self._status_note: str = ""
         self._status_note_until: float = 0.0
         self._running: bool = True
@@ -8149,32 +8659,100 @@ class TuiApp:
             on_confirm=_on_first_confirm,
         )
 
+    @staticmethod
+    def _collect_bridge_endpoint_configs(
+        old_net: BridgeNetworkRecord,
+    ) -> Dict[str, Tuple[str, List[str]]]:
+        """수정 전 브릿지에 연결된 컨테이너별 고정 IP(IPv4) 및 사용자 별칭(Aliases)을 사전 수집합니다."""
+        configs: Dict[str, Tuple[str, List[str]]] = {}
+        for ep in old_net.containers:
+            ip_clean = ep.ipv4_address.split("/", 1)[0].strip() if ep.ipv4_address and ep.ipv4_address != "-" else ""
+            aliases: List[str] = []
+            try:
+                res = run_cmd(["docker", "inspect", "--", ep.container_id], timeout=5.0)
+                if res.returncode == 0:
+                    arr = json.loads(res.stdout)
+                    if isinstance(arr, list) and arr and isinstance(arr[0], dict):
+                        nets = arr[0].get("NetworkSettings", {}).get("Networks", {})
+                        net_obj = nets.get(old_net.name) if isinstance(nets, dict) else None
+                        if isinstance(net_obj, dict):
+                            ipam_cfg = net_obj.get("IPAMConfig")
+                            if isinstance(ipam_cfg, dict) and ipam_cfg.get("IPv4Address"):
+                                ip_clean = str(ipam_cfg.get("IPv4Address", "")).strip()
+                            raw_aliases = net_obj.get("Aliases") or []
+                            if isinstance(raw_aliases, list):
+                                skip = {ep.container_id, ep.container_id[:12], ep.name}
+                                for al in raw_aliases:
+                                    al_s = str(al).strip()
+                                    if al_s and al_s not in skip and _is_safe_cli_token(al_s):
+                                        aliases.append(al_s)
+            except Exception as exc:
+                _debug_log(f"collect endpoint config failed ({ep.name}): {exc}")
+            configs[ep.container_id] = (ip_clean, aliases)
+        return configs
+
+    @staticmethod
+    def _build_network_connect_cmd(
+        net_name: str,
+        container_id: str,
+        ipv4: str = "",
+        aliases: Sequence[str] = (),
+        target_subnet: str = "",
+        target_gateway: str = "",
+    ) -> List[str]:
+        """호환 가능한 기존 고정 IP(--ip) 및 별칭(--alias)을 보존해 docker network connect 명령을 구성합니다."""
+        cmd = ["docker", "network", "connect"]
+        if ipv4 and target_subnet and target_subnet != "-":
+            try:
+                net_obj = ipaddress.IPv4Network(target_subnet, strict=False)
+                ip_obj = ipaddress.IPv4Address(ipv4)
+                if (
+                    ip_obj in net_obj
+                    and ip_obj != net_obj.network_address
+                    and ip_obj != net_obj.broadcast_address
+                    and str(ip_obj) != target_gateway.strip()
+                ):
+                    cmd.extend(["--ip", ipv4])
+            except ValueError:
+                pass
+        for al in aliases:
+            if _is_safe_cli_token(al):
+                cmd.extend(["--alias", al])
+        cmd.extend(["--", net_name, container_id])
+        return cmd
+
     def _apply_bridge_modify(
         self, old_net: BridgeNetworkRecord, form: Dict[str, str]
     ) -> None:
+        ep_configs = self._collect_bridge_endpoint_configs(old_net)
         disconnected: List[BridgeContainerEndpoint] = []
         # 1. 연결된 컨테이너 일시 분리
         for ep in old_net.containers:
             ok, msg = self._run_external_action(
-                ["docker", "network", "disconnect", old_net.name, ep.container_id]
+                ["docker", "network", "disconnect", "--", old_net.name, ep.container_id]
             )
             if not ok:
-                # 이미 분리한 컨테이너 재연결 롤백
                 for prev_ep in disconnected:
-                    self._run_external_action(
-                        ["docker", "network", "connect", old_net.name, prev_ep.container_id]
+                    p_ip, p_al = ep_configs.get(prev_ep.container_id, ("", []))
+                    rc_cmd = self._build_network_connect_cmd(
+                        old_net.name, prev_ep.container_id, p_ip, p_al, old_net.subnet, old_net.gateway
                     )
+                    if not self._run_external_action(rc_cmd)[0]:
+                        self._run_external_action(["docker", "network", "connect", "--", old_net.name, prev_ep.container_id])
                 self._set_note(f"수정 중단 (컨테이너 분리 실패: {ep.name} - {msg})", duration=6.0)
                 return
             disconnected.append(ep)
 
         # 2. 기존 네트워크 삭제
-        ok_rm, msg_rm = self._run_external_action(["docker", "network", "rm", old_net.name])
+        ok_rm, msg_rm = self._run_external_action(["docker", "network", "rm", "--", old_net.name])
         if not ok_rm:
             for prev_ep in disconnected:
-                self._run_external_action(
-                    ["docker", "network", "connect", old_net.name, prev_ep.container_id]
+                p_ip, p_al = ep_configs.get(prev_ep.container_id, ("", []))
+                rc_cmd = self._build_network_connect_cmd(
+                    old_net.name, prev_ep.container_id, p_ip, p_al, old_net.subnet, old_net.gateway
                 )
+                if not self._run_external_action(rc_cmd)[0]:
+                    self._run_external_action(["docker", "network", "connect", "--", old_net.name, prev_ep.container_id])
             self._set_note(f"수정 실패 (기존 네트워크 삭제 불가: {msg_rm})", duration=6.0)
             return
 
@@ -8191,19 +8769,31 @@ class TuiApp:
                 )
                 self._run_external_action(rollback_cmd)
                 for prev_ep in disconnected:
-                    self._run_external_action(
-                        ["docker", "network", "connect", old_net.name, prev_ep.container_id]
+                    p_ip, p_al = ep_configs.get(prev_ep.container_id, ("", []))
+                    rc_cmd = self._build_network_connect_cmd(
+                        old_net.name, prev_ep.container_id, p_ip, p_al, old_net.subnet, old_net.gateway
                     )
+                    if not self._run_external_action(rc_cmd)[0]:
+                        self._run_external_action(["docker", "network", "connect", "--", old_net.name, prev_ep.container_id])
             self._set_note(f"수정 실패 (새 네트워크 생성 오류, 원복 시도): {msg_cr}", duration=6.0)
             self.store.trigger_refresh()
             return
 
-        # 4. 분리했던 컨테이너 재연결
+        # 4. 분리했던 컨테이너 재연결 (호환 시 기존 고정 IP 및 별칭 보존, 실패 시 자동 폴백)
         reconn_fail = 0
+        new_name = form["name"].strip()
+        new_subnet = form["subnet"].strip()
+        new_gw = form["gateway"].strip()
         for ep in disconnected:
-            ok_rc, _ = self._run_external_action(
-                ["docker", "network", "connect", form["name"].strip(), ep.container_id]
+            p_ip, p_al = ep_configs.get(ep.container_id, ("", []))
+            conn_cmd = self._build_network_connect_cmd(
+                new_name, ep.container_id, p_ip, p_al, new_subnet, new_gw
             )
+            ok_rc, _ = self._run_external_action(conn_cmd)
+            if not ok_rc and ("--ip" in conn_cmd or "--alias" in conn_cmd):
+                ok_rc, _ = self._run_external_action(
+                    ["docker", "network", "connect", "--", new_name, ep.container_id]
+                )
             if not ok_rc:
                 reconn_fail += 1
 
@@ -8213,7 +8803,7 @@ class TuiApp:
                 duration=6.0,
             )
         else:
-            self._set_note(f"브릿지 네트워크 수정 완료: {form['name']}")
+            self._set_note(f"브릿지 네트워크 수정 완료: {form['name']} (IP/별칭 보존 적용)")
         self.store.trigger_refresh()
 
     def _start_image_pull(self, full_ref: str, existed_before: bool = False) -> None:
@@ -8236,6 +8826,7 @@ class TuiApp:
             close_keys=(27, ord("q"), ord("Q")),
             on_done=_on_pull_done,
             on_copy=lambda txt, r=full_ref: self._copy_text(f"Pull Log {r}", txt),
+            use_pty=True,
         )
 
     def _open_image_pull(self, snapshot: MonitorSnapshot) -> None:
@@ -8580,6 +9171,18 @@ class TuiApp:
                         f"[터미널 텍스트 선택] 패인 [5.{ds.get('pane_id')}] 영역 한정 드래그 중 — 놓으면 복사",
                         duration=2.0,
                     )
+        elif kind == "panel_select":
+            ir = ds.get("inner_rect")
+            if isinstance(ir, PanelRect) and ir.w > 0 and ir.h > 0:
+                col = max(0, min(ir.w - 1, mx - ir.x))
+                row = max(0, min(ir.h - 1, my - ir.y))
+                ds["end"] = (col, row)
+                if ds["end"] != ds.get("start"):
+                    ds["moved"] = True
+                    self._set_note(
+                        f"[패널 텍스트 선택] {ds.get('label', 'Panel')} 영역 한정 드래그 중 — 놓으면 복사",
+                        duration=2.0,
+                    )
 
     def _set_pointer_cached(self, shape: str) -> None:
         if shape != self._pointer_shape:
@@ -8712,41 +9315,94 @@ class TuiApp:
         self._set_pointer_cached(new_shape)
         return changed
 
+    def _find_selectable_panel_at(
+        self, mx: int, my: int, layout: DashboardLayout
+    ) -> Optional[Tuple[str, PanelRect, Optional[int], int]]:
+        """좌표 (mx, my)가 속한 패널의 내부 선택 영역을 반환합니다.
+        반환값: (라벨, inner_rect, terminal_pane_id_or_None, focus_panel_index) 또는 None.
+        """
+        if self._has_open_modal() or layout.too_small:
+            return None
+
+        # 1) [5.x] 내부 터미널 패인 내부
+        tpane = layout.terminal_pane
+        if (
+            tpane is not None
+            and tpane.y <= my < tpane.y + tpane.h
+            and tpane.x <= mx < tpane.x + tpane.w
+        ):
+            self._terminal_ws.layout(tpane)
+            leaf = self._terminal_ws.find_leaf_at(mx, my)
+            if leaf is not None and leaf.last_rect is not None:
+                lr = leaf.last_rect
+                if lr.w > 2 and lr.h > 2 and lr.y < my < lr.y + lr.h - 1 and lr.x < mx < lr.x + lr.w - 1:
+                    inner = PanelRect(lr.y + 1, lr.x + 1, lr.h - 2, lr.w - 2)
+                    return f"Terminal [5.{leaf.pane_id}]", inner, leaf.pane_id, 3
+            return None
+
+        # 2) 상단 [1] CONTAINERS / [2] IMAGES 내부
+        tp = layout.top_panel
+        if tp.w > 2 and tp.h > 2 and tp.y < my < tp.y + tp.h - 1 and tp.x < mx < tp.x + tp.w - 1:
+            label = "[1] Containers" if self.active_tab == "containers" else "[2] Images"
+            return label, PanelRect(tp.y + 1, tp.x + 1, tp.h - 2, tp.w - 2), None, 0
+
+        # 3) 하단 좌측 [3] BRIDGE NETWORKS 내부
+        bl = layout.bridge_list
+        if bl.w > 2 and bl.h > 2 and bl.y < my < bl.y + bl.h - 1 and bl.x < mx < bl.x + bl.w - 1:
+            return "[3] Bridge Networks", PanelRect(bl.y + 1, bl.x + 1, bl.h - 2, bl.w - 2), None, 1
+
+        # 4) 하단 우측 [4] NETWORK DETAIL 내부
+        bd = layout.bridge_detail
+        if bd.w > 2 and bd.h > 2 and bd.y < my < bd.y + bd.h - 1 and bd.x < mx < bd.x + bd.w - 1:
+            return "[4] Network Detail", PanelRect(bd.y + 1, bd.x + 1, bd.h - 2, bd.w - 2), None, 2
+
+        return None
+
     def _try_start_drag(self, mx: int, my: int, layout: DashboardLayout, is_pressed: bool) -> bool:
-        """경계선·터미널 타이틀바 드래그 및 [5] 터미널 패인 내부 텍스트 드래그 선택을 시작합니다."""
+        """경계선·터미널 타이틀바 드래그 및 전 패널([1]~[5]) 내부 경계 한정 텍스트 드래그 선택을 시작합니다."""
         hit = self._detect_hit_target(mx, my, layout)
         if hit is None:
-            # [5] TERMINAL 패인 내부 좌클릭 드래그 -> 해당 패인 경계 한정 텍스트 선택 시작
-            tpane = layout.terminal_pane
-            if (
-                is_pressed
-                and not self._has_open_modal()
-                and not layout.too_small
-                and tpane is not None
-                and tpane.y <= my < tpane.y + tpane.h
-                and tpane.x <= mx < tpane.x + tpane.w
-            ):
-                self._terminal_ws.layout(tpane)
-                leaf = self._terminal_ws.find_leaf_at(mx, my)
-                if leaf is not None and leaf.last_rect is not None:
-                    lr = leaf.last_rect
-                    if lr.y < my < lr.y + lr.h - 1 and lr.x < mx < lr.x + lr.w - 1:
-                        self.focus_panel = 3
-                        self._terminal_ws.active_pane_id = leaf.pane_id
-                        col = max(0, min(lr.w - 3, mx - (lr.x + 1)))
-                        row = max(0, min(lr.h - 3, my - (lr.y + 1)))
+            if is_pressed:
+                sel_target = self._find_selectable_panel_at(mx, my, layout)
+                if sel_target is not None:
+                    label, inner_rect, pane_id, focus_idx = sel_target
+                    self.focus_panel = focus_idx
+                    col = max(0, min(inner_rect.w - 1, mx - inner_rect.x))
+                    row = max(0, min(inner_rect.h - 1, my - inner_rect.y))
+                    if pane_id is not None:
+                        self._terminal_ws.active_pane_id = pane_id
+                        outer_rect = PanelRect(
+                            inner_rect.y - 1, inner_rect.x - 1, inner_rect.h + 2, inner_rect.w + 2
+                        )
                         self._drag_state = {
                             "kind": "term_select",
-                            "pane_id": leaf.pane_id,
-                            "rect": lr,
+                            "pane_id": pane_id,
+                            "rect": outer_rect,
+                            "inner_rect": inner_rect,
+                            "label": label,
                             "start": (col, row),
                             "end": (col, row),
                             "moved": False,
+                            "click_x": mx,
+                            "click_y": my,
                             "cur_x": mx,
                             "cur_y": my,
                         }
-                        self._clear_hover()
-                        return True
+                    else:
+                        self._drag_state = {
+                            "kind": "panel_select",
+                            "label": label,
+                            "inner_rect": inner_rect,
+                            "start": (col, row),
+                            "end": (col, row),
+                            "moved": False,
+                            "click_x": mx,
+                            "click_y": my,
+                            "cur_x": mx,
+                            "cur_y": my,
+                        }
+                    self._clear_hover()
+                    return True
             return False
 
         kind = hit[0]
@@ -8819,7 +9475,16 @@ class TuiApp:
 
         return False
 
-    def _finish_drag(self, mx: int, my: int, layout: DashboardLayout) -> None:
+    def _finish_drag(
+        self,
+        mx: int,
+        my: int,
+        layout: DashboardLayout,
+        renderer: Optional[PanelRenderer] = None,
+        containers: Sequence[ContainerRecord] = (),
+        images: Sequence[ImageDisplayRow] = (),
+        bridges: Sequence[BridgeNetworkRecord] = (),
+    ) -> None:
         ds = self._drag_state
         if ds is None:
             return
@@ -8854,6 +9519,29 @@ class TuiApp:
                     )
                     if selected_txt.strip():
                         self._copy_text(f"Terminal [5.{pane_id}] Selection", selected_txt)
+            return
+        elif kind == "panel_select":
+            moved = bool(ds.get("moved"))
+            inner_rect = ds.get("inner_rect")
+            label = str(ds.get("label", "Panel"))
+            start = ds.get("start")
+            end = ds.get("end")
+            click_x = int(ds.get("click_x", mx))
+            click_y = int(ds.get("click_y", my))
+            self._drag_state = None
+            self._hover_target = None
+            self._hover_note = ""
+            self._pointer_shape = "default"
+            _set_pointer_shape("default")
+            if moved and isinstance(inner_rect, PanelRect) and isinstance(start, tuple) and isinstance(end, tuple):
+                selected_txt = self._screen_buf.get_selected_text(
+                    inner_rect, int(start[0]), int(start[1]), int(end[0]), int(end[1])
+                )
+                if selected_txt.strip():
+                    self._copy_text(f"{label} Selection", selected_txt)
+            elif not moved and renderer is not None:
+                # 이동 없는 단순 좌클릭은 기존 행 선택·컬럼 헤더 정렬·포커스 전환으로 위임
+                self._handle_mouse(click_x, click_y, layout, renderer, containers, images, bridges)
             return
         self._drag_state = None
         self._hover_target = None
@@ -8935,6 +9623,35 @@ class TuiApp:
                     if r.h > 0:
                         safe_addstr(stdscr, r.y + r.h // 2, x, "✥", grip_attr)
 
+    def _render_panel_selection_overlay(
+        self, stdscr: Any, colors: Dict[str, int]
+    ) -> None:
+        """[1]~[4] 패널 내부 드래그 텍스트 선택 영역을 A_REVERSE 반전 하이라이트로 표시합니다."""
+        ds = self._drag_state
+        if ds is None or ds.get("kind") != "panel_select" or not ds.get("moved"):
+            return
+        inner = ds.get("inner_rect")
+        start = ds.get("start")
+        end = ds.get("end")
+        if not (isinstance(inner, PanelRect) and isinstance(start, tuple) and isinstance(end, tuple)):
+            return
+        r1, c1 = int(start[1]), int(start[0])
+        r2, c2 = int(end[1]), int(end[0])
+        if (r1, c1) > (r2, c2):
+            r1, c1, r2, c2 = r2, c2, r1, c1
+        r1 = max(0, min(inner.h - 1, r1))
+        r2 = max(0, min(inner.h - 1, r2))
+        sel_attr = colors["normal"] | curses.A_REVERSE
+        for r in range(r1, r2 + 1):
+            sy = inner.y + r
+            lo = max(0, c1) if r == r1 else 0
+            hi = min(inner.w - 1, c2) if r == r2 else inner.w - 1
+            if lo > hi:
+                continue
+            sx, seg = self._screen_buf.get_row_segment(sy, inner.x + lo, inner.x + hi)
+            if seg:
+                safe_addstr(stdscr, sy, sx, seg, sel_attr)
+
     def _render_drag_overlay(
         self, stdscr: Any, layout: DashboardLayout, colors: Dict[str, int]
     ) -> None:
@@ -8943,7 +9660,7 @@ class TuiApp:
         if ds is None or layout.too_small:
             return
         kind = ds.get("kind")
-        if kind in ("move_term", "term_select"):
+        if kind in ("move_term", "term_select", "panel_select"):
             return
         warn_attr = colors["action_warn"]
         cur_x = int(ds.get("cur_x", 0))
@@ -9024,7 +9741,7 @@ class TuiApp:
 
         if bstate & curses.BUTTON1_RELEASED:
             if self._drag_state is not None:
-                self._finish_drag(mx, my, layout)
+                self._finish_drag(mx, my, layout, renderer, containers, images, bridges)
                 self._update_hover(mx, my, layout, renderer)
                 return True
             return False
@@ -9801,7 +10518,7 @@ class TuiApp:
 
         # 모달 키 라우팅 (우선순위: Sudo -> ContextMenu -> Log/Stream -> Action/Quit -> ImagePull -> BridgeForm -> Settings -> Inspect -> ColumnConfig)
         if self._sudo_modal is not None:
-            keep_open, submitted_pw = self._sudo_modal.handle_key(ch)
+            keep_open, submitted_pw = self._sudo_modal.handle_key(ch, raw_char=raw_char)
             if not keep_open:
                 self._sudo_modal = None
                 self._set_note("관리자 권한 인증이 취소되었습니다.")
@@ -9908,7 +10625,11 @@ class TuiApp:
                         lines = [
                             f"변경 전 : {old_net.name} | Dev={old_net.bridge_dev} | {old_net.subnet} (GW {old_net.gateway})",
                             f"변경 후 : {submitted['name']} | Dev={submitted['bridge_dev'] or '(자동)'} | {submitted['subnet']} (GW {submitted['gateway']})",
-                            f"연결 컨테이너: {len(old_net.containers)}개 (수정 시 일시 분리 후 재생성 및 재연결 수행)",
+                            f"연결 컨테이너: {len(old_net.containers)}개",
+                            "",
+                            "⚠ 주의: 수정 중 연결된 컨테이너가 일시 분리되어 서비스 통신이 끊깁니다.",
+                            "  - 기존 별칭(--alias) 및 새 Subnet과 호환되는 고정 IP(--ip)는 재연결 시 복원합니다.",
+                            "  - Subnet 대역이 달라지면 고정 IP는 새 대역으로 재할당됩니다.",
                             "",
                             "입력한 내용으로 브릿지 네트워크를 수정하시겠습니까?",
                         ]
@@ -10299,6 +11020,7 @@ class TuiApp:
                 self.detail_scroll = 0
 
     def run(self, stdscr: Any) -> int:
+        global _ACTIVE_SCREEN_BUFFER
         self._stdscr = stdscr
         if hasattr(curses, "set_escdelay"):
             try:
@@ -10319,153 +11041,154 @@ class TuiApp:
         skip_redraw = False
         try:
             while self._running:
-                if not skip_redraw:
-                    # 다중 인스턴스 간 config.json 변경 자동 동기화 (편집 모달 미오픈 시)
-                    if self._col_modal is None and self._settings_modal is None and self._drag_state is None:
-                        if self.col_mgr.reload_if_changed():
-                            gen = self.col_mgr.general
-                            self.store.set_interval(gen.refresh_interval_sec)
-                            self.store.collector.show_all_containers = gen.show_all_containers
-                            self.store.collector.show_all_images = gen.show_all_images
-                            self.store.trigger_refresh()
+                try:
+                    if not skip_redraw:
+                        # 다중 인스턴스 간 config.json 변경 자동 동기화 (편집 모달 미오픈 시)
+                        if self._col_modal is None and self._settings_modal is None and self._drag_state is None:
+                            if self.col_mgr.reload_if_changed():
+                                gen = self.col_mgr.general
+                                self.store.set_interval(gen.refresh_interval_sec)
+                                self.store.collector.show_all_containers = gen.show_all_containers
+                                self.store.collector.show_all_images = gen.show_all_images
+                                self.store.trigger_refresh()
 
-                    # 내부 터미널 exit 감지 시 즉시 닫기 (마지막 패인이면 우측 영역 닫기)
-                    if self._terminal_open:
-                        closed_any, ws_empty = self._terminal_ws.prune_exited()
-                        if ws_empty:
-                            self._terminal_open = False
-                            self._drag_state = None
-                            self._clear_hover()
+                        # 내부 터미널 exit 감지 시 즉시 닫기 (마지막 패인이면 우측 영역 닫기)
+                        if self._terminal_open:
+                            closed_any, ws_empty = self._terminal_ws.prune_exited()
+                            if ws_empty:
+                                self._terminal_open = False
+                                self._drag_state = None
+                                self._clear_hover()
+                                if self.focus_panel == 3:
+                                    self.focus_panel = 0
+                                self._set_note("내부 터미널 종료 (F4로 다시 열기)")
+                            elif closed_any:
+                                self._set_note("분할 터미널 종료됨")
+
+                        snapshot = self.store.get_snapshot()
+                        containers, images, bridges = self._get_sorted_views(snapshot)
+
+                        # 로그 모달 컨테이너 종료/재시작·재생성 자동 재연결
+                        if isinstance(self._log_modal, ContainerLogModal):
+                            self._log_modal.sync_with_containers(containers)
+
+                        if containers:
+                            self.sel_containers = min(self.sel_containers, len(containers) - 1)
+                        else:
+                            self.sel_containers = 0
+                        if images:
+                            self.sel_images = min(self.sel_images, len(images) - 1)
+                        else:
+                            self.sel_images = 0
+                        if bridges:
+                            self.sel_bridge = min(self.sel_bridge, len(bridges) - 1)
+                        else:
+                            self.sel_bridge = 0
+
+                        max_y, max_x = stdscr.getmaxyx()
+                        layout = LayoutEngine.compute_dashboard(
+                            max_y,
+                            max_x,
+                            self.col_mgr.general.split_ratio_vertical,
+                            self.col_mgr.general.split_ratio_horizontal,
+                            terminal_open=self._terminal_open,
+                            terminal_min_cols=self.col_mgr.general.terminal_min_cols,
+                            split_ratio_terminal=self.col_mgr.general.split_ratio_terminal,
+                        )
+                        if layout.terminal_auto_hidden:
                             if self.focus_panel == 3:
                                 self.focus_panel = 0
-                            self._set_note("내부 터미널 종료 (F4로 다시 열기)")
-                        elif closed_any:
-                            self._set_note("분할 터미널 종료됨")
-
-                    snapshot = self.store.get_snapshot()
-                    containers, images, bridges = self._get_sorted_views(snapshot)
-
-                    # 로그 모달 컨테이너 종료/재시작·재생성 자동 재연결
-                    if isinstance(self._log_modal, ContainerLogModal):
-                        self._log_modal.sync_with_containers(containers)
-
-                    if containers:
-                        self.sel_containers = min(self.sel_containers, len(containers) - 1)
-                    else:
-                        self.sel_containers = 0
-                    if images:
-                        self.sel_images = min(self.sel_images, len(images) - 1)
-                    else:
-                        self.sel_images = 0
-                    if bridges:
-                        self.sel_bridge = min(self.sel_bridge, len(bridges) - 1)
-                    else:
-                        self.sel_bridge = 0
-
-                    max_y, max_x = stdscr.getmaxyx()
-                    layout = LayoutEngine.compute_dashboard(
-                        max_y,
-                        max_x,
-                        self.col_mgr.general.split_ratio_vertical,
-                        self.col_mgr.general.split_ratio_horizontal,
-                        terminal_open=self._terminal_open,
-                        terminal_min_cols=self.col_mgr.general.terminal_min_cols,
-                        split_ratio_terminal=self.col_mgr.general.split_ratio_terminal,
-                    )
-                    if layout.terminal_auto_hidden:
-                        if self.focus_panel == 3:
-                            self.focus_panel = 0
-                        if not self._was_terminal_auto_hidden:
-                            self._set_note(
-                                f"패인 폭 부족({max_x} cols)으로 내부 터미널 일시 숨김 (쉘 세션 유지 중)",
-                                duration=5.0,
-                            )
-                            self._was_terminal_auto_hidden = True
-                    else:
-                        if self._was_terminal_auto_hidden and layout.terminal_pane is not None:
-                            self._set_note("패인 폭 회복으로 내부 터미널 자동 복원")
-                        self._was_terminal_auto_hidden = False
-
-                    if self._copy_view is not None:
-                        self._copy_view.render(stdscr, colors)
-                        stdscr.refresh()
-                        last_render_ts = time.monotonic()
-                    else:
-                        stdscr.erase()
-
-                        renderer.render_header(
-                            stdscr,
-                            layout.header,
-                            snapshot,
-                            self.store.get_interval(),
-                            self.store.is_paused(),
-                        )
-
-                        if layout.too_small:
-                            msg = f"터미널 크기가 너무 작습니다 (최소 {LayoutEngine.MIN_WIDTH}x{LayoutEngine.MIN_HEIGHT}, 현재 {max_x}x{max_y})"
-                            safe_addstr(stdscr, max(1, max_y // 2), 1, msg, colors["status_other"])
+                            if not self._was_terminal_auto_hidden:
+                                self._set_note(
+                                    f"패인 폭 부족({max_x} cols)으로 내부 터미널 일시 숨김 (쉘 세션 유지 중)",
+                                    duration=5.0,
+                                )
+                                self._was_terminal_auto_hidden = True
                         else:
-                            cols = self.col_mgr.get_visible_columns(self.active_tab)
-                            skey, sasc = self.sort_state[self.active_tab]
-                            if self.active_tab == "containers":
-                                self.scroll_containers, self._last_max_h_top = renderer.render_top_panel(
-                                    stdscr,
-                                    layout.top_panel,
-                                    snapshot,
-                                    "containers",
-                                    self.focus_panel == 0,
-                                    cols,
-                                    containers,
-                                    self.sel_containers,
-                                    self.scroll_containers,
-                                    self.h_offset_containers,
-                                    skey,
-                                    sasc,
-                                )
+                            if self._was_terminal_auto_hidden and layout.terminal_pane is not None:
+                                self._set_note("패인 폭 회복으로 내부 터미널 자동 복원")
+                            self._was_terminal_auto_hidden = False
+
+                        stdscr.erase()
+                        self._screen_buf.resize_and_clear(max_y, max_x)
+                        _ACTIVE_SCREEN_BUFFER = self._screen_buf
+                        try:
+                            renderer.render_header(
+                                stdscr,
+                                layout.header,
+                                snapshot,
+                                self.store.get_interval(),
+                                self.store.is_paused(),
+                            )
+
+                            if layout.too_small:
+                                msg = f"터미널 크기가 너무 작습니다 (최소 {LayoutEngine.MIN_WIDTH}x{LayoutEngine.MIN_HEIGHT}, 현재 {max_x}x{max_y})"
+                                safe_addstr(stdscr, max(1, max_y // 2), 1, msg, colors["status_other"])
                             else:
-                                self.scroll_images, self._last_max_h_top = renderer.render_top_panel(
+                                cols = self.col_mgr.get_visible_columns(self.active_tab)
+                                skey, sasc = self.sort_state[self.active_tab]
+                                if self.active_tab == "containers":
+                                    self.scroll_containers, self._last_max_h_top = renderer.render_top_panel(
+                                        stdscr,
+                                        layout.top_panel,
+                                        snapshot,
+                                        "containers",
+                                        self.focus_panel == 0,
+                                        cols,
+                                        containers,
+                                        self.sel_containers,
+                                        self.scroll_containers,
+                                        self.h_offset_containers,
+                                        skey,
+                                        sasc,
+                                    )
+                                else:
+                                    self.scroll_images, self._last_max_h_top = renderer.render_top_panel(
+                                        stdscr,
+                                        layout.top_panel,
+                                        snapshot,
+                                        "images",
+                                        self.focus_panel == 0,
+                                        cols,
+                                        images,
+                                        self.sel_images,
+                                        self.scroll_images,
+                                        self.h_offset_images,
+                                        skey,
+                                        sasc,
+                                    )
+
+                                b_cols = self.col_mgr.get_visible_columns("bridges")
+                                b_skey, b_sasc = self.sort_state["bridges"]
+                                self.scroll_bridge, self._last_max_h_bridge = renderer.render_bridge_list(
                                     stdscr,
-                                    layout.top_panel,
-                                    snapshot,
-                                    "images",
-                                    self.focus_panel == 0,
-                                    cols,
-                                    images,
-                                    self.sel_images,
-                                    self.scroll_images,
-                                    self.h_offset_images,
-                                    skey,
-                                    sasc,
+                                    layout.bridge_list,
+                                    b_cols,
+                                    bridges,
+                                    self.focus_panel == 1,
+                                    self.sel_bridge,
+                                    self.scroll_bridge,
+                                    self.h_offset_bridge,
+                                    b_skey,
+                                    b_sasc,
                                 )
 
-                            b_cols = self.col_mgr.get_visible_columns("bridges")
-                            b_skey, b_sasc = self.sort_state["bridges"]
-                            self.scroll_bridge, self._last_max_h_bridge = renderer.render_bridge_list(
-                                stdscr,
-                                layout.bridge_list,
-                                b_cols,
-                                bridges,
-                                self.focus_panel == 1,
-                                self.sel_bridge,
-                                self.scroll_bridge,
-                                self.h_offset_bridge,
-                                b_skey,
-                                b_sasc,
-                            )
+                                sel_net = (
+                                    bridges[self.sel_bridge]
+                                    if bridges and 0 <= self.sel_bridge < len(bridges)
+                                    else None
+                                )
+                                self.detail_scroll = renderer.render_bridge_detail(
+                                    stdscr,
+                                    layout.bridge_detail,
+                                    sel_net,
+                                    self.focus_panel == 2,
+                                    self.detail_scroll,
+                                )
+                        finally:
+                            _ACTIVE_SCREEN_BUFFER = None
 
-                            sel_net = (
-                                bridges[self.sel_bridge]
-                                if bridges and 0 <= self.sel_bridge < len(bridges)
-                                else None
-                            )
-                            self.detail_scroll = renderer.render_bridge_detail(
-                                stdscr,
-                                layout.bridge_detail,
-                                sel_net,
-                                self.focus_panel == 2,
-                                self.detail_scroll,
-                            )
-
+                        if not layout.too_small:
                             if layout.terminal_pane is not None:
                                 is_move_term = bool(
                                     self._drag_state and self._drag_state.get("kind") == "move_term"
@@ -10507,7 +11230,10 @@ class TuiApp:
                                 )
 
                             if self._drag_state is not None:
-                                self._render_drag_overlay(stdscr, layout, colors)
+                                if self._drag_state.get("kind") == "panel_select":
+                                    self._render_panel_selection_overlay(stdscr, colors)
+                                else:
+                                    self._render_drag_overlay(stdscr, layout, colors)
                             elif self._hover_target is not None:
                                 self._render_hover_overlay(stdscr, layout, colors)
 
@@ -10550,75 +11276,90 @@ class TuiApp:
                         elif self._context_menu is not None:
                             self._context_menu.render(stdscr, colors, area_w=modal_area_w)
 
+                        if self._copy_view is not None:
+                            self._copy_view.render(stdscr, colors)
+
                         stdscr.refresh()
                         last_render_ts = time.monotonic()
 
-                skip_redraw = False
-                is_term_active = self.focus_panel == 3 and layout.terminal_pane is not None
-                stdscr.timeout(40 if is_term_active else 150)
-                try:
-                    ch, raw_char = _read_curses_key(stdscr)
+                    skip_redraw = False
+                    is_term_active = self.focus_panel == 3 and layout.terminal_pane is not None
+                    is_pty_modal = (
+                        self._log_modal is not None and getattr(self._log_modal, "use_pty", False)
+                    )
+                    stdscr.timeout(40 if (is_term_active or is_pty_modal) else 150)
+                    try:
+                        ch, raw_char = _read_curses_key(stdscr)
+                    except KeyboardInterrupt:
+                        break
+
+                    key_mouse = getattr(curses, "KEY_MOUSE", -999)
+                    if ch == key_mouse:
+                        try:
+                            _, mx, my, _, bstate = curses.getmouse()
+                            events: List[Tuple[int, int, int]] = [(mx, my, bstate)]
+                            if _is_pure_mouse_motion(bstate):
+                                # 연속된 마우스 이동 이벤트 Coalescing (클릭/릴리즈/키·UTF-8 문자는 손실 없이 보존)
+                                stdscr.nodelay(True)
+                                try:
+                                    for _ in range(64):
+                                        nxt, nxt_raw = _read_curses_key(stdscr)
+                                        if nxt == -1:
+                                            break
+                                        if nxt == key_mouse:
+                                            try:
+                                                _, nmx, nmy, _, nbstate = curses.getmouse()
+                                            except curses.error:
+                                                break
+                                            if _is_pure_mouse_motion(nbstate):
+                                                events[-1] = (nmx, nmy, nbstate)
+                                                continue
+                                            events.append((nmx, nmy, nbstate))
+                                            break
+                                        try:
+                                            if nxt_raw and hasattr(curses, "unget_wch"):
+                                                curses.unget_wch(nxt_raw)
+                                            else:
+                                                curses.ungetch(nxt)
+                                        except curses.error:
+                                            pass
+                                        break
+                                finally:
+                                    stdscr.nodelay(False)
+
+                            any_redraw = False
+                            for emx, emy, ebstate in events:
+                                if self._handle_mouse_event(
+                                    emx, emy, ebstate, layout, renderer, snapshot, containers, images, bridges
+                                ):
+                                    any_redraw = True
+                            refresh_cap = 0.04 if (is_term_active or is_pty_modal) else 0.15
+                            if not any_redraw and (time.monotonic() - last_render_ts) < refresh_cap:
+                                skip_redraw = True
+                        except curses.error:
+                            pass
+                        continue
+
+                    if ch != -1:
+                        self._clear_hover()
+                    if ch == 27 and is_term_active and not self._has_open_modal():
+                        esc_nav = self._try_read_esc_nav_direction(stdscr)
+                        if esc_nav is not None:
+                            self._handle_terminal_nav(esc_nav, layout)
+                            continue
+                    self._handle_key(
+                        ch, snapshot, containers, images, bridges, layout=layout, raw_char=raw_char
+                    )
                 except KeyboardInterrupt:
                     break
-
-                key_mouse = getattr(curses, "KEY_MOUSE", -999)
-                if ch == key_mouse:
-                    try:
-                        _, mx, my, _, bstate = curses.getmouse()
-                        events: List[Tuple[int, int, int]] = [(mx, my, bstate)]
-                        if _is_pure_mouse_motion(bstate):
-                            # 연속된 마우스 이동 이벤트 Coalescing (클릭/릴리즈/키·UTF-8 문자는 손실 없이 보존)
-                            stdscr.nodelay(True)
-                            try:
-                                for _ in range(64):
-                                    nxt, nxt_raw = _read_curses_key(stdscr)
-                                    if nxt == -1:
-                                        break
-                                    if nxt == key_mouse:
-                                        try:
-                                            _, nmx, nmy, _, nbstate = curses.getmouse()
-                                        except curses.error:
-                                            break
-                                        if _is_pure_mouse_motion(nbstate):
-                                            events[-1] = (nmx, nmy, nbstate)
-                                            continue
-                                        events.append((nmx, nmy, nbstate))
-                                        break
-                                    try:
-                                        if nxt_raw and hasattr(curses, "unget_wch"):
-                                            curses.unget_wch(nxt_raw)
-                                        else:
-                                            curses.ungetch(nxt)
-                                    except curses.error:
-                                        pass
-                                    break
-                            finally:
-                                stdscr.nodelay(False)
-
-                        any_redraw = False
-                        for emx, emy, ebstate in events:
-                            if self._handle_mouse_event(
-                                emx, emy, ebstate, layout, renderer, snapshot, containers, images, bridges
-                            ):
-                                any_redraw = True
-                        refresh_cap = 0.04 if is_term_active else 0.15
-                        if not any_redraw and (time.monotonic() - last_render_ts) < refresh_cap:
-                            skip_redraw = True
-                    except curses.error:
-                        pass
-                    continue
-
-                if ch != -1:
-                    self._clear_hover()
-                if ch == 27 and is_term_active and not self._has_open_modal():
-                    esc_nav = self._try_read_esc_nav_direction(stdscr)
-                    if esc_nav is not None:
-                        self._handle_terminal_nav(esc_nav, layout)
-                        continue
-                self._handle_key(
-                    ch, snapshot, containers, images, bridges, layout=layout, raw_char=raw_char
-                )
+                except Exception as exc:
+                    _ACTIVE_SCREEN_BUFFER = None
+                    _debug_log(f"TuiApp.run 메인 루프 예외 복구: {type(exc).__name__}: {exc}")
+                    self._set_note(f"화면 갱신 오류 복구: {type(exc).__name__}", duration=5.0)
+                    skip_redraw = False
+                    time.sleep(0.05)
         finally:
+            _ACTIVE_SCREEN_BUFFER = None
             _set_pointer_shape("default")
             try:
                 sys.stdout.write("\x1b[?1003l\x1b[?1002l")
@@ -10659,11 +11400,11 @@ def render_once_output(
         return 0 if snapshot.docker_ok else 1
 
     print(
-        f"{CLR.bold}{format_full_version_title()}{CLR.reset} | Mode: {CLR.cyan}{snapshot.mode_label}{CLR.reset}"
-        f" | Time: {snapshot.timestamp}"
+        f"{CLR.bold}{format_full_version_title()}{CLR.reset} | Mode: {CLR.cyan}{sanitize_terminal_text(snapshot.mode_label)}{CLR.reset}"
+        f" | Time: {sanitize_terminal_text(snapshot.timestamp)}"
     )
     if snapshot.error:
-        print(f"{CLR.red}[ERROR] {snapshot.error}{CLR.reset}", file=sys.stderr)
+        print(f"{CLR.red}[ERROR] {sanitize_terminal_text(snapshot.error)}{CLR.reset}", file=sys.stderr)
         if not snapshot.docker_ok:
             return 1
 
@@ -10676,7 +11417,13 @@ def render_once_output(
     if not snapshot.containers:
         print("  (컨테이너 없음)")
     for rec in snapshot.containers:
-        print("  " + "  ".join(pad_display(rec.get_field(c.key), w) for c, w in zip(c_cols, c_widths)))
+        print(
+            "  "
+            + "  ".join(
+                pad_display(sanitize_terminal_text(rec.get_field(c.key)), w)
+                for c, w in zip(c_cols, c_widths)
+            )
+        )
 
     print(f"\n{CLR.bold}[2] IMAGES ({len(snapshot.images)}){CLR.reset}")
     i_cols = col_mgr.get_visible_columns("images")
@@ -10685,20 +11432,27 @@ def render_once_output(
     if not snapshot.images:
         print("  (이미지 없음)")
     for rec in snapshot.images:
-        print("  " + "  ".join(pad_display(rec.get_field(c.key), w) for c, w in zip(i_cols, i_widths)))
+        print(
+            "  "
+            + "  ".join(
+                pad_display(sanitize_terminal_text(rec.get_field(c.key)), w)
+                for c, w in zip(i_cols, i_widths)
+            )
+        )
 
     print(f"\n{CLR.bold}[3] BRIDGE NETWORKS ({len(snapshot.networks)}){CLR.reset}")
     if not snapshot.networks:
         print("  (브릿지 네트워크 없음)")
     for net in snapshot.networks:
         print(
-            f"  - {net.name} (ID: {net.id_short}, Dev: {net.bridge_dev}, "
-            f"Subnet: {net.subnet}, Gateway: {net.gateway}, "
+            f"  - {sanitize_terminal_text(net.name)} (ID: {sanitize_terminal_text(net.id_short)}, Dev: {sanitize_terminal_text(net.bridge_dev)}, "
+            f"Subnet: {sanitize_terminal_text(net.subnet)}, Gateway: {sanitize_terminal_text(net.gateway)}, "
             f"Traffic: ↓ {format_rate(net.rx_bps)}/s  ↑ {format_rate(net.tx_bps)}/s)"
         )
         for ep in net.containers:
             print(
-                f"      * [{ep.name}] (ID: {ep.container_id}) IPv4={ep.ipv4_address} MAC={ep.mac_address}"
+                f"      * [{sanitize_terminal_text(ep.name)}] (ID: {sanitize_terminal_text(ep.container_id)}) "
+                f"IPv4={sanitize_terminal_text(ep.ipv4_address)} MAC={sanitize_terminal_text(ep.mac_address)}"
             )
     return 0
 
@@ -10824,7 +11578,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    global _VERBOSE_MODE
     args = parse_args(argv)
+    _VERBOSE_MODE = bool(args.verbose)
     config_path = Path(args.config).expanduser() if args.config else None
     col_mgr = ColumnManager(config_path=config_path)
 
