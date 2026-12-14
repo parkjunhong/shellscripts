@@ -8,7 +8,7 @@
 # @desc         : support Ubuntu 24.04+, RockyOS 9+, RHEL 9+, Linux Desktop (sciectl post-install hook)
 # @installation : sciectl install --tool docker/dockmon --target local
 # ==============================================================================
-readonly SCRIPT_FILE_VERSION="2026.12.14.9"
+readonly SCRIPT_FILE_VERSION="2026.12.14.10"
 
 set -u
 
