@@ -8,7 +8,7 @@
 # @desc         : support Ubuntu 24.04+, RockyOS 9+, RHEL 9+, Linux Desktop (sciectl post-install hook)
 # @installation : sciectl install --tool docker/dockmon --target local
 # ==============================================================================
-readonly SCRIPT_FILE_VERSION="2026.12.14.8"
+readonly SCRIPT_FILE_VERSION="2026.12.14.9"
 
 set -u
 
@@ -51,7 +51,7 @@ chmod 700 "$SSH_DIR" 2>/dev/null || true
 
 if declare -F sciectl_apply_shell_block >/dev/null 2>&1; then
   sciectl_apply_shell_block "dockmon-ssh-clipboard" "$SSH_CONFIG_FILE" <<EOF
-Host *
+Host * !github.com !*.github.com !gitlab.com !*.gitlab.com !gitlab.* !bitbucket.org
     RemoteForward 127.0.0.1:${BRIDGE_PORT} 127.0.0.1:${BRIDGE_PORT}
 EOF
   chmod 600 "$SSH_CONFIG_FILE" 2>/dev/null || true
