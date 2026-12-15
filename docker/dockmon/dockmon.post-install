@@ -8,7 +8,7 @@
 # @desc         : support Ubuntu 24.04+, RockyOS 9+, RHEL 9+, Linux Desktop (sciectl hook & standalone)
 # @installation : sciectl install --tool docker/dockmon --target local
 # ==============================================================================
-readonly SCRIPT_FILE_VERSION="2026.12.15.1"
+readonly SCRIPT_FILE_VERSION="2026.12.15.2"
 
 set -u
 
@@ -80,6 +80,44 @@ import threading
 
 MAGIC = b"DOCKMON1"
 MAX_BYTES = 2 * 1024 * 1024
+GUI_ENV_SYNC_KEYS = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+)
+_GUI_ENV_LOCK = threading.Lock()
+
+
+def _refresh_gui_env_from_systemd() -> bool:
+    if sys.platform == "darwin" or not shutil.which("systemctl"):
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return False
+    if res.returncode != 0 or not res.stdout:
+        return False
+    changed = False
+    with _GUI_ENV_LOCK:
+        for raw_line in res.stdout.splitlines():
+            if "=" not in raw_line:
+                continue
+            key, val = raw_line.split("=", 1)
+            if key in GUI_ENV_SYNC_KEYS and val:
+                if os.environ.get(key) != val:
+                    os.environ[key] = val
+                    changed = True
+    return changed
 
 _GTK3_HELPER = """
 import os, sys
@@ -209,6 +247,18 @@ def copy_local(text: str) -> bool:
     return False
 
 
+def copy_local_with_retry(text: str) -> bool:
+    if sys.platform != "darwin" and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        _refresh_gui_env_from_systemd()
+    ok = copy_local(text)
+    if not ok and sys.platform != "darwin":
+        if _refresh_gui_env_from_systemd():
+            ok = copy_local(text)
+    return ok
+
+
 def _recv_exact(conn: socket.socket, size: int):
     buf = bytearray()
     while len(buf) < size:
@@ -233,7 +283,7 @@ def _handle(conn: socket.socket) -> None:
         raw = _recv_exact(conn, length)
         if raw is None:
             return
-        ok = copy_local(raw.decode("utf-8", errors="replace"))
+        ok = copy_local_with_retry(raw.decode("utf-8", errors="replace"))
         conn.sendall(b"OK\n" if ok else b"ERR\n")
     except Exception:
         try:
@@ -251,6 +301,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("--bridge-port", type=int, default=24891)
     args, _ = ap.parse_known_args()
+    if sys.platform != "darwin":
+        _refresh_gui_env_from_systemd()
     stop_ev = threading.Event()
     signal.signal(signal.SIGINT, lambda *_: stop_ev.set())
     signal.signal(signal.SIGTERM, lambda *_: stop_ev.set())
@@ -352,9 +404,21 @@ if [[ "${OSTYPE:-}" != "darwin"* ]]; then
   UNIT_DIR="$HOME/.config/systemd/user"
   UNIT_FILE="$UNIT_DIR/dockmon-clipboard-bridge.service"
   mkdir -p "$UNIT_DIR"
+  WANTED_TARGET="default.target"
+  PART_OF_LINE=""
+  if [[ "${DOCKMON_POST_INSTALL_FORCE_GRAPHICAL:-}" == "true" ]]; then
+    WANTED_TARGET="graphical-session.target"
+    PART_OF_LINE=$'\nPartOf=graphical-session.target'
+  elif [[ "${DOCKMON_POST_INSTALL_FORCE_GRAPHICAL:-}" == "false" ]]; then
+    WANTED_TARGET="default.target"
+    PART_OF_LINE=""
+  elif command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet graphical-session.target 2>/dev/null; then
+    WANTED_TARGET="graphical-session.target"
+    PART_OF_LINE=$'\nPartOf=graphical-session.target'
+  fi
   cat > "$UNIT_FILE" <<EOF
 [Unit]
-Description=dockmon SSH Clipboard Bridge (Write-Only Loopback)
+Description=dockmon SSH Clipboard Bridge (Write-Only Loopback)${PART_OF_LINE}
 After=graphical-session.target
 
 [Service]
@@ -364,7 +428,7 @@ Restart=on-failure
 RestartSec=2
 
 [Install]
-WantedBy=default.target
+WantedBy=${WANTED_TARGET}
 EOF
   chmod 644 "$UNIT_FILE" 2>/dev/null || true
   if declare -F sciectl_track_file >/dev/null 2>&1; then
@@ -372,8 +436,10 @@ EOF
   fi
   if [[ "${DOCKMON_POST_INSTALL_NO_SYSTEMCTL:-false}" != "true" ]] && command -v systemctl >/dev/null 2>&1; then
     systemctl --user daemon-reload 2>/dev/null || true
+    # 기존 default.target.wants 잔존 링크 정리 후 최신 [Install] 타겟으로 재등록
+    systemctl --user disable dockmon-clipboard-bridge.service 2>/dev/null || true
     if systemctl --user enable dockmon-clipboard-bridge.service 2>/dev/null && systemctl --user restart dockmon-clipboard-bridge.service 2>/dev/null; then
-      _log_info " - systemd --user 'dockmon-clipboard-bridge.service' 활성화 및 실행 완료"
+      _log_info " - systemd --user 'dockmon-clipboard-bridge.service' 활성화 및 실행 완료 (WantedBy=${WANTED_TARGET})"
     else
       _log_warn " - systemd --user 서비스 자동 실행에 실패했습니다. 수동 실행: ${EXEC_START} &"
     fi
