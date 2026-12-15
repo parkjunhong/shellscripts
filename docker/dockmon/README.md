@@ -131,6 +131,31 @@ sciectl install --tool docker/dockmon --target local
 sciectl install --tool docker/dockmon --target global
 ```
 
+### 3. 복사 기능 지원 적용
+
+> [!IMPORTANT]
+> **반드시 `dockmon`이 설치된 원격 서버/장비가 아니라, 해당 서버에 SSH로 접속하는 '로컬 호스트(내 PC/워크스테이션) 환경'에서 실행해야 합니다.**
+
+호스트 PC에 위 `2. 도구 설치`로 `dockmon`을 직접 설치한 경우에는 [`dockmon.post-install`](dockmon.post-install)이 자동 실행되어 SSH 원격 복사 브릿지가 함께 구성됩니다.
+
+그러나 **원격 작업 서버에만 `dockmon`을 설치하고, 접속하는 로컬 호스트 PC에는 `dockmon`을 설치하지 않은 경우**에는 아래 스크립트를 **로컬 호스트 PC**에서 1회 실행해 Write-Only SSH 클립보드 브릿지(`127.0.0.1:24891`)와 `~/.ssh/config`의 `RemoteForward` 설정만 단독으로 적용할 수 있습니다.
+
+```bash
+download_dir="/tmp/dockmon-clipboard-init"
+mkdir -p "${download_dir}"
+
+# 1) dockmon.post-install 다운로드 및 실행 권한 부여
+curl -sfLo "${download_dir}/dockmon.post-install" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/docker/dockmon/dockmon.post-install
+chmod +x "${download_dir}/dockmon.post-install"
+
+# 2) 로컬 호스트(접속 클라이언트 PC) 환경에 원격 복사 브릿지 적용 후 임시 파일 정리
+"${download_dir}/dockmon.post-install"
+rm -rf "${download_dir}"
+```
+
+* 적용 완료 후 **새 SSH 세션**으로 작업 서버에 접속하면, 기본 `console` · `Konsole` · `Terminator` · `Tabby` 등 호스트 터미널 종류와 무관하게 `dockmon`에서 `[Y/y]` / 우클릭 복사 / `Ctrl + 좌클릭 드래그` 시 복사 팝업 없이 로컬 호스트 클립보드로 즉시 복사됩니다.
+* 원격 SSH 세션이나 GUI가 없는 헤드리스 서버에서 실수로 실행하더라도 자동으로 감지하여 아무 설정도 변경하지 않고 안전하게 종료됩니다.
+
 ---
 
 ## 🐛 이슈 리포트 및 개선 요청
