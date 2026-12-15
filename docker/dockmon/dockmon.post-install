@@ -8,7 +8,7 @@
 # @desc         : support Ubuntu 24.04+, RockyOS 9+, RHEL 9+, Linux Desktop (sciectl hook & standalone)
 # @installation : sciectl install --tool docker/dockmon --target local
 # ==============================================================================
-readonly SCRIPT_FILE_VERSION="2026.12.15.2"
+readonly SCRIPT_FILE_VERSION="2026.12.15.3"
 
 set -u
 
@@ -178,7 +178,35 @@ root.mainloop()
 """.strip()
 
 
-def _spawn_helper(script: str, text: str, env: dict) -> bool:
+_HELPER_LOCK = threading.Lock()
+_LAST_HELPER_PROC = None
+
+
+def _terminate_helper(proc) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=0.5)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+
+def _cleanup_last_helper() -> None:
+    global _LAST_HELPER_PROC
+    with _HELPER_LOCK:
+        proc = _LAST_HELPER_PROC
+        _LAST_HELPER_PROC = None
+    _terminate_helper(proc)
+
+
+def _spawn_helper(script: str, text: str, env: dict, timeout: float = 2.0) -> bool:
+    global _LAST_HELPER_PROC
     proc = None
     try:
         proc = subprocess.Popen(
@@ -193,23 +221,21 @@ def _spawn_helper(script: str, text: str, env: dict) -> bool:
         assert proc.stdin is not None and proc.stdout is not None
         proc.stdin.write(text.encode("utf-8"))
         proc.stdin.close()
-        rlist, _, _ = select.select([proc.stdout], [], [], 1.5)
+        rlist, _, _ = select.select([proc.stdout], [], [], timeout)
         line = proc.stdout.readline().decode("utf-8", errors="replace").strip() if rlist else ""
         proc.stdout.close()
         if line == "OK":
+            prev_proc = None
+            with _HELPER_LOCK:
+                prev_proc = _LAST_HELPER_PROC
+                _LAST_HELPER_PROC = proc
             threading.Thread(target=proc.wait, daemon=True).start()
+            if prev_proc is not None and prev_proc is not proc:
+                threading.Thread(target=_terminate_helper, args=(prev_proc,), daemon=True).start()
             return True
     except Exception:
         pass
-    if proc is not None:
-        try:
-            proc.terminate()
-            proc.wait(timeout=0.5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+    _terminate_helper(proc)
     return False
 
 
@@ -271,7 +297,7 @@ def _recv_exact(conn: socket.socket, size: int):
 
 def _handle(conn: socket.socket) -> None:
     try:
-        conn.settimeout(3.0)
+        conn.settimeout(5.0)
         hdr = _recv_exact(conn, len(MAGIC) + 4)
         if hdr is None or not hdr.startswith(MAGIC):
             conn.sendall(b"ERR\n")
@@ -324,6 +350,7 @@ def main() -> int:
                     continue
                 threading.Thread(target=_handle, args=(conn,), daemon=True).start()
     finally:
+        _cleanup_last_helper()
         srv.close()
     return 0
 
@@ -348,6 +375,10 @@ chmod 700 "$SSH_DIR" 2>/dev/null || true
 if declare -F sciectl_apply_shell_block >/dev/null 2>&1; then
   sciectl_apply_shell_block "dockmon-ssh-clipboard" "$SSH_CONFIG_FILE" <<EOF
 Host * !github.com !*.github.com !gitlab.com !*.gitlab.com !gitlab.* !bitbucket.org
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%C
+    ControlPersist 60s
+Match host *,!github.com,!*.github.com,!gitlab.com,!*.gitlab.com,!gitlab.*,!bitbucket.org !exec "ssh -F /dev/null -O check -S ~/.ssh/cm-%C %h >/dev/null 2>&1"
     RemoteForward 127.0.0.1:${BRIDGE_PORT} 127.0.0.1:${BRIDGE_PORT}
 EOF
   chmod 600 "$SSH_CONFIG_FILE" 2>/dev/null || true
@@ -363,6 +394,10 @@ end_m = "# <<< sciectl:tool:dockmon-ssh-clipboard <<<"
 block = [
     start_m,
     "Host * !github.com !*.github.com !gitlab.com !*.gitlab.com !gitlab.* !bitbucket.org",
+    "    ControlMaster auto",
+    "    ControlPath ~/.ssh/cm-%C",
+    "    ControlPersist 60s",
+    'Match host *,!github.com,!*.github.com,!gitlab.com,!*.gitlab.com,!gitlab.*,!bitbucket.org !exec "ssh -F /dev/null -O check -S ~/.ssh/cm-%C %h >/dev/null 2>&1"',
     f"    RemoteForward 127.0.0.1:{port} 127.0.0.1:{port}",
     end_m,
 ]

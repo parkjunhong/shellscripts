@@ -56,7 +56,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.15.2"
+SCRIPT_FILE_VERSION = "2026.12.15.3"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -2814,8 +2814,8 @@ _DA2_RESPONSE_RE = re.compile(r"\x1b\[>(\d+);(\d+);(\d+)c")
 def parse_da2_osc52_support(raw: str) -> Optional[bool]:
     """터미널의 표준 Secondary Device Attributes(DA2, ESC[>c) 응답을 해석해 OSC 52 지원 여부를 판별합니다.
 
-    - VTE 계열(65;<ver>;<fw>c): ver < 7800 (Ubuntu 24.04 libvte 0.76 등) -> False (OSC 52 미지원)
-    - VTE 계열(65;<ver>;<fw>c): ver >= 7800 (libvte 0.78+) -> True (OSC 52 지원)
+    - VTE 계열(61/65;<ver>;<fw>c): ver < 7800 (Ubuntu 24.04 GNOME Terminal/Terminator libvte 0.76 등) -> False (OSC 52 미지원)
+    - VTE 계열(61/65;<ver>;<fw>c): ver >= 7800 (libvte 0.78+) -> True (OSC 52 지원)
     - 기타 표준 에뮬레이터 응답(Konsole, Tabby/xterm.js, tmux, Kitty, WezTerm, iTerm2 등) -> True
     - 미응답/해석 불가 -> None (안전 폴백)
     """
@@ -2826,7 +2826,7 @@ def parse_da2_osc52_support(raw: str) -> Optional[bool]:
         return None
     term_type = int(m.group(1))
     version_num = int(m.group(2))
-    if term_type == 65:
+    if term_type in (61, 65):
         return version_num >= 7800
     return True
 
@@ -2982,12 +2982,42 @@ root.mainloop()
 """.strip()
 
 
+_CLIP_HELPER_LOCK = threading.Lock()
+_LAST_CLIP_HELPER_PROC: Optional[subprocess.Popen] = None
+
+
+def _terminate_clip_helper(proc: Optional[subprocess.Popen]) -> None:
+    """직전 클립보드 소유권 헬퍼 프로세스를 안전하게 종료·회수합니다."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=0.5)
+    except Exception:
+        try:
+            proc.kill()
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+
+def _cleanup_last_clip_helper() -> None:
+    """데몬 종료 시 남아 있는 마지막 클립보드 헬퍼 프로세스를 정리합니다."""
+    global _LAST_CLIP_HELPER_PROC
+    with _CLIP_HELPER_LOCK:
+        proc = _LAST_CLIP_HELPER_PROC
+        _LAST_CLIP_HELPER_PROC = None
+    _terminate_clip_helper(proc)
+
+
 def _spawn_clipboard_helper(
-    script: str, text: str, env: Optional[Dict[str, str]] = None, timeout: float = 1.5
+    script: str, text: str, env: Optional[Dict[str, str]] = None, timeout: float = 2.0
 ) -> bool:
     """분리된 경량 Python 헬퍼 프로세스를 통해 GUI 클립보드에 UTF-8 텍스트를 기록합니다.
-    핸드셰이크("OK") 수신 즉시 반환하며, 타 앱이 클립보드를 점유하면 헬퍼가 자동 종료됩니다.
+    핸드셰이크("OK") 수신 즉시 직전 헬퍼를 교체·종료하여 프로세스 누적을 원천 차단합니다.
     """
+    global _LAST_CLIP_HELPER_PROC
     proc: Optional[subprocess.Popen] = None
     try:
         proc = subprocess.Popen(
@@ -3006,21 +3036,21 @@ def _spawn_clipboard_helper(
         line = proc.stdout.readline().decode("utf-8", errors="replace").strip() if rlist else ""
         proc.stdout.close()
         if line == "OK":
+            prev_proc: Optional[subprocess.Popen] = None
+            with _CLIP_HELPER_LOCK:
+                prev_proc = _LAST_CLIP_HELPER_PROC
+                _LAST_CLIP_HELPER_PROC = proc
             # 좀비 프로세스 방지를 위해 백그라운드 데몬 스레드로 종료 회수
             threading.Thread(target=proc.wait, daemon=True).start()
+            # 새 헬퍼가 소유권을 넘겨받은 직후 직전 헬퍼를 종료하여 상시 최대 1개만 유지
+            if prev_proc is not None and prev_proc is not proc:
+                threading.Thread(
+                    target=_terminate_clip_helper, args=(prev_proc,), daemon=True
+                ).start()
             return True
     except Exception as exc:
         _debug_log(f"내장 GUI 클립보드 헬퍼 실패: {exc}")
-    if proc is not None:
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=0.5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+    _terminate_clip_helper(proc)
     return False
 
 
@@ -3060,7 +3090,10 @@ def _send_bridge_payload(sock: socket.socket, payload: bytes) -> bool:
     header = CLIPBOARD_BRIDGE_MAGIC + struct.pack("!I", len(payload))
     sock.sendall(header + payload)
     resp = sock.recv(16)
-    return resp.startswith(b"OK")
+    if resp.startswith(b"OK"):
+        return True
+    _debug_log(f"SSH 클립보드 브릿지 비정상 응답: {resp!r}")
+    return False
 
 
 def _copy_via_ssh_bridge(
@@ -3099,7 +3132,7 @@ def _copy_via_ssh_bridge(
             try:
                 s.settimeout(0.4)
                 s.connect(sp)
-                s.settimeout(1.5)
+                s.settimeout(4.0)
                 if _send_bridge_payload(s, payload):
                     return True
             except OSError as exc:
@@ -3124,7 +3157,7 @@ def _copy_via_ssh_bridge(
         try:
             s.settimeout(0.4)
             s.connect(("127.0.0.1", eff_port))
-            s.settimeout(1.5)
+            s.settimeout(4.0)
             if _send_bridge_payload(s, payload):
                 return True
         except OSError as exc:
@@ -3143,7 +3176,7 @@ def _handle_bridge_client(
 ) -> None:
     """브릿지 클라이언트 단일 요청을 검증하고 로컬 OS 클립보드에 쓰기 전용으로 반영합니다."""
     try:
-        conn.settimeout(3.0)
+        conn.settimeout(5.0)
         hdr = _recv_exact(conn, len(CLIPBOARD_BRIDGE_MAGIC) + 4)
         if hdr is None or not hdr.startswith(CLIPBOARD_BRIDGE_MAGIC):
             try:
@@ -3334,6 +3367,7 @@ def run_clipboard_bridge(
         print(f"[ERROR] 클립보드 브릿지 시작 실패: {exc}", file=sys.stderr)
         return 1
     finally:
+        _cleanup_last_clip_helper()
         for srv in listeners:
             try:
                 srv.close()
@@ -3377,6 +3411,10 @@ def setup_local_ssh_bridge(
     block_lines = [
         start_m,
         "Host * !github.com !*.github.com !gitlab.com !*.gitlab.com !gitlab.* !bitbucket.org",
+        "    ControlMaster auto",
+        "    ControlPath ~/.ssh/cm-%C",
+        "    ControlPersist 60s",
+        'Match host *,!github.com,!*.github.com,!gitlab.com,!*.gitlab.com,!gitlab.*,!bitbucket.org !exec "ssh -F /dev/null -O check -S ~/.ssh/cm-%C %h >/dev/null 2>&1"',
         f"    RemoteForward 127.0.0.1:{port} 127.0.0.1:{port}",
         end_m,
     ]
