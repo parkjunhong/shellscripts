@@ -56,7 +56,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.15.1"
+SCRIPT_FILE_VERSION = "2026.12.15.2"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -3180,6 +3180,78 @@ def _handle_bridge_client(
             pass
 
 
+_GUI_ENV_SYNC_KEYS: Tuple[str, ...] = (
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_SESSION_TYPE",
+    "DBUS_SESSION_BUS_ADDRESS",
+)
+_GUI_ENV_LOCK = threading.Lock()
+
+
+def _refresh_gui_env_from_systemd() -> bool:
+    """Linux systemd --user 세션에서 최신 GUI 환경변수(DISPLAY/WAYLAND_DISPLAY/XAUTHORITY 등)를 동기화합니다."""
+    if sys.platform == "darwin" or not shutil.which("systemctl"):
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            shell=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except Exception:
+        return False
+    if res.returncode != 0 or not res.stdout:
+        return False
+    changed = False
+    with _GUI_ENV_LOCK:
+        for raw_line in res.stdout.splitlines():
+            if "=" not in raw_line:
+                continue
+            key, val = raw_line.split("=", 1)
+            if key in _GUI_ENV_SYNC_KEYS and val:
+                if os.environ.get(key) != val:
+                    os.environ[key] = val
+                    changed = True
+    return changed
+
+
+def _bridge_local_copy(text: str) -> Tuple[bool, str]:
+    """로컬 데스크톱 클립보드에 쓰기 수행. 부팅 직후·세션 재시작으로 GUI 변수가 누락/변경된 경우 1회 갱신 후 재시도합니다."""
+    if sys.platform != "darwin" and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    ):
+        _refresh_gui_env_from_systemd()
+    ok, channel = copy_to_clipboard(text, allow_bridge=False, allow_osc52=False)
+    if not ok and sys.platform != "darwin":
+        if _refresh_gui_env_from_systemd():
+            ok, channel = copy_to_clipboard(text, allow_bridge=False, allow_osc52=False)
+    return ok, channel
+
+
+def _is_graphical_session_target_active() -> bool:
+    """현재 Linux 데스크톱 세션에서 systemd --user graphical-session.target이 활성 상태인지 확인합니다."""
+    if sys.platform == "darwin" or not shutil.which("systemctl"):
+        return False
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "graphical-session.target"],
+            shell=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
 def run_clipboard_bridge(
     port: int = DEFAULT_CLIPBOARD_BRIDGE_PORT,
     socket_path: Optional[Path] = None,
@@ -3189,9 +3261,9 @@ def run_clipboard_bridge(
     install_signals: bool = True,
 ) -> int:
     """로컬 데스크톱에서 Write-Only 클립보드 브릿지 데몬(127.0.0.1 TCP + 선택적 Unix 소켓)을 실행합니다."""
-    handler = copy_handler or (
-        lambda txt: copy_to_clipboard(txt, allow_bridge=False, allow_osc52=False)
-    )
+    if copy_handler is None and sys.platform != "darwin":
+        _refresh_gui_env_from_systemd()
+    handler = copy_handler or _bridge_local_copy
     ev_stop = stop_event or threading.Event()
     listeners: List[socket.socket] = []
     created_sock_path: Optional[Path] = None
@@ -3336,9 +3408,13 @@ def setup_local_ssh_bridge(
         unit_dir = home / ".config" / "systemd" / "user"
         unit_path = unit_dir / "dockmon-clipboard-bridge.service"
         unit_dir.mkdir(parents=True, exist_ok=True)
+        use_graphical = _is_graphical_session_target_active()
+        part_of_line = "PartOf=graphical-session.target\n" if use_graphical else ""
+        wanted_target = "graphical-session.target" if use_graphical else "default.target"
         unit_body = (
             "[Unit]\n"
             "Description=dockmon SSH Clipboard Bridge (Write-Only Loopback)\n"
+            f"{part_of_line}"
             "After=graphical-session.target\n\n"
             "[Service]\n"
             "Type=simple\n"
@@ -3346,21 +3422,35 @@ def setup_local_ssh_bridge(
             "Restart=on-failure\n"
             "RestartSec=2\n\n"
             "[Install]\n"
-            "WantedBy=default.target\n"
+            f"WantedBy={wanted_target}\n"
         )
         unit_path.write_text(unit_body, encoding="utf-8")
         try:
             os.chmod(unit_path, 0o644)
         except OSError:
             pass
-        print(f"[OK] systemd --user 유닛 작성: {unit_path}")
+        print(f"[OK] systemd --user 유닛 작성: {unit_path} (WantedBy={wanted_target})")
         if enable_systemd and shutil.which("systemctl"):
-            subprocess.run(["systemctl", "--user", "daemon-reload"], check=False)
-            res = subprocess.run(
-                ["systemctl", "--user", "enable", "--now", "dockmon-clipboard-bridge.service"],
+            subprocess.run(["systemctl", "--user", "daemon-reload"], shell=False, check=False)
+            # 기존 default.target.wants 잔존 링크를 정리한 뒤 최신 [Install] 타겟으로 재등록
+            subprocess.run(
+                ["systemctl", "--user", "disable", "dockmon-clipboard-bridge.service"],
+                shell=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
                 check=False,
             )
-            if res.returncode == 0:
+            en_res = subprocess.run(
+                ["systemctl", "--user", "enable", "dockmon-clipboard-bridge.service"],
+                shell=False,
+                check=False,
+            )
+            rs_res = subprocess.run(
+                ["systemctl", "--user", "restart", "dockmon-clipboard-bridge.service"],
+                shell=False,
+                check=False,
+            )
+            if en_res.returncode == 0 and rs_res.returncode == 0:
                 print("[OK] dockmon-clipboard-bridge.service 활성화 및 실행 완료")
             else:
                 print(
@@ -9832,8 +9922,13 @@ class TuiApp:
                 ds["end"] = (col, row)
                 if ds["end"] != ds.get("start"):
                     ds["moved"] = True
+                    release_hint = (
+                        "놓으면 복사"
+                        if self.col_mgr.general.drag_select_action == "auto_copy"
+                        else "놓으면 선택 메뉴"
+                    )
                     self._set_note(
-                        f"[터미널 텍스트 선택] 패인 [5.{ds.get('pane_id')}] 영역 한정 드래그 중 — 놓으면 복사",
+                        f"[터미널 텍스트 선택] 패인 [5.{ds.get('pane_id')}] 영역 한정 드래그 중 — {release_hint}",
                         duration=2.0,
                     )
         elif kind == "panel_select":
@@ -9844,8 +9939,13 @@ class TuiApp:
                 ds["end"] = (col, row)
                 if ds["end"] != ds.get("start"):
                     ds["moved"] = True
+                    release_hint = (
+                        "놓으면 복사"
+                        if self.col_mgr.general.drag_select_action == "auto_copy"
+                        else "놓으면 선택 메뉴"
+                    )
                     self._set_note(
-                        f"[패널 텍스트 선택] {ds.get('label', 'Panel')} 영역 한정 드래그 중 — 놓으면 복사",
+                        f"[패널 텍스트 선택] {ds.get('label', 'Panel')} 영역 한정 드래그 중 — {release_hint}",
                         duration=2.0,
                     )
 
