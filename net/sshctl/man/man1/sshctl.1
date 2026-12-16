@@ -1,87 +1,105 @@
-.TH SSHCTL 1 "2026-11-05" "sshctl 2.1.0" "User Commands"
+.TH SSHCTL 1 "2026-12-16" "sshctl 2026.12.16.2" "User Commands"
 .SH NAME
-sshctl \- manage SSH connections via encrypted JSON configuration
+sshctl \- manage SSH connections via encrypted JSON configuration (Pure Python 3)
 
 .SH SYNOPSIS
 .B sshctl
-[\fIGLOBAL_OPTIONS\fR] [\fIEXPR\fR] [\fB\-\-number\fR|\fB\-n\fR \fIN\fR]
+[\fIGLOBAL_OPTIONS\fR] [\fIEXPR\fR] [\fB\-\-number\fR \fIN\fR]
 .br
 .B sshctl
 [\fIGLOBAL_OPTIONS\fR] [\fIMODE\fR] [\fIEXPR\fR]
 
 .SH DESCRIPTION
 .B sshctl
-은 JSON 기반 설정 파일(\fIconfiguration.conf\fR)에 다중 서버의 SSH 연결정보(connection)를 암호화하여 안전하게 저장하고,
-추가, 수정, 비밀번호 일괄 변경, 삭제, 그룹 이동, 목록 조회 및 대화형/직접 SSH 접속을 CLI로 제공하는 통합 유틸리티이다.
+은 Python 3 표준 라이브러리(Stdlib-only, Python 3.8+)로 구현된 고성능 SSH 연결 인벤토리 관리 및 접속 유틸리티이다.
+JSON 기반 설정 파일(\fIconfiguration.conf\fR)에 다중 서버의 SSH 연결정보(connection)를 암호화하여 안전하게 저장하고,
+추가, 수정, 비밀번호 일괄 변경, 삭제, 그룹 이동, 목록 조회 및 대화형/직접 SSH 접속을 제공한다.
 
-민감정보(username, credential)는 항상 OpenSSH 개인키(masterkey)에서 파생된 대칭키(AES-256-CBC)로 암호화된 상태(\fBENC::<base64>\fR)로 저장되며,
-실행 시 masterkey를 통해 복호화하여 사용한다.
+민감정보(username, credential)는 OpenSSH 개인키(\fImasterkey.pem\fR)에서 파생된 대칭키(AES-256-CBC)로 암호화된 상태(\fBENC::<base64>\fR)로 저장되며,
+내장 Pure Python AES-256-CBC 엔진과 세션 캐싱·지연 복호화를 통해 외부 \fBjq\fR/\fBopenssl\fR 서브프로세스 없이 고속으로 처리된다.
+
+기본 인터페이스는 그룹 구분선·인증 방식 배지(KEY/PWD)·비표준 포트 강조를 지원하는 고성능 컬러 CLI이며,
+\fB\-\-tui\fR 옵션을 지정하면 방향키 탐색, 실시간 증분 검색(\fB/\fR), 그룹 순환(\fBTab\fR), 체크박스 다중 선택(\fBSpace\fR)을 지원하는 \fBcurses\fR TUI를 활성화할 수 있다.
 
 .SH GLOBAL OPTIONS
-다음 옵션들은 모드와 함께 또는 단독으로 사용될 수 있다.
+모든 옵션은 Long Option 전용이며, 모드와 함께 또는 단독으로 사용할 수 있다.
 
 .TP
 .BR \-\-config " " \fIFILE\fR
 사용할 설정 파일(JSON) 경로를 지정한다.
-지정하지 않으면 기본값으로
+지정하지 않으면 \fBSSH_CMD_CONFIG\fR 환경변수 또는 기본값
 .I $HOME/.sshctl/configuration.conf
 를 사용한다.
 
 .TP
 .BR \-\-masterkey " " \fIFILE\fR
 암복호화에 사용할 masterkey(OpenSSH private key) 파일을 지정한다.
-지정하지 않으면 기본값으로
-.I $HOME/.sshctl/masterkey
-를 사용한다.
+지정하지 않으면 \fBSSH_CMD_MASTERKEY\fR 환경변수 또는 기본값
+.I $HOME/.sshctl/masterkey.pem
+을 사용한다.
 
 .TP
-.BR \-n ", " \-\-number " " \fIN\fR
-검색된 연결 목록을 화면에 전체 노출하지 않고 \fIN\fR번째 항목(1-based index)으로 즉시 접속을 시도한다.
+.BR \-\-number " " \fIN\fR
+검색된 연결 목록을 전체 노출하지 않고 \fIN\fR번째 항목(1-based index)으로 즉시 접속을 시도한다.
+접속(connect) 모드에서만 사용할 수 있으며 다른 모드 옵션과 상호 배타적이다.
 
 .TP
-.BR \-s ", " \-\-show\-credential
-일부 모드(\fB\-\-list\-all\fR 등)에서 마스킹된 credential 칼럼을 평문으로 출력하도록 요청한다.
-단, \fB\-\-modify\-credential\fR 모드에서는 항상 평문으로 표시하므로 이 옵션을 사용하지 않는다.
+.BR \-\-show\-credential
+\fB\-\-list\-all\fR, \fB\-\-add\-connection\fR, \fB\-\-modify\-connection\fR 모드에서 마스킹된 credential 칼럼을 평문으로 출력한다.
+접속/삭제/그룹이동 모드에서는 보안 정책상 항상 마스킹이 강제된다.
 
 .TP
-.BR \-h ", " \-\-help
-오류 원인(cause), 콜스택 및 전체 사용법(Usage)을 출력한다.
+.BR \-\-tui
+인터랙티브 \fBcurses\fR TUI 선택기를 활성화한다.
+방향키(\fB↑/↓\fR), 가로 스크롤(\fB←/→\fR), 숫자 즉시 점프(\fB0-9\fR), 실시간 검색(\fB/\fR), 그룹 순환(\fBTab\fR), 다중 선택(\fBSpace\fR/\fBa\fR)을 지원하며, Name 및 Host 컬럼이 잘리지 않도록 우선 배분한다.
+\fB\-\-list\-all \-\-tui\fR 조합 시 읽기 전용 탐색 모드로 동작한다.
+
+.TP
+.BR \-\-no\-color
+ANSI 컬러 및 Unicode 박스 스타일을 비활성화하고 평문 정렬 테이블을 출력한다.
+(\fBNO_COLOR\fR 환경변수 및 비대화형 파이프 출력 시에도 자동 비활성화된다.)
+
+.TP
+.BR \-\-help
+전체 사용법(Usage)과 옵션 설명을 출력하고 종료한다.
 
 .SH MODES
-다음 모드 옵션들은 상호 배타적(mutually exclusive)이며 동시에 하나만 지정할 수 있다.
+다음 모드 옵션들은 상호 배타적(mutually exclusive)이며 위치와 무관하게 최대 하나만 지정할 수 있다.
 
 .TP
-.BR \-a ", " \-\-add\-connection
-새로운 SSH 연결정보를 대화형으로 입력받아 추가한다.
-group, name, host_type(ipv4|ipv6|domain), host, port, username, auth_type(password|key), credential 등을 입력받아 암호화 후 저장한다.
+.BR \-\-add\-connection
+새로운 SSH 연결정보를 8단계 대화형 폼으로 입력받아 암호화 후 저장한다.
 
 .TP
-.BR \-m ", " \-\-modify\-connection
+.BR \-\-modify\-connection " " [\fIEXPR\fR]
 기존 SSH 연결정보를 선택하여 필드별로 대화형 수정한다.
-수정 결과 미리보기(preview)에서는 변경된 값 검증을 위해 평문으로 1회 표시된다.
 
 .TP
-.BR \-mc ", " \-\-modify\-credential
-여러 개의 비밀번호 기반 SSH 연결정보의 비밀번호(credential)를 일괄 변경(bulk update)한다.
-번호(#)를 콤마(,)로 구분하여 복수 항목을 선택한 뒤 새 비밀번호를 1회 입력하면 일괄 반영된다.
+.BR \-\-modify\-credential " " [\fIEXPR\fR]
+여러 개의 비밀번호(password) 기반 SSH 연결정보의 비밀번호를 일괄 변경한다.
+CLI에서는 콤마·범위·전체(\fB1,3-5\fR, \fBall\fR) 입력을, \fB\-\-tui\fR에서는 \fBSpace\fR 체크박스 다중 선택을 지원한다.
 
 .TP
-.BR \-d ", " \-\-delete\-connection
-하나 이상의 SSH 연결정보를 선택하여 삭제한다. 삭제 과정에서는 항상 credential이 마스킹 상태로 유지된다.
+.BR \-\-delete\-connection " " [\fIEXPR\fR]
+하나 이상의 SSH 연결정보를 선택하여 확인 후 삭제한다. 삭제 과정에서는 항상 credential이 마스킹 상태로 유지된다.
 
 .TP
-.BR \-mg ", " \-\-move\-group\-connection
-선택한 SSH 연결정보들의 소속 그룹(group) 필드만 일괄 변경한다.
+.BR \-\-move\-group " " [\fIEXPR\fR]
+선택한 SSH 연결정보의 소속 그룹(group) 필드를 변경한다.
 
 .TP
-.BR \-l ", " \-\-list\-all
-저장된 모든 SSH 연결정보를 테이블 형태로 출력한다. 기본값은 마스킹 출력이며, \fB\-\-show\-credential\fR 지정 시 평문으로 조회할 수 있다.
+.BR \-\-list\-all " " [\fIEXPR\fR]
+저장된 SSH 연결정보를 테이블 형태로 출력한다. 기본값은 마스킹 출력이며, \fB\-\-show\-credential\fR 지정 시 평문으로 조회할 수 있다.
+
+.TP
+.BR \-\-version
+\fBsshctl\fR의 현재 버전을 출력한다.
 
 .SH POSITIONAL ARGUMENTS
 .TP
 \fIEXPR\fR
-모드 옵션 없이 사용되거나 일부 모드와 함께 사용되는 검색 표현식이다.
-name, group, host 등을 기준으로 부분 문자열 매칭을 수행하며, 결과가 1개이면 즉시 접속하고 여러 개이면 번호 선택 프롬프트를 제공한다.
+group, name, host 필드를 대상으로 대소문자를 구분하지 않고 필터링하는 검색 표현식이다.
+\fB{키워드}\fR, \fB%포함%\fR, \fB접두사%\fR, \fB%접미사\fR, \fBand\fR/\fBor\fR, 중첩 중괄호 및 암묵적 \fBand\fR를 지원한다.
 
 .SH CONFIGURATION
 기본 설정 파일 경로는 다음과 같다:
@@ -95,37 +113,37 @@ name, group, host 등을 기준으로 부분 문자열 매칭을 수행하며, �
 
 .SH COMPLETION
 .B sshctl
-은 Bash 자동완성 스크립트(\fIsshctl.completion\fR)를 통해 옵션 상호 배타 필터링 및 저장된 서버 이름/그룹 기반의 동적 검색어 자동완성을 제공한다.
+은 Bash 자동완성 스크립트(\fIsshctl.completion\fR)를 통해 Long Option 상호 배타 필터링 및 저장된 서버 이름/번호 기반의 동적 자동완성을 제공한다.
 
 .SH FILES
 .TP
 .I $HOME/.sshctl/configuration.conf
 SSH 연결정보가 암호화되어 저장되는 기본 JSON 설정 파일.
 .TP
-.I $HOME/.sshctl/masterkey
+.I $HOME/.sshctl/masterkey.pem
 암복호화에 사용하는 기본 OpenSSH 개인키 파일.
 
 .SH EXAMPLES
 .TP
 .B sshctl dev
-"dev" 문자열을 포함하는 서버를 검색하여 접속한다.
+"dev" 문자열을 포함하는 서버를 컬러 CLI 목록으로 조회하여 번호 선택 접속한다.
 .TP
-.B sshctl mycom \-n 2
+.B sshctl \-\-tui
+인터랙티브 TUI를 열어 방향키·실시간 검색·그룹 순환으로 서버를 선택하고 접속한다.
+.TP
+.B sshctl mycom \-\-number 2
 "mycom" 검색 결과 중 2번째 서버로 목록 선택 없이 즉시 접속한다.
-.TP
-.B sshctl \-\-add\-connection
-새로운 SSH 연결정보를 대화형으로 등록한다.
 .TP
 .B sshctl \-\-list\-all \-\-show\-credential
 등록된 모든 연결정보를 평문 비밀번호/키 경로와 함께 조회한다.
 .TP
-.B sshctl \-\-modify\-credential
-다수의 서버 비밀번호를 한 번에 일괄 변경한다.
+.B sshctl \-\-modify\-credential \-\-tui
+TUI 체크박스 다중 선택으로 다수의 서버 비밀번호를 일괄 변경한다.
 
 .SH SEE ALSO
 .BR ssh (1),
 .BR ssh-keygen (1),
-.BR jq (1),
+.BR python3 (1),
 .BR sshctl.conf (5),
 .BR sshctl-security (7)
 

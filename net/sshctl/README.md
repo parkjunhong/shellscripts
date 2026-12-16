@@ -1,28 +1,33 @@
 # 🔑 sshctl
 
-OpenSSH 기반의 다중 서버 접속 정보(호스트, 포트, 계정, 비밀번호/키 인증, 그룹)를 암호화하여 안전하게 저장하고, 대화형(Interactive) 검색 및 번호 선택으로 즉시 SSH 접속을 수행할 수 있도록 지원하는 고성능 SSH 연결 라이프사이클 관리 CLI 도구입니다.
+OpenSSH 기반의 다중 서버 접속 정보(호스트, 포트, 계정, 비밀번호/키 인증, 그룹)를 암호화하여 안전하게 저장하고, 고성능 컬러 CLI 및 선택적 인터랙티브 `curses` TUI(`--tui`)를 통해 고속 검색·일괄 관리·즉시 SSH 접속을 수행하는 **Pure Python 3 (표준 라이브러리 전용, Python 3.8+)** CLI/TUI 도구입니다.
 
 ---
 
 ## ✨ 주요 특징
 
-1. **강력한 보안 및 암호화 관리**
-   * 사용자 계정명 및 비밀번호(Credential) 등 민감 정보를 OpenSSH 개인키(`masterkey.pem`) 기반으로 비대칭 암호화하여 저장합니다.
-   * 화면 출력 시 credential 값은 기본적으로 마스킹(`****************`) 처리되며, 명시적 옵션(`--show-credential`) 지정 시에만 평문으로 조회됩니다.
-2. **풍부한 검색 표현식(Search Expression) 지원**
-   * `{키워드}`, `%포함%`, `접두사%`, `%접미사` 패턴 매칭 및 `and`, `or` 논리 연산자를 결합하여 대규모 인프라 환경에서도 원하는 서버를 정밀하게 필터링할 수 있습니다.
-3. **대화형 연결 및 원클릭 번호 바로 접속 (`--number`)**
-   * 검색 결과 목록에서 번호(#)를 선택하여 대화형으로 접속하거나, `--number <N>` 옵션을 결합하여 목록 확인 없이 즉시 해당 서버로 접속합니다.
-4. **연결 정보 라이프사이클 관리**
-   * 대화형 신규 등록(`--add-connection`), 수정(`--modify-connection`), 확인 프롬프트 기반 삭제(`--delete-connection`), 그룹 이동(`--move-group`), 다중 비밀번호 일괄 갱신(`--modify-credential`)을 모두 지원합니다.
+1. **Pure Python 3 고속 엔진 및 무의존 실행 (Stdlib-only)**
+   * 외부 `jq`, `md5sum`, `sha256sum`, `openssl`, `column` 서브프로세스 없이 Python 3.8+ 표준 라이브러리만으로 동작합니다.
+   * **내장 T-Table AES-256-CBC 엔진**과 세션 단위 파생키·복호화 캐시, 검색식 선행 필터링 및 지연 복호화로 대규모 인벤토리(100~500대+)에서도 수십 ms 내에 응답합니다.
+   * 기존 `~/.sshctl/configuration.conf` 및 `ENC::<base64>` (OpenSSL `Salted__` SHA-256 / 레거시 MD5) 포맷과 **100% 하위 호환**됩니다.
+2. **강력한 보안 설계**
+   * 사용자 계정명(`username`) 및 비밀번호/키 경로(`credential`)를 OpenSSH 개인키(`masterkey.pem`) 파생 대칭키(AES-256-CBC)로 암호화 저장합니다.
+   * 프로세스 내부 암복호화 및 `sshpass -d <fd>` 파이프 전달로 명령행 인자(`/proc/<pid>/cmdline`) 비밀 노출을 차단합니다.
+   * 화면 출력 시 credential은 기본적으로 `****************` 마스킹되며, 접속·삭제·그룹이동 모드에서는 항상 마스킹이 강제됩니다.
+3. **고성능 컬러 CLI (기본) & 선택적 인터랙티브 TUI (`--tui`)**
+   * **기본 CLI**: Unicode 라운드 박스 테이블, 그룹별 색상 및 경계 구분선, `KEY`/`PWD` 인증 배지, 비표준 포트(`!= 22`) 강조, 터미널 폭 맞춤 전각(한글) 자동 축약, 다중 선택 시 콤마·범위·전체(`1,3-5`, `all`) 입력을 지원합니다.
+   * **인터랙티브 TUI (`--tui`)**: 방향키(`↑/↓`), 숫자 즉시 점프(`0-9`), 실시간 증분 검색(`/`), 그룹 순환 필터(`Tab`), 체크박스 다중 선택(`Space`/`a`)을 제공하며, 선택 확정 시 깔끔한 접속 요약 카드를 남긴 뒤 SSH 세션에 진입합니다.
+   * 파이프/리다이렉션 또는 `--no-color` 지정 시 ANSI 제어문자가 제거된 평문 테이블로 자동 전환됩니다.
+4. **풍부한 검색 표현식(Search Expression) 지원**
+   * `{키워드}`, `%포함%`, `접두사%`, `%접미사`, `and`, `or`, 중첩 중괄호 및 암묵적 `and` 조합으로 `group`/`name`/`host`를 정밀 필터링합니다.
 5. **지능형 Bash 자동 완성 (`sshctl.completion`)**
-   * 옵션 자동 완성뿐만 아니라 저장된 SSH 연결 이름 및 그룹 이름을 커맨드 라인에서 즉시 자동 완성 제안합니다.
+   * Long Option 상호 배타 필터링, `--number` 범위 제안 및 저장된 연결 이름(`connections[].name`) 자동 완성을 `python3` 기반으로 제공합니다.
 6. **보조 유틸리티 제공 (`update-after-git-pull.sh`)**
    * 저장소 최신화(`git pull`) 이후 설정 파일 복사 및 환경 동기화를 지원하는 보조 스크립트가 함께 제공됩니다.
 
 ---
 
-## ⚙️ 파라미터 명세
+## ⚙️ 파라미터 명세 (Long Option 전용)
 
 ### 1. 기본 실행 형태
 ```bash
@@ -32,36 +37,52 @@ sshctl [Global Options] [커맨드/표현식]
 ### 2. 전역 옵션 (Global Options)
 | 옵션 | 기본값 | 설명 |
 | :--- | :---: | :--- |
-| `--config <file>` | `~/.sshctl/configuration` | sshctl 설정 파일 경로 |
-| `--masterkey <file>` | `~/.sshctl/masterkey.pem` | 민감정보 암/복호화에 사용할 OpenSSH Private Key 경로 |
-| `--show-credential` | 비활성 (마스킹) | 목록 및 미리보기 화면에서 비밀번호/인증값을 평문으로 출력 |
-| `--number <N>` | - | 필터링된 결과 중 N번째 항목으로 즉시 바로 접속 |
+| `--config <file>` | `~/.sshctl/configuration.conf` | sshctl 설정 파일 경로 (`SSH_CMD_CONFIG` 환경변수 지원) |
+| `--masterkey <file>` | `~/.sshctl/masterkey.pem` | 민감정보 암/복호화에 사용할 OpenSSH 개인키 경로 (`SSH_CMD_MASTERKEY` 지원) |
+| `--show-credential` | 비활성 (마스킹) | `--list-all`, `--add-connection`, `--modify-connection`에서 credential 평문 출력 |
+| `--number <N>` | - | 필터링된 결과 중 N번째 항목으로 즉시 바로 접속 (connect 모드 전용) |
+| `--tui` | 비활성 (CLI 기본) | 인터랙티브 `curses` TUI 선택기 활성화 (`--list-all --tui` 시 읽기 전용 탐색) |
+| `--no-color` | 비활성 | ANSI 컬러 및 Unicode 박스 비활성화 (`NO_COLOR` 환경변수 자동 감지) |
 | `--help` | - | 도움말 메시지 출력 및 종료 |
 
-### 3. 주요 커맨드 (Commands)
+### 3. 주요 커맨드 (Commands, 상호 배타적)
 | 커맨드 | 설명 |
 | :--- | :--- |
 | *(생략)* | 전체 connection 목록 출력 후 번호 선택 대화형 접속 |
 | `<expr>` | 검색식 `<expr>`로 필터링된 목록 출력 후 대화형 접속 |
 | `--list-all [expr]` | SSH connection 목록 조회 (접속하지 않음) |
-| `--add-connection` | 새로운 SSH connection 대화형 신규 등록 |
+| `--add-connection` | 새로운 SSH connection 8단계 대화형 신규 등록 |
 | `--modify-connection [expr]` | 대상 connection 선택 후 속성 수정 |
-| `--delete-connection [expr]` | 대상 connection 선택 및 사용자 확인 후 삭제 |
-| `--move-group [expr]` | 대상 connection의 소속 그룹(Group) 일괄 변경 |
-| `--modify-credential [expr]` | 여러 connection의 패스워드 일괄 변경 |
+| `--delete-connection [expr]` | 대상 connection 다중 선택(`1,3-5`, `all` 또는 TUI `Space`) 및 확인 후 삭제 |
+| `--move-group [expr]` | 대상 connection의 소속 그룹(Group) 변경 |
+| `--modify-credential [expr]` | 여러 password 인증 connection의 비밀번호 일괄 변경 |
+| `--version` | `sshctl` 버전 출력 |
+
+### 4. `--tui` 단축키 안내
+| 키 | 동작 |
+| :---: | :--- |
+| `↑` / `↓` (`j` / `k`), `PgUp` / `PgDn`, `g` / `G` | 항목 이동 및 페이지 스크롤 |
+| `←` / `→` (`h` / `l`) | 초협소 터미널에서 전체 폭 행 가로 스크롤 (`Name`/`Host` 무절삭 유지) |
+| `0`–`9` | 번호(`#`) 즉시 점프 |
+| `/` | 실시간 검색 표현식 필터 입력 (`Enter` 확정, `Esc` 초기화) |
+| `Tab` | 그룹별 순환 필터 (`ALL` → `default` → ...) |
+| `Space` / `a` | 다중 선택 모드(`--delete-connection`, `--modify-credential`) 체크박스 토글 / 전체 선택 |
+| `s` | credential 평문/마스킹 토글 (`--list-all`, `--modify-connection` 한정) |
+| `Enter` | 선택 확정 |
+| `q` / `Esc` | 취소 및 종료 |
 
 ---
 
 ## 🚀 사용 예시
 
 ```bash
-# 1) 전체 서버 목록 조회 및 대화형 선택 접속
+# 1) 전체 서버 목록 컬러 CLI 조회 및 번호 선택 접속
 sshctl
 
-# 2) 'web' 키워드가 포함된 서버 목록 필터링 후 접속
-sshctl web
+# 2) 인터랙티브 TUI로 실시간 검색/그룹 필터링 후 접속
+sshctl --tui
 
-# 3) 'prod' 그룹 중 1번째 서버로 즉시 바로 접속
+# 3) 'prod' 그룹 중 1번째 서버로 목록 출력 없이 즉시 접속
 sshctl "{prod}" --number 1
 
 # 4) 복합 검색식으로 목록 조회 (개발망 또는 스테이징의 nginx 서버)
@@ -70,11 +91,14 @@ sshctl --list-all "{dev} or {stage} and %nginx%"
 # 5) 신규 SSH 연결 정보 대화형 등록
 sshctl --add-connection
 
-# 6) 특정 서버 정보 수정
-sshctl --modify-connection "api-server"
+# 6) 특정 서버 정보 수정 (평문 확인 포함)
+sshctl --modify-connection "api-server" --show-credential
 
-# 7) 자격증명 평문 확인과 함께 목록 조회
-sshctl --list-all --show-credential
+# 7) TUI 체크박스로 다수 서버 비밀번호 일괄 변경
+sshctl --modify-credential --tui
+
+# 8) 파이프 연동 (ANSI 제어문자 자동 제거)
+sshctl --list-all | grep prod
 ```
 
 ---

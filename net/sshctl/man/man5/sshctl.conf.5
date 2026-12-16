@@ -1,4 +1,4 @@
-.TH SSHCTL.CONF 5 "2026-11-05" "sshctl 2.1.0" "File Formats"
+.TH SSHCTL.CONF 5 "2026-12-16" "sshctl 2026.12.16.2" "File Formats"
 .SH NAME
 sshctl.conf \- JSON configuration file for sshctl connections
 
@@ -28,7 +28,7 @@ sshctl.conf \- JSON configuration file for sshctl connections
 
 .TP
 .B version (string)
-설정 파일 스키마의 버전 문자열이다. (예: "2.0.0")
+설정 파일 스키마의 버전 문자열이다. (예: "1.0")
 .TP
 .B masterkey_md5 (string)
 masterkey 파일의 MD5 해시값을 저장한다. 실행 시 masterkey 파일과의 무결성 및 정합성을 검증하는 데 사용된다.
@@ -41,7 +41,7 @@ masterkey 파일의 MD5 해시값을 저장한다. 실행 시 masterkey 파일�
 
 .TP
 .B group (string)
-논리적인 그룹 이름 (예: "dev", "ops", "prod").
+논리적인 그룹 이름 (예: "default", "dev", "ops", "prod").
 .TP
 .B name (string)
 식별하기 쉬운 서버 연결 이름 (예: "api-server", "db-master").
@@ -67,7 +67,7 @@ SSH 접속 포트 번호 (기본값: 22).
 .SH EXAMPLE
 .nf
 {
-  "version": "2.0.0",
+  "version": "1.0",
   "masterkey_md5": "4a7d1ed414474e4033ac29ccb8653d9b",
   "connections": [
     {
@@ -76,9 +76,9 @@ SSH 접속 포트 번호 (기본값: 22).
       "host_type": "domain",
       "host": "api.example.com",
       "port": 22,
-      "username": "ENC::ZGV2dXNlcgo=",
+      "username": "ENC::U2FsdGVkX1...",
       "auth_type": "password",
-      "credential": "ENC::dGVzdC1jaXBoZXJ0ZXh0LWNvbnRlbnQ="
+      "credential": "ENC::U2FsdGVkX1..."
     }
   ]
 }
@@ -86,7 +86,6 @@ SSH 접속 포트 번호 (기본값: 22).
 
 .SH SEE ALSO
 .BR sshctl (1),
-.BR jq (1),
 .BR sshctl-security (7)
 
 .SH AUTHOR
