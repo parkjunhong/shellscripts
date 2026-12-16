@@ -8,7 +8,7 @@
 # @desc         : support Ubuntu 24.04+, RockyOS 9+, RHEL 9+, Linux Desktop (sciectl hook & standalone)
 # @installation : sciectl install --tool docker/dockmon --target local
 # ==============================================================================
-readonly SCRIPT_FILE_VERSION="2026.12.16.1"
+readonly SCRIPT_FILE_VERSION="2026.12.16.2"
 
 set -u
 
@@ -374,11 +374,11 @@ chmod 700 "$SSH_DIR" 2>/dev/null || true
 
 if declare -F sciectl_apply_shell_block >/dev/null 2>&1; then
   sciectl_apply_shell_block "dockmon-ssh-clipboard" "$SSH_CONFIG_FILE" <<EOF
-Host * !github.com !*.github.com !gitlab.com !*.gitlab.com !gitlab.* !bitbucket.org
+Match !user git !host github.com,*.github.com,gitlab.com,*.gitlab.com,bitbucket.org
     ControlMaster auto
     ControlPath ~/.ssh/cm-%C
     ControlPersist 60s
-Match host *,!github.com,!*.github.com,!gitlab.com,!*.gitlab.com,!gitlab.*,!bitbucket.org !exec "ssh -F /dev/null -O check -S ~/.ssh/cm-%C %h >/dev/null 2>&1"
+Match !user git !host github.com,*.github.com,gitlab.com,*.gitlab.com,bitbucket.org !exec "ssh -F /dev/null -O check -S ~/.ssh/cm-%C %h >/dev/null 2>&1"
     RemoteForward 127.0.0.1:${BRIDGE_PORT} 127.0.0.1:${BRIDGE_PORT}
 EOF
   chmod 600 "$SSH_CONFIG_FILE" 2>/dev/null || true
@@ -393,11 +393,11 @@ start_m = "# >>> sciectl:tool:dockmon-ssh-clipboard >>>"
 end_m = "# <<< sciectl:tool:dockmon-ssh-clipboard <<<"
 block = [
     start_m,
-    "Host * !github.com !*.github.com !gitlab.com !*.gitlab.com !gitlab.* !bitbucket.org",
+    "Match !user git !host github.com,*.github.com,gitlab.com,*.gitlab.com,bitbucket.org",
     "    ControlMaster auto",
     "    ControlPath ~/.ssh/cm-%C",
     "    ControlPersist 60s",
-    'Match host *,!github.com,!*.github.com,!gitlab.com,!*.gitlab.com,!gitlab.*,!bitbucket.org !exec "ssh -F /dev/null -O check -S ~/.ssh/cm-%C %h >/dev/null 2>&1"',
+    'Match !user git !host github.com,*.github.com,gitlab.com,*.gitlab.com,bitbucket.org !exec "ssh -F /dev/null -O check -S ~/.ssh/cm-%C %h >/dev/null 2>&1"',
     f"    RemoteForward 127.0.0.1:{port} 127.0.0.1:{port}",
     end_m,
 ]
