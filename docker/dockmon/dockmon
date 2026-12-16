@@ -56,7 +56,7 @@ import time
 from typing import Any, Callable, Deque, Dict, Iterator, List, Optional, Sequence, Set, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.16.2"
+SCRIPT_FILE_VERSION = "2026.12.16.3"
 DISPLAY_VERSION = "v1.1.0"
 APP_NAME = "dockmon"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -6038,7 +6038,14 @@ class CommandStreamModal:
             return "DONE", colors["tab_active"]
         return f"FAILED (exit={rc})", colors["header_err"]
 
-    def render(self, stdscr: Any, colors: Dict[str, int], area_w: Optional[int] = None) -> None:
+    def render(
+        self,
+        stdscr: Any,
+        colors: Dict[str, int],
+        area_w: Optional[int] = None,
+        focused: bool = True,
+        terminal_open: bool = False,
+    ) -> None:
         max_y, max_x = stdscr.getmaxyx()
         avail_w = max(20, min(max_x, area_w)) if area_w is not None else max_x
         mh = max(12, max_y - 2)
@@ -6051,6 +6058,8 @@ class CommandStreamModal:
         clear_rect(stdscr, rect, colors["modal_bg"])
         inner_w = mw - 2
         content_h = mh - 3
+        border_attr = colors["border_focus"] if focused else colors["border"]
+        term_hint = "  [5] Term" if terminal_open else "  [F4] Term"
 
         with self._lock:
             emu = self._emulator
@@ -6065,7 +6074,7 @@ class CommandStreamModal:
             view, _, _, _, scroll_off = emu.snapshot_view()
             follow_tag = "FOLLOW: ON" if scroll_off == 0 else f"SCROLL: -{scroll_off}"
             title = f"{self.title_prefix} [{stream_tag} | {follow_tag} | PTY]"
-            draw_box_border(stdscr, rect, colors["border_focus"], title=title, title_attr=title_attr)
+            draw_box_border(stdscr, rect, border_attr, title=title, title_attr=title_attr)
 
             has_any_text = False
             for r_idx in range(min(content_h, len(view))):
@@ -6103,16 +6112,16 @@ class CommandStreamModal:
                 safe_addstr(stdscr, my + 1, mx + 2, "(출력 대기 중...)", colors["dim"])
 
             footer = (
-                " [↑/↓/PgUp/PgDn] Scroll  [f/End] Follow  [y] Copy  [Esc/q] Close "
+                f" [↑/↓/PgUp/PgDn] Scroll  [f/End] Follow  [y] Copy{term_hint}  [Esc/q] Close "
                 if getattr(self, "on_copy", None) is not None
-                else " [↑/↓/PgUp/PgDn] Scroll  [f/End] Follow  [Esc/q] Close "
+                else f" [↑/↓/PgUp/PgDn] Scroll  [f/End] Follow{term_hint}  [Esc/q] Close "
             )
             safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
             return
 
         follow_tag = "FOLLOW: ON" if self.follow else "FOLLOW: OFF"
         title = f"{self.title_prefix} [{stream_tag} | {follow_tag} | {len(snapshot_lines)} lines]"
-        draw_box_border(stdscr, rect, colors["border_focus"], title=title, title_attr=title_attr)
+        draw_box_border(stdscr, rect, border_attr, title=title, title_attr=title_attr)
 
         max_scroll = max(0, len(snapshot_lines) - content_h)
         self._last_max_scroll = max_scroll
@@ -6139,9 +6148,9 @@ class CommandStreamModal:
                 )
 
         footer = (
-            " [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow  [y] Copy  [Esc/q] Close "
+            f" [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow  [y] Copy{term_hint}  [Esc/q] Close "
             if getattr(self, "on_copy", None) is not None
-            else " [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow  [Esc/q] Close "
+            else f" [↑/↓/PgUp/PgDn] Scroll  [←/→] H-Scroll  [f/End] Follow{term_hint}  [Esc/q] Close "
         )
         safe_addstr(stdscr, my + mh - 2, mx + 1, pad_display(footer, inner_w), colors["footer"])
 
@@ -8820,7 +8829,7 @@ class TuiApp:
         """현재 포커스된 모달 또는 패널([1]~[5])의 (제목, 순수 텍스트)를 반환합니다."""
         if self._inspect_modal is not None:
             return self._inspect_modal.title, self._inspect_modal.get_plain_text()
-        if self._log_modal is not None:
+        if self._log_modal is not None and self.focus_panel != 3:
             return self._log_modal.title_prefix, self._log_modal.get_plain_text()
         if self.focus_panel == 0:
             if self.active_tab == "containers":
@@ -9263,6 +9272,8 @@ class TuiApp:
         if rec.is_virtual_down:
             self._set_note(f"'{rec.names}' 컨테이너는 down 상태여서 로그를 조회할 수 없습니다.")
             return
+        if self.focus_panel == 3:
+            self.focus_panel = 0
         self._log_modal = ContainerLogModal(
             rec.names,
             container_id=rec.id_short,
@@ -9613,6 +9624,8 @@ class TuiApp:
                 self._set_note(f"이미지 다운로드 실패: {full_ref}{suffix}", duration=6.0)
             self.store.trigger_refresh()
 
+        if self.focus_panel == 3:
+            self.focus_panel = 0
         self._log_modal = CommandStreamModal(
             title_prefix=f"PULL IMAGE: {full_ref}",
             cmd=["docker", "pull", full_ref],
@@ -9897,6 +9910,24 @@ class TuiApp:
             )
         )
 
+    def _has_blocking_modal_over_terminal(self) -> bool:
+        """우측 [5] TERMINAL 상호작용까지 차단해야 하는 상위 모달이 열려 있는지 반환합니다.
+        좌측 영역 전용 스트림 뷰(_log_modal)는 [5] TERMINAL과 병행 작업을 허용합니다.
+        """
+        return any(
+            m is not None
+            for m in (
+                self._sudo_modal,
+                self._context_menu,
+                self._action_modal,
+                self._image_pull_modal,
+                self._bridge_modal,
+                self._settings_modal,
+                self._inspect_modal,
+                self._col_modal,
+            )
+        )
+
     def _apply_drag_motion(self, mx: int, my: int, layout: DashboardLayout) -> None:
         ds = self._drag_state
         if ds is None or layout.too_small:
@@ -10004,25 +10035,28 @@ class TuiApp:
         self, mx: int, my: int, layout: DashboardLayout
     ) -> Optional[Tuple[Any, ...]]:
         """경계선·터미널 타이틀·분할 버튼 히트 대상을 단일 로직으로 판별합니다 (Hover/Drag 공용)."""
-        if self._has_open_modal() or layout.too_small:
+        if self._has_blocking_modal_over_terminal() or layout.too_small:
             return None
 
         tp = layout.top_panel
         bl = layout.bridge_list
         bd = layout.bridge_detail
         tpane = layout.terminal_pane
+        log_open = self._log_modal is not None
 
-        # 1) 전체 좌/우(대시보드 <-> 내부 터미널) 경계선
+        # 1) 전체 좌/우(대시보드/로그 <-> 내부 터미널) 경계선
         if tpane is not None and mx in (tpane.x - 1, tpane.x) and 1 <= my < layout.footer.y:
             return ("term_split",)
 
-        # 2) 하단 [3] <-> [4] 세로 경계선
-        if mx in (bd.x - 1, bd.x) and bd.y <= my < bd.y + bd.h:
-            return ("dash_h",)
+        # 2~3) 좌측 대시보드 내부 경계선 (_log_modal이 좌측을 덮고 있으면 비활성)
+        if not log_open:
+            # 2) 하단 [3] <-> [4] 세로 경계선
+            if mx in (bd.x - 1, bd.x) and bd.y <= my < bd.y + bd.h:
+                return ("dash_h",)
 
-        # 3) 대시보드 상/하 가로 경계선
-        if my in (bl.y - 1, bl.y) and tp.x <= mx < tp.x + tp.w:
-            return ("dash_v",)
+            # 3) 대시보드 상/하 가로 경계선
+            if my in (bl.y - 1, bl.y) and tp.x <= mx < tp.x + tp.w:
+                return ("dash_v",)
 
         # 4) 우측 [5] 내부 터미널 영역:
         #    가로분할 하단 패인의 타이틀바 Y가 divider_pos와 동일하므로,
@@ -10124,10 +10158,10 @@ class TuiApp:
         """좌표 (mx, my)가 속한 패널의 내부 선택 영역을 반환합니다.
         반환값: (라벨, inner_rect, terminal_pane_id_or_None, focus_panel_index) 또는 None.
         """
-        if self._has_open_modal() or layout.too_small:
+        if self._has_blocking_modal_over_terminal() or layout.too_small:
             return None
 
-        # 1) [5.x] 내부 터미널 패인 내부
+        # 1) [5.x] 내부 터미널 패인 내부 (_log_modal 오픈 중에도 우측 터미널 영역은 자유 선택 허용)
         tpane = layout.terminal_pane
         if (
             tpane is not None
@@ -10141,6 +10175,9 @@ class TuiApp:
                 if lr.w > 2 and lr.h > 2 and lr.y < my < lr.y + lr.h - 1 and lr.x < mx < lr.x + lr.w - 1:
                     inner = PanelRect(lr.y + 1, lr.x + 1, lr.h - 2, lr.w - 2)
                     return f"Terminal [5.{leaf.pane_id}]", inner, leaf.pane_id, 3
+            return None
+
+        if self._log_modal is not None:
             return None
 
         # 2) 상단 [1] CONTAINERS / [2] IMAGES 내부
@@ -10753,7 +10790,18 @@ class TuiApp:
             self._context_menu.handle_wheel(delta)
             return
         if self._log_modal is not None:
-            self._log_modal.handle_wheel(delta)
+            tpane = layout.terminal_pane
+            if (
+                tpane is not None
+                and tpane.y <= my < tpane.y + tpane.h
+                and tpane.x <= mx < tpane.x + tpane.w
+            ):
+                self._terminal_ws.layout(tpane)
+                leaf = self._terminal_ws.find_leaf_at(mx, my)
+                if leaf is not None:
+                    leaf.pane.scroll_wheel(delta)
+            else:
+                self._log_modal.handle_wheel(delta)
             return
         if self._action_modal is not None:
             return
@@ -10855,9 +10903,16 @@ class TuiApp:
             or self._image_pull_modal is not None
             or self._inspect_modal is not None
             or self._settings_modal is not None
-            or self._log_modal is not None
         ):
             return
+
+        if self._log_modal is not None:
+            tp_term = layout.terminal_pane
+            if (
+                tp_term is None
+                or not (tp_term.y <= my < tp_term.y + tp_term.h and tp_term.x <= mx < tp_term.x + tp_term.w)
+            ):
+                return
 
         self._context_menu = None
         self._pending_selection = None
@@ -11337,8 +11392,24 @@ class TuiApp:
             self._action_modal is not None
             or self._bridge_modal is not None
             or self._inspect_modal is not None
-            or self._log_modal is not None
         ):
+            return
+
+        # 좌측 로그 뷰(_log_modal) 오픈 중: 우측 [5] 클릭 시 터미널 포커스 전환, 좌측 클릭 시 로그 포커스 복귀
+        if self._log_modal is not None:
+            tpane = layout.terminal_pane
+            if (
+                tpane is not None
+                and tpane.y <= my < tpane.y + tpane.h
+                and tpane.x <= mx < tpane.x + tpane.w
+            ):
+                self.focus_panel = 3
+                self._terminal_ws.layout(tpane)
+                leaf = self._terminal_ws.find_leaf_at(mx, my)
+                if leaf is not None:
+                    self._terminal_ws.active_pane_id = leaf.pane_id
+            elif self.focus_panel == 3:
+                self.focus_panel = 0
             return
 
         # 1) 최상단 헤더 'dockmon ...' 클릭 -> 도움말 링크 / 'Issues' 클릭 -> 이슈 링크 열기
@@ -11461,7 +11532,7 @@ class TuiApp:
             and (self._image_pull_modal is not None or self._bridge_modal is not None)
         )
         is_term_focus = (
-            not self._has_open_modal()
+            not self._has_blocking_modal_over_terminal()
             and not self._resize_mode
             and self.focus_panel == 3
             and term_visible
@@ -11472,9 +11543,9 @@ class TuiApp:
                 self._set_note(ime_note, duration=3.0)
                 return
 
-        # 모달 키 라우팅 (우선순위: Sudo -> ContextMenu -> Log/Stream -> Action/Quit -> ImagePull -> BridgeForm -> Settings -> Inspect -> ColumnConfig)
-        # 모달 오픈 상태에서 Ctrl+C(0x03) 입력 시 dockmon 종료 대신 현재 모달만 안전하게 취소/닫기
-        if ch == 3 and self._has_open_modal():
+        # 모달 키 라우팅 (우선순위: Sudo -> ContextMenu -> Log/Stream(좌측 포커스 시) -> Action/Quit -> ImagePull -> BridgeForm -> Settings -> Inspect -> ColumnConfig)
+        # 모달 오픈 상태에서 Ctrl+C(0x03) 입력 시 dockmon 종료 대신 현재 모달만 안전하게 취소/닫기 (단, [5] 포커스 중에는 PTY 전달)
+        if ch == 3 and self._has_open_modal() and not is_term_focus:
             ch = 27
             raw_char = ""
         if self._sudo_modal is not None:
@@ -11503,7 +11574,14 @@ class TuiApp:
                     action()
             return
 
-        if self._log_modal is not None:
+        if self._log_modal is not None and not is_term_focus:
+            if ch == ord("5") and term_visible:
+                self.focus_panel = 3
+                self._set_note("내부 터미널 포커스 전환 (로그 창 유지 · Ctrl+]로 로그 복귀)", duration=3.0)
+                return
+            if ch == curses.KEY_F4 and layout is not None:
+                self._toggle_terminal_pane(layout)
+                return
             if not self._log_modal.handle_key(ch):
                 self._log_modal = None
             return
@@ -11701,7 +11779,9 @@ class TuiApp:
         if self.focus_panel == 3 and term_visible:
             if ch == 29:  # Ctrl+]
                 self.focus_panel = 0
-                self._set_note("대시보드 포커스로 복귀")
+                self._set_note(
+                    "로그 뷰 포커스로 복귀" if self._log_modal is not None else "대시보드 포커스로 복귀"
+                )
                 return
             if ch == curses.KEY_F4 and layout is not None:
                 self._toggle_terminal_pane(layout)
@@ -12237,10 +12317,19 @@ class TuiApp:
                         modal_area_w = (
                             layout.top_panel.w if layout.terminal_pane is not None else None
                         )
+                        if self._log_modal is not None:
+                            self._log_modal.render(
+                                stdscr,
+                                colors,
+                                area_w=modal_area_w,
+                                focused=(
+                                    self.focus_panel != 3
+                                    and not self._has_blocking_modal_over_terminal()
+                                ),
+                                terminal_open=(layout.terminal_pane is not None),
+                            )
                         if self._sudo_modal is not None:
                             self._sudo_modal.render(stdscr, colors, area_w=modal_area_w)
-                        elif self._log_modal is not None:
-                            self._log_modal.render(stdscr, colors, area_w=modal_area_w)
                         elif self._action_modal is not None:
                             self._action_modal.render(stdscr, colors, area_w=modal_area_w)
                         elif self._image_pull_modal is not None:
@@ -12335,7 +12424,7 @@ class TuiApp:
 
                     if ch != -1:
                         self._clear_hover()
-                    if ch == 27 and is_term_active and not self._has_open_modal():
+                    if ch == 27 and is_term_active and not self._has_blocking_modal_over_terminal():
                         esc_nav = self._try_read_esc_nav_direction(stdscr)
                         if esc_nav is not None:
                             self._handle_terminal_nav(esc_nav, layout)
