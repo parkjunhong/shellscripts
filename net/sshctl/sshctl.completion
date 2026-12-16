@@ -1,69 +1,117 @@
-# =======================================
-# @author   : parkjunhong77@gmail.com
-# @title    : sshctl bash completion.
-# @license  : Apache License 2.0
-# @since    : 2025-12-17
-# @desc     : support RHEL 7+/Oracle Linux 7+/Ubuntu 20.04+/CentOS 7+
-# @installation :
-#   1. insert 'source <path>/sshctl.completion" into ~/bin/.bashrc or ~/bin/.bash_profile for a personal usage.
-#   2. copy the above file to /etc/bash_completion.d/ or insert 'source <path>/sshctl.completion' into
-#      /etc/bashrc for all users.
-# =======================================
-# readonly SCRIPT_FILE_VERSION="2026.11.27.3"
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : sshctl Bash 자동완성 스크립트
+# @description  : 암호화 기반 SSH 연결 인벤토리 관리 및 접속 도구(sshctl)의 Long Option 상호 배타 필터링 및 연결 이름/번호 동적 자동완성 제공
+# @license      : Apache License 2.0
+# @since        : 2025-12-17
+# @desc         : support Python 3.8+, RHEL 7+/8+/9+, Oracle Linux 7+/8+, Ubuntu 20.04+/22.04+/24.04+, CentOS 7+, macOS
+# @installation : sciectl install --tool net/sshctl --target local
+# ==============================================================================
+# readonly SCRIPT_FILE_VERSION="2026.12.16.1"
 
-# =======================================
-# Global Reserved Variables
-# 1. COMP_WORDS: an array, contains all arguments
-# 2. COMP_CWORD: a index of a cursor
-# 3. COMP_LINE: all command string
-# 4. COMPREPLY: an array, contains suggested words. words are sorted and unique.
-#
-# Arguments of a function
-# 1. $1: command
-# 2. $2: current
-# 3. $3: previous
-#
-# e.g.: mycmd arg1 arg2 arg3 arg4[tab]
-# - $1: mycmd
-# - $2: arg4
-# - $3: arg3
-# =======================================
+# ------------------------------------------------------------------------------
+# Bash Completion Parameter Description:
+#   COMP_WORDS : 현재 명령행의 단어 배열
+#   COMP_CWORD : 커서가 위치한 단어의 인덱스
+#   COMP_LINE  : 현재 명령행 전체 문자열
+#   COMPREPLY  : 자동완성 후보 배열 (정렬·중복 제거)
+#   $1         : 자동완성 대상 명령어 이름
+#   $2         : 현재 입력 중인 단어
+#   $3         : 직전 단어
+# ------------------------------------------------------------------------------
 
-# sshctl completion
-# - 한국어: sshctl 명령에 대한 bash 자동 완성 지원
-# - English: bash completion support for sshctl command
-#
-# 지원 내용 / Features:
-# - long/short 옵션 자동 완성:
-#   * --add-connection | -a
-#   * --modify-connection | -m
-#   * --modify-credential | -mc
-#   * --delete-connection | -d
-#   * --move-group | -mg
-#   * --list-all | -l
-#   * --config
-#   * --masterkey
-#   * --show-credential | -s
-#   * --help | -h
-# - 기능 옵션(모드 옵션)은 상호 배타적이며 한 번만 사용 가능
-#   * mutual exclusive mode options:
-#     --add-connection|-a, --modify-connection|-m, --modify-credential|-mc,
-#     --delete-connection|-d, --move-group|-mg,
-#     --list-all|-l
-# - 전역 옵션(--config, --masterkey, --help/-h)은 항상 사용 가능하지만,
-#   * 동일 옵션(동일 역할의 long/short 쌍 포함)이 이미 사용된 경우 다시 제안하지 않음
-# - --show-credential / -s 옵션은 '--list-all' / '-l' 또는 '--modify-connection' / '-m' 이 사용된 경우에만 제안
-#   * 단, '--modify-credential' / '-mc' 와는 함께 사용할 수 없음 (completion에서도 제안하지 않음)
-# - --number / -n 옵션은 접속(connect) 전용이며 모드 옵션과 함께 사용할 수 없음
-#   * completion에서도 모드 옵션(--add/--modify/--delete/--move/--list/--modify-credential)과 함께 제안하지 않음
-#   * --number|-n 뒤에서는 숫자(1..N)만 제안 (N=전체 connections 개수 기준)
-# - --config, --masterkey 옵션 뒤에서는 파일/경로 자동 완성
-# - sshctl [TAB] 으로도 즉시 옵션을 추천
-# - 비옵션(검색어/expr 자리)에서는 설정 파일(configuration)의 connection.name 기반 자동 완성
-#   * 기본 설정 파일: ${HOME}/.sshctl/configuration.conf
-#   * --config <file> 가 있으면 해당 파일 우선
-#   * jq 가 없거나 파일이 없으면 조용히 무시 (완성 없음)
-#   * username/credential 등 민감정보는 절대 읽지 않고, name 필드만 사용
+# 지원 내용 / Features (Long Option 전용):
+# - 모드 옵션 (상호 배타적, 1회만 허용):
+#   * --add-connection
+#   * --modify-connection
+#   * --modify-credential
+#   * --delete-connection
+#   * --move-group
+#   * --list-all
+#   * --version
+# - 전역 옵션 (동일 옵션 1회만 제안):
+#   * --config <file>
+#   * --masterkey <file>
+#   * --tui
+#   * --no-color
+#   * --help
+# - 조건부 옵션:
+#   * --show-credential : --list-all 또는 --modify-connection 사용 시 제안 (--modify-credential 제외)
+#   * --number <N>      : 접속(connect) 전용 (모드 옵션과 상호 배타적), 1..N 번호 제안
+# - 비옵션(검색어/expr) 위치에서는 설정 파일의 connections[].name 자동완성
+#   * python3 표준 라이브러리 우선 조회 (jq 폴백), username/credential 민감정보 미조회
+
+_sshctl_resolve_config_file() {
+  local config_file="${SSH_CMD_CONFIG:-${HOME}/.sshctl/configuration.conf}"
+  local i
+  for (( i=1; i < ${#COMP_WORDS[@]}-1; i++ )); do
+    if [[ "${COMP_WORDS[i]}" == "--config" ]]; then
+      local cfg="${COMP_WORDS[i+1]}"
+      if [[ -n "$cfg" && "$cfg" != -* ]]; then
+        config_file="$cfg"
+      fi
+    elif [[ "${COMP_WORDS[i]}" == --config=* ]]; then
+      local cfg="${COMP_WORDS[i]#--config=}"
+      if [[ -n "$cfg" ]]; then
+        config_file="$cfg"
+      fi
+    fi
+  done
+
+  if [[ "$config_file" == "~/"* ]]; then
+    config_file="${HOME}${config_file:1}"
+  fi
+  printf '%s' "$config_file"
+}
+
+_sshctl_query_connection_count() {
+  local config_file="$1"
+  local count="0"
+  [[ -r "$config_file" ]] || { printf '0'; return 0; }
+
+  if command -v python3 >/dev/null 2>&1; then
+    count="$(python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    conns = data.get("connections", [])
+    print(len(conns) if isinstance(conns, list) else 0)
+except Exception:
+    print(0)
+' "$config_file" 2>/dev/null)"
+  elif command -v jq >/dev/null 2>&1; then
+    count="$(jq -r '(.connections // []) | length' "$config_file" 2>/dev/null)"
+  fi
+
+  if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+    count="0"
+  fi
+  printf '%s' "$count"
+}
+
+_sshctl_query_connection_names() {
+  local config_file="$1"
+  [[ -r "$config_file" ]] || return 0
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        data = json.load(f)
+    for item in data.get("connections", []):
+        if isinstance(item, dict):
+            name = item.get("name", "")
+            if name:
+                print(name)
+except Exception:
+    pass
+' "$config_file" 2>/dev/null
+  elif command -v jq >/dev/null 2>&1; then
+    jq -r '.connections[]?.name // empty' "$config_file" 2>/dev/null
+  fi
+}
 
 _sshctl_completion() {
   local cmd cur prev
@@ -71,8 +119,6 @@ _sshctl_completion() {
   cur="$2"
   prev="$3"
 
-  # --- Mode Options (mutual exclusive; long only) ---
-  # 상호 배타적 모드 옵션: 한 번만 사용 가능
   local mode_opts_all=(
     --add-connection
     --modify-connection
@@ -80,57 +126,16 @@ _sshctl_completion() {
     --delete-connection
     --move-group
     --list-all
+    --version
   )
 
-  # --- Global options (unique; long only) ---
-  # 전역 옵션: 항상 사용 가능하나, 동일 역할 옵션은 1회만
-  local global_opts_all=(
-    --config
-    --masterkey
-    --help
-  )
-
-  # --- Sub option: only valid when list-all is used ---
-  # --list-all 사용 시에만 의미 있는 옵션
-  local list_sub_opts_all=(
-    --show-credential
-  )
-
-  # --- Connect sub option: direct connect by number (connect only) ---
-  # 접속(connect) 전용 옵션: 검색 결과의 N번째(#)로 바로 접속
-  local connect_sub_opts_all=(
-    --number
-  )
-
-  # --------------------------------------
-  # STEP 1: prev 가 파일/경로 값을 기대하는 옵션인지 확인
-  #         If previous token expects a file/dir path
-  # --------------------------------------
+  # STEP 1: prev 가 인자 값을 기대하는 옵션인지 확인
   case "$prev" in
     --number)
-      # 숫자 자동완성: 전체 connections 개수(설정 파일 기준)만큼 1..N
       local config_file_num
-      config_file_num="${HOME}/.sshctl/configuration.conf"
-      local i_num
-      for (( i_num=1; i_num < ${#COMP_WORDS[@]}-1; i_num++ )); do
-        if [[ "${COMP_WORDS[i_num]}" == "--config" ]]; then
-          local cfg_num="${COMP_WORDS[i_num+1]}"
-          if [[ -n "$cfg_num" && "$cfg_num" != -* ]]; then
-            config_file_num="$cfg_num"
-          fi
-        fi
-      done
-      if [[ "$config_file_num" == "~/"* ]]; then
-        config_file_num="${HOME}${config_file_num:1}"
-      fi
-      local max_num=0
-      if command -v jq >/dev/null 2>&1 && [[ -r "$config_file_num" ]]; then
-        max_num="$(jq -r '(.connections // []) | length' "$config_file_num" 2>/dev/null)"
-        if ! [[ "$max_num" =~ ^[0-9]+$ ]]; then
-          max_num=0
-        fi
-      fi
-      # max_num 이 0이면 최소 1~50 정도만 제안
+      config_file_num="$(_sshctl_resolve_config_file)"
+      local max_num
+      max_num="$(_sshctl_query_connection_count "$config_file_num")"
       if (( max_num <= 0 )); then
         max_num=50
       fi
@@ -148,73 +153,61 @@ _sshctl_completion() {
       ;;
   esac
 
-  # --------------------------------------
-  # STEP 2: 이미 사용된 옵션들 수집
-  #         detect used mode/global/sub options
-  # --------------------------------------
+  # STEP 2: 이미 사용된 옵션 수집
   local mode_used=0
   local listall_used=0
   local modify_used=0
-
   local modify_cred_used=0
   local used_config=0
   local used_masterkey=0
   local used_help=0
-
+  local used_tui=0
+  local used_no_color=0
   local used_show_credential=0
-
   local used_number=0
 
   local w
   for w in "${COMP_WORDS[@]:1}"; do
     case "$w" in
-      # 모드 옵션 (long/short)
-      --add-connection|\
-      --modify-connection|\
-      --modify-credential|\
-      --delete-connection|\
-      --move-group|\
-      --list-all)
+      --add-connection|--modify-connection|--modify-credential|--delete-connection|--move-group|--list-all|--version)
         mode_used=1
         [[ "$w" == "--list-all" ]] && listall_used=1
         [[ "$w" == "--modify-connection" ]] && modify_used=1
         [[ "$w" == "--modify-credential" ]] && modify_cred_used=1
         ;;
-      # 전역 옵션
-      --config)
+      --config|--config=*)
         used_config=1
         ;;
-      --masterkey)
+      --masterkey|--masterkey=*)
         used_masterkey=1
+        ;;
+      --tui)
+        used_tui=1
+        ;;
+      --no-color)
+        used_no_color=1
         ;;
       --help)
         used_help=1
         ;;
-      # sub option
       --show-credential)
         used_show_credential=1
         ;;
-      # connect sub option
-      --number)
+      --number|--number=*)
         used_number=1
         ;;
     esac
   done
 
-  # --------------------------------------
-  # STEP 3: 추천 후보(candidates) 구성
-  #         build candidate list
-  # --------------------------------------
+  # STEP 3: 추천 후보 구성 (Long Option 전용)
   local candidates=()
 
-  # (A) Mode options: 아무 모드도 아직 선택되지 않은 경우에만 제안
-  #     suggest all mode options only when none is used yet
   if (( mode_used == 0 && used_number == 0 )); then
     if (( used_show_credential == 1 )); then
       local opt
       for opt in "${mode_opts_all[@]}"; do
         case "$opt" in
-          --modify-credential) continue ;;
+          --modify-credential|--version) continue ;;
         esac
         candidates+=( "$opt" )
       done
@@ -223,75 +216,45 @@ _sshctl_completion() {
     fi
   fi
 
-  # (B) Global options: 항상 가능하되, 이미 사용된 것은 제외
-  #     global options: always allowed but unique (per role)
-  if (( used_config == 0  )); then
+  if (( used_config == 0 )); then
     candidates+=( --config )
   fi
   if (( used_masterkey == 0 )); then
     candidates+=( --masterkey )
   fi
+  if (( used_tui == 0 && used_number == 0 )); then
+    candidates+=( --tui )
+  fi
+  if (( used_no_color == 0 )); then
+    candidates+=( --no-color )
+  fi
   if (( used_help == 0 )); then
-    candidates+=( --help -h )
+    candidates+=( --help )
   fi
 
-  
-  # (B-1) Connect sub option (--number / -n):
-  #       connect 전용이며, 모드 옵션이 없고 아직 사용하지 않은 경우에만 제안
-  if (( mode_used == 0 && used_number == 0 )); then
-    candidates+=( "${connect_sub_opts_all[@]}" )
+  if (( mode_used == 0 && used_number == 0 && used_tui == 0 )); then
+    candidates+=( --number )
   fi
 
-# (C) Sub option (--show-credential / -s):
-  #     --list-all/-l 또는 --modify-connection/-m 이 이미 사용되었고, 아직 show-credential/-s 가 없을 때만 제안
   if (( (listall_used == 1 || modify_used == 1) && used_show_credential == 0 && modify_cred_used == 0 )); then
-    candidates+=( "${list_sub_opts_all[@]}" )
+    candidates+=( --show-credential )
   fi
 
-  # --------------------------------------
-  # STEP 4: 옵션 자동완성 트리거 규칙
-  #         when to propose option candidates
-  # --------------------------------------
-  # 1) cur 이 비어있을 때 (sshctl [TAB])
-  # 2) cur 이 '-' 로 시작할 때 (sshctl -[TAB], sshctl --[TAB])
+  # STEP 4: 옵션 자동완성
   if [[ -z "$cur" || "$cur" == -* ]]; then
     COMPREPLY=( $(compgen -W "${candidates[*]}" -- "$cur") )
     return 0
   fi
 
-  # --------------------------------------
-  # STEP 5: 비옵션(검색어/expr) 자리에서는 connection name 자동 완성
-  #         when current token is not an option, complete using connection.name
-  # --------------------------------------
-  # 기본 설정 파일: ~/.sshctl/configuration.conf
+  # STEP 5: 비옵션(검색어/expr) 위치에서는 connection.name 자동완성
   local config_file
-  config_file="${HOME}/.sshctl/configuration.conf"
-
-  # --config <file> 가 있으면 해당 파일 우선
-  # find last --config and use its argument as config_file
-  local i
-  for (( i=1; i < ${#COMP_WORDS[@]}-1; i++ )); do
-    if [[ "${COMP_WORDS[i]}" == "--config" ]]; then
-      local cfg="${COMP_WORDS[i+1]}"
-      # '-' 로 시작하면 옵션으로 보고 무시
-      if [[ -n "$cfg" && "$cfg" != -* ]]; then
-        config_file="$cfg"
-      fi
-    fi
-  done
-
-  # ~ 확장 (아주 단순하게 앞자리만 처리)
-  if [[ "$config_file" == "~/"* ]]; then
-    config_file="${HOME}${config_file:1}"
-  fi
-
-  # jq 가 있고, 설정 파일이 읽기 가능하면 connections[].name 목록을완성 후보로 사용
-  if command -v jq >/dev/null 2>&1 && [[ -r "$config_file" ]]; then
+  config_file="$(_sshctl_resolve_config_file)"
+  if [[ -r "$config_file" ]]; then
     local names=()
-    # 민감정보는 절대 읽지 않고, name 필드만 사용
+    local line
     while IFS= read -r line; do
       [[ -n "$line" ]] && names+=( "$line" )
-    done < <(jq -r '.connections[]?.name // empty' "$config_file" 2>/dev/null)
+    done < <(_sshctl_query_connection_names "$config_file")
 
     if (( ${#names[@]} > 0 )); then
       COMPREPLY=( $(compgen -W "${names[*]}" -- "$cur") )
@@ -299,22 +262,20 @@ _sshctl_completion() {
     fi
   fi
 
-  # connection name 후보도 없으면 완성 없음
   COMPREPLY=()
   return 0
 }
 
-# bash-completion v1 스타일 래퍼
-# Wrapper for bash-completion v1 style
 _sshctl() {
   local cur prev
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
-  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  prev=""
+  if (( COMP_CWORD > 0 )); then
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+  fi
 
   _sshctl_completion "sshctl" "$cur" "$prev"
 }
 
-# 실제 sshctl 명령과 연결
-# Bind completion function to sshctl command
 complete -F _sshctl sshctl
