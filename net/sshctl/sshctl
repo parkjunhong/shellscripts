@@ -42,7 +42,7 @@ except ImportError:
     readline = None  # type: ignore[assignment]
 
 
-SCRIPT_FILE_VERSION = "2026.12.16.1"
+SCRIPT_FILE_VERSION = "2026.12.16.2"
 CONFIG_SCHEMA_VERSION = "1.0"
 MASKED_CREDENTIAL = "****************"
 FILENAME = os.path.basename(sys.argv[0]) or "sshctl"
@@ -282,6 +282,36 @@ def pad_right_width(text: str, target_w: int) -> str:
     """ANSI 코드를 보존한 채 목표 표시 폭까지 우측 공백 패딩합니다."""
     pad = max(0, target_w - disp_width(text))
     return text + (" " * pad)
+
+
+def slice_display_window(text: str, offset: int, max_w: int) -> str:
+    """전각 문자를 깨뜨리지 않고 표시 폭 기준 [offset, offset + max_w) 구간을 잘라 반환합니다."""
+    if max_w <= 0:
+        return ""
+    if offset <= 0 and disp_width(text) <= max_w:
+        return text
+
+    out: List[str] = []
+    cur_col = 0
+    out_w = 0
+    for ch in text:
+        cw = char_display_width(ch)
+        if cur_col + cw <= offset:
+            cur_col += cw
+            continue
+        if cur_col < offset < cur_col + cw:
+            # 전각 문자가 좌측 경계에 걸친 경우 공백으로 폭 정렬
+            if out_w + 1 <= max_w:
+                out.append(" ")
+                out_w += 1
+            cur_col += cw
+            continue
+        if out_w + cw > max_w:
+            break
+        out.append(ch)
+        out_w += cw
+        cur_col += cw
+    return "".join(out)
 
 
 class StepSpinner:
@@ -2090,6 +2120,8 @@ class ConnectionPickerTUI:
         self.selected_orig_idxs: Set[int] = set()
         self.cursor = 0
         self.scroll_top = 0
+        self.horiz_offset = 0
+        self._max_horiz = 0
 
         # 그룹 목록 (ALL 포함)
         seen_groups: List[str] = []
@@ -2259,6 +2291,16 @@ class ConnectionPickerTUI:
                 self.cursor = max(0, len(self.filtered_items) - 1)
                 continue
 
+            if ch in (curses.KEY_RIGHT, "l"):
+                if self._max_horiz > 0:
+                    self.horiz_offset = min(self._max_horiz, self.horiz_offset + 6)
+                continue
+
+            if ch in (curses.KEY_LEFT, "h"):
+                if self.horiz_offset > 0:
+                    self.horiz_offset = max(0, self.horiz_offset - 6)
+                continue
+
             if ch in ("s", "S") and self.can_toggle_cred:
                 self.show_credential = not self.show_credential
                 if self.show_credential:
@@ -2316,6 +2358,101 @@ class ConnectionPickerTUI:
                     return [self.filtered_items[self.cursor]]
                 return [self.filtered_items[self.cursor]]
 
+    def _compute_col_widths(
+        self,
+        term_w: int,
+        show_plain: bool,
+    ) -> Tuple[int, int, int, int, int, int, int, int, bool, int]:
+        """콘텐츠 실측 기반으로 Name/Host 무절삭을 최우선 보장하는 컬럼 폭을 계산합니다."""
+        source = self.filtered_items if self.filtered_items else self.all_items
+        chk_w = 4 if self.multi_select else 0
+
+        num_w = max(4, len(str(max(1, len(source)))))
+        auth_w = 4
+        port_w = max(
+            disp_width("Port"),
+            *(len(str(it.conn.port)) for it in source),
+        ) if source else 4
+        grp_w = max(
+            disp_width("Group"),
+            *(disp_width(sanitize_display_text(it.conn.group)) for it in source),
+        ) if source else 8
+        name_w = max(
+            disp_width("Name"),
+            *(disp_width(sanitize_display_text(it.conn.name)) for it in source),
+        ) if source else 12
+        host_w = max(
+            disp_width("Host"),
+            *(disp_width(sanitize_display_text(it.conn.host)) for it in source),
+        ) if source else 16
+        user_w = max(
+            disp_width("User"),
+            *(disp_width(sanitize_display_text(it.username_plain or "")) for it in source),
+        ) if source else 8
+
+        if show_plain:
+            cred_w = max(
+                disp_width("Credential"),
+                *(disp_width(sanitize_display_text(it.credential_plain or "")) for it in source),
+            ) if source else 12
+        else:
+            cred_w = len(MASKED_CREDENTIAL)
+
+        show_cred = True
+
+        def calc_total(include_cred: bool) -> int:
+            cols = [num_w, grp_w, name_w, host_w, port_w, user_w, auth_w]
+            if include_cred:
+                cols.append(cred_w)
+            # 좌측 여백 1 + 체크박스 + 컬럼 폭 합 + 컬럼 간 공백(cols-1)
+            return 1 + chk_w + sum(cols) + (len(cols) - 1)
+
+        # Name과 Host는 절대 축소하지 않고, 하위 우선순위 컬럼(Credential -> Group -> User)만 먼저 양보
+        total = calc_total(show_cred)
+        if total > term_w and show_cred:
+            if not show_plain:
+                # 마스킹 credential은 최대 8칸까지 축소, 그래도 부족하면 숨김 처리
+                shrink = min(cred_w - 8, total - term_w)
+                if shrink > 0:
+                    cred_w -= shrink
+                    total = calc_total(show_cred)
+                if total > term_w:
+                    show_cred = False
+                    total = calc_total(show_cred)
+            else:
+                min_plain_cred = min(cred_w, 12)
+                shrink = min(cred_w - min_plain_cred, total - term_w)
+                if shrink > 0:
+                    cred_w -= shrink
+                    total = calc_total(show_cred)
+
+        if total > term_w and grp_w > 10:
+            shrink = min(grp_w - 10, total - term_w)
+            grp_w -= shrink
+            total = calc_total(show_cred)
+
+        if total > term_w and user_w > 8:
+            shrink = min(user_w - 8, total - term_w)
+            user_w -= shrink
+            total = calc_total(show_cred)
+
+        if total > term_w and grp_w > 8:
+            shrink = min(grp_w - 8, total - term_w)
+            grp_w -= shrink
+            total = calc_total(show_cred)
+
+        if total > term_w and user_w > 6:
+            shrink = min(user_w - 6, total - term_w)
+            user_w -= shrink
+            total = calc_total(show_cred)
+
+        if total > term_w and show_cred and show_plain and cred_w > 8:
+            shrink = min(cred_w - 8, total - term_w)
+            cred_w -= shrink
+            total = calc_total(show_cred)
+
+        return num_w, grp_w, name_w, host_w, port_w, user_w, auth_w, cred_w, show_cred, total
+
     def _draw(self, stdscr: Any) -> None:
         stdscr.erase()
         h, w = stdscr.getmaxyx()
@@ -2346,34 +2483,35 @@ class ConnectionPickerTUI:
             jump_disp = f"   [번호 점프: #{self.jump_digits}]" if self.jump_digits else ""
             _safe_addstr(stdscr, 1, 0, f" 🔍 필터: {flt_disp}{jump_disp}", curses.color_pair(5))
 
-        # Row 2: Column header
-        chk_w = 4 if self.multi_select else 0
-        num_w = 5
-        auth_w = 4
-        port_w = 5
-        rem = max(30, w - chk_w - num_w - auth_w - port_w - 14)
-        grp_w = max(8, min(16, int(rem * 0.16)))
-        name_w = max(12, min(28, int(rem * 0.28)))
-        host_w = max(12, min(22, int(rem * 0.24)))
-        user_w = max(8, min(16, int(rem * 0.14)))
-        cred_w = max(8, rem - grp_w - name_w - host_w - user_w)
+        # Row 2: Column header (Name/Host 무절삭 최우선 배분)
+        num_w, grp_w, name_w, host_w, port_w, user_w, auth_w, cred_w, show_cred, total_w = (
+            self._compute_col_widths(w, show_plain)
+        )
+        self._max_horiz = max(0, total_w - w)
+        if self.horiz_offset > self._max_horiz:
+            self.horiz_offset = self._max_horiz
 
         def fmt_col(text: str, width: int) -> str:
             return pad_right_width(truncate_to_width(sanitize_display_text(text), width), width)
 
+        def fmt_full(text: str, width: int) -> str:
+            return pad_right_width(sanitize_display_text(text), width)
+
         hdr_prefix = "선택 " if self.multi_select else ""
-        col_hdr = (
-            f" {hdr_prefix}"
-            f"{fmt_col('#', num_w)} "
-            f"{fmt_col('Group', grp_w)} "
-            f"{fmt_col('Name', name_w)} "
-            f"{fmt_col('Host', host_w)} "
-            f"{fmt_col('Port', port_w)} "
-            f"{fmt_col('User', user_w)} "
-            f"{fmt_col('Auth', auth_w)} "
-            f"{fmt_col('Credential', cred_w)}"
-        )
-        _safe_addstr(stdscr, 2, 0, pad_right_width(col_hdr, w), curses.A_BOLD | curses.A_UNDERLINE)
+        hdr_parts = [
+            f"{fmt_col('#', num_w)}",
+            f"{fmt_col('Group', grp_w)}",
+            f"{fmt_full('Name', name_w)}",
+            f"{fmt_full('Host', host_w)}",
+            f"{fmt_col('Port', port_w)}",
+            f"{fmt_col('User', user_w)}",
+            f"{fmt_col('Auth', auth_w)}",
+        ]
+        if show_cred:
+            hdr_parts.append(f"{fmt_col('Credential', cred_w)}")
+        col_hdr = f" {hdr_prefix}" + " ".join(hdr_parts)
+        col_hdr_win = pad_right_width(slice_display_window(col_hdr, self.horiz_offset, w), w)
+        _safe_addstr(stdscr, 2, 0, col_hdr_win, curses.A_BOLD | curses.A_UNDERLINE)
 
         # Rows 3 .. h-4: Items list
         list_height = max(1, h - 6)
@@ -2402,23 +2540,25 @@ class ConnectionPickerTUI:
 
                 auth_txt = "KEY" if c.auth_type == "key" else "PWD"
                 chk_txt = ("[✓] " if checked else "[ ] ") if self.multi_select else ""
-                row_text = (
-                    f" {chk_txt}"
-                    f"{fmt_col(f'{abs_i + 1:04d}', num_w)} "
-                    f"{fmt_col(c.group, grp_w)} "
-                    f"{fmt_col(c.name, name_w)} "
-                    f"{fmt_col(c.host, host_w)} "
-                    f"{fmt_col(str(c.port), port_w)} "
-                    f"{fmt_col(item.username_plain or '', user_w)} "
-                    f"{fmt_col(auth_txt, auth_w)} "
-                    f"{fmt_col(cred_disp, cred_w)}"
-                )
+                row_parts = [
+                    f"{fmt_col(f'{abs_i + 1:04d}', num_w)}",
+                    f"{fmt_col(c.group, grp_w)}",
+                    f"{fmt_full(c.name, name_w)}",
+                    f"{fmt_full(c.host, host_w)}",
+                    f"{fmt_col(str(c.port), port_w)}",
+                    f"{fmt_col(item.username_plain or '', user_w)}",
+                    f"{fmt_col(auth_txt, auth_w)}",
+                ]
+                if show_cred:
+                    row_parts.append(f"{fmt_col(cred_disp, cred_w)}")
+                row_text = f" {chk_txt}" + " ".join(row_parts)
+                row_win = slice_display_window(row_text, self.horiz_offset, w)
 
                 if is_cur:
-                    _safe_addstr(stdscr, y, 0, pad_right_width(row_text, w), curses.color_pair(2) | curses.A_BOLD)
+                    _safe_addstr(stdscr, y, 0, pad_right_width(row_win, w), curses.color_pair(2) | curses.A_BOLD)
                 else:
                     attr = curses.color_pair(3) | curses.A_BOLD if (self.multi_select and checked) else 0
-                    _safe_addstr(stdscr, y, 0, row_text, attr)
+                    _safe_addstr(stdscr, y, 0, row_win, attr)
 
         # Row h-3: Divider with scroll range
         if self.filtered_items:
@@ -2426,6 +2566,8 @@ class ConnectionPickerTUI:
             scroll_tag = f" [{self.scroll_top + 1}-{end_v} / {len(self.filtered_items)}] "
         else:
             scroll_tag = " [0 / 0] "
+        if self._max_horiz > 0:
+            scroll_tag = f" [◀/▶ +{self.horiz_offset}/{self._max_horiz}]" + scroll_tag
         div_len = max(0, w - disp_width(scroll_tag))
         _safe_addstr(stdscr, h - 3, 0, "─" * div_len + scroll_tag, curses.A_DIM)
 
@@ -2442,7 +2584,10 @@ class ConnectionPickerTUI:
             _safe_addstr(stdscr, h - 2, 0, detail, curses.color_pair(5) | curses.A_BOLD)
 
         # Row h-1: Keybinding hints
-        hints: List[str] = ["[↑/↓] 이동", "[0-9] 번호점프", "[/] 검색", "[Tab] 그룹"]
+        hints: List[str] = ["[↑/↓] 이동"]
+        if self._max_horiz > 0:
+            hints.append("[←/→] 가로스크롤")
+        hints.extend(["[0-9] 번호점프", "[/] 검색", "[Tab] 그룹"])
         if self.multi_select:
             hints.append("[Space] 토글")
             hints.append("[a] 전체선택")
