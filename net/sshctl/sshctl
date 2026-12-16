@@ -42,7 +42,7 @@ except ImportError:
     readline = None  # type: ignore[assignment]
 
 
-SCRIPT_FILE_VERSION = "2026.12.16.2"
+SCRIPT_FILE_VERSION = "2026.12.16.3"
 CONFIG_SCHEMA_VERSION = "1.0"
 MASKED_CREDENTIAL = "****************"
 FILENAME = os.path.basename(sys.argv[0]) or "sshctl"
@@ -2085,13 +2085,71 @@ def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
         max_y, max_x = win.getmaxyx()
         if y < 0 or y >= max_y or x < 0 or x >= max_x:
             return
-        avail = max_x - x - (1 if y == max_y - 1 else 0)
+        # 우측 끝열 래핑/오버플로우 방지를 위해 항상 1열 여유 유지
+        avail = max_x - x - 1
         if avail <= 0:
             return
         clipped = truncate_to_width(text, avail)
         win.addstr(y, x, clipped, attr)
     except curses.error:
         pass
+
+
+def _fill_row_bg(win: Any, y: int, attr: int) -> None:
+    """행 전체의 배경색을 끝열 오버플로우 없이 안전하게 채웁니다."""
+    max_y, max_x = win.getmaxyx()
+    if y < 0 or y >= max_y or max_x <= 0:
+        return
+    try:
+        if max_x > 1:
+            win.addstr(y, 0, " " * (max_x - 1), attr)
+    except curses.error:
+        pass
+    try:
+        win.chgat(y, 0, -1, attr)
+    except curses.error:
+        pass
+
+
+def _draw_segments_windowed(
+    win: Any,
+    y: int,
+    segments: Sequence[Tuple[str, int]],
+    horiz_offset: int,
+    max_w: int,
+) -> None:
+    """(text, attr) 세그먼트 목록을 가로 오프셋과 전각 폭을 준수하며 컬러 렌더링합니다."""
+    if max_w <= 0:
+        return
+    src_col = 0
+    dst_col = 0
+    for seg_text, seg_attr in segments:
+        if dst_col >= max_w:
+            break
+        piece_chars: List[str] = []
+        piece_start_x = dst_col
+        for ch in seg_text:
+            cw = char_display_width(ch)
+            if src_col + cw <= horiz_offset:
+                src_col += cw
+                continue
+            if src_col < horiz_offset < src_col + cw:
+                if dst_col + 1 <= max_w:
+                    piece_chars.append(" ")
+                    dst_col += 1
+                src_col += cw
+                continue
+            if dst_col + cw > max_w:
+                dst_col = max_w
+                break
+            piece_chars.append(ch)
+            dst_col += cw
+            src_col += cw
+        if piece_chars:
+            try:
+                win.addstr(y, piece_start_x, "".join(piece_chars), seg_attr)
+            except curses.error:
+                pass
 
 
 class ConnectionPickerTUI:
@@ -2123,13 +2181,19 @@ class ConnectionPickerTUI:
         self.horiz_offset = 0
         self._max_horiz = 0
 
-        # 그룹 목록 (ALL 포함)
+        # 그룹 목록 (ALL 포함) 및 순차 그룹 컬러 매핑 (인접 그룹 색상 충돌 방지)
         seen_groups: List[str] = []
         for item in items:
             if item.conn.group not in seen_groups:
                 seen_groups.append(item.conn.group)
         self.group_choices = ["ALL"] + seen_groups
         self.group_filter_idx = 0
+        self._group_color_index: Dict[str, int] = {}
+        color_slot = 0
+        for g in seen_groups:
+            if g != "default":
+                self._group_color_index[g] = color_slot
+                color_slot += 1
 
         # 표시용 username 사전 복호화 (캐시 활용으로 고속 처리)
         for item in self.all_items:
@@ -2176,12 +2240,41 @@ class ConnectionPickerTUI:
         curses.start_color()
         curses.use_default_colors()
         curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)     # Header bar
-        curses.init_pair(2, curses.COLOR_BLACK, curses.COLOR_WHITE)    # Selected row
-        curses.init_pair(3, curses.COLOR_GREEN, -1)                    # KEY badge / ok
-        curses.init_pair(4, curses.COLOR_YELLOW, -1)                   # PWD badge / custom port / warn
-        curses.init_pair(5, curses.COLOR_CYAN, -1)                     # Accent / # / filter
-        curses.init_pair(6, curses.COLOR_MAGENTA, -1)                  # Plaintext credential
-        curses.init_pair(7, curses.COLOR_BLUE, -1)                     # Host
+        curses.init_pair(2, curses.COLOR_WHITE, curses.COLOR_BLUE)     # Selected row (nicctl 통일)
+        curses.init_pair(3, curses.COLOR_GREEN, -1)                    # KEY badge / checked / group
+        curses.init_pair(4, curses.COLOR_YELLOW, -1)                   # PWD badge / custom port / group
+        curses.init_pair(5, curses.COLOR_CYAN, -1)                     # # index / filter / detail / group
+        curses.init_pair(6, curses.COLOR_MAGENTA, -1)                  # Plaintext credential / group
+        curses.init_pair(7, curses.COLOR_BLUE, -1)                     # Host (bold bright blue)
+        curses.init_pair(8, curses.COLOR_WHITE, -1)                    # default group (bold)
+
+    def _group_attr(self, group_name: str) -> int:
+        if not curses.has_colors():
+            return curses.A_BOLD
+        if group_name == "default":
+            return curses.color_pair(8) | curses.A_BOLD
+        palette = (5, 3, 6, 4, 7)
+        slot = self._group_color_index.get(group_name, sum(ord(ch) for ch in group_name))
+        return curses.color_pair(palette[slot % len(palette)]) | curses.A_BOLD
+
+    def _build_display_rows(self) -> Tuple[List[Tuple[str, Any, Any]], Dict[int, int]]:
+        """그룹 구분선 헤더 행을 포함한 표시 행 목록과 커서 매핑을 생성합니다."""
+        group_counts: Dict[str, int] = {}
+        for item in self.filtered_items:
+            g = item.conn.group
+            group_counts[g] = group_counts.get(g, 0) + 1
+
+        display_rows: List[Tuple[str, Any, Any]] = []
+        item_to_disp: Dict[int, int] = {}
+        prev_group: Optional[str] = None
+        for abs_i, item in enumerate(self.filtered_items):
+            grp = item.conn.group
+            if grp != prev_group:
+                display_rows.append(("sep", grp, group_counts[grp]))
+                prev_group = grp
+            item_to_disp[abs_i] = len(display_rows)
+            display_rows.append(("item", abs_i, item))
+        return display_rows, item_to_disp
 
     def _loop(self, stdscr: Any) -> Optional[List[IndexedConnection]]:
         self._init_colors()
@@ -2464,15 +2557,18 @@ class ConnectionPickerTUI:
         show_plain = should_show_plaintext_credential(self.exec_cmd, self.show_credential)
         mode_title = MODE_LABELS.get(self.exec_cmd, self.exec_cmd)
         active_grp = self.group_choices[self.group_filter_idx]
+        usable_w = max(1, w - 1)
 
-        # Row 0: Header bar
+        # Row 0: Header bar (안전 배경 채움 + 텍스트 오버레이)
         header_txt = (
-            f" sshctl v{SCRIPT_FILE_VERSION} │ {mode_title} │ "
-            f"표시 {len(self.filtered_items)}/{len(self.all_items)} │ 그룹: {active_grp} "
+            f" sshctl v{SCRIPT_FILE_VERSION} | {mode_title} | "
+            f"표시 {len(self.filtered_items)}/{len(self.all_items)} | 그룹: {active_grp} "
         )
         if self.multi_select:
-            header_txt += f"│ 선택됨: {len(self.selected_orig_idxs)} "
-        _safe_addstr(stdscr, 0, 0, pad_right_width(header_txt, w), curses.color_pair(1) | curses.A_BOLD)
+            header_txt += f"| 선택됨: {len(self.selected_orig_idxs)} "
+        hdr_attr = (curses.color_pair(1) | curses.A_BOLD) if curses.has_colors() else (curses.A_REVERSE | curses.A_BOLD)
+        _fill_row_bg(stdscr, 0, hdr_attr)
+        _safe_addstr(stdscr, 0, 0, header_txt, hdr_attr)
 
         # Row 1: Filter / Quick-Jump bar
         if self.filter_mode:
@@ -2485,9 +2581,9 @@ class ConnectionPickerTUI:
 
         # Row 2: Column header (Name/Host 무절삭 최우선 배분)
         num_w, grp_w, name_w, host_w, port_w, user_w, auth_w, cred_w, show_cred, total_w = (
-            self._compute_col_widths(w, show_plain)
+            self._compute_col_widths(usable_w, show_plain)
         )
-        self._max_horiz = max(0, total_w - w)
+        self._max_horiz = max(0, total_w - usable_w)
         if self.horiz_offset > self._max_horiz:
             self.horiz_offset = self._max_horiz
 
@@ -2510,23 +2606,58 @@ class ConnectionPickerTUI:
         if show_cred:
             hdr_parts.append(f"{fmt_col('Credential', cred_w)}")
         col_hdr = f" {hdr_prefix}" + " ".join(hdr_parts)
-        col_hdr_win = pad_right_width(slice_display_window(col_hdr, self.horiz_offset, w), w)
-        _safe_addstr(stdscr, 2, 0, col_hdr_win, curses.A_BOLD | curses.A_UNDERLINE)
+        col_hdr_win = slice_display_window(col_hdr, self.horiz_offset, usable_w)
+        col_hdr_attr = (curses.color_pair(5) | curses.A_BOLD | curses.A_UNDERLINE) if curses.has_colors() else (curses.A_BOLD | curses.A_UNDERLINE)
+        _safe_addstr(stdscr, 2, 0, col_hdr_win, col_hdr_attr)
+        try:
+            stdscr.chgat(2, 0, -1, col_hdr_attr)
+        except curses.error:
+            pass
 
-        # Rows 3 .. h-4: Items list
+        # Rows 3 .. h-4: Grouped items list
         list_height = max(1, h - 6)
-        if self.cursor < self.scroll_top:
-            self.scroll_top = self.cursor
-        elif self.cursor >= self.scroll_top + list_height:
-            self.scroll_top = self.cursor - list_height + 1
+        display_rows, item_to_disp = self._build_display_rows()
 
+        visible_item_indices: List[int] = []
         if not self.filtered_items:
             _safe_addstr(stdscr, 4, 2, "검색 조건에 일치하는 연결 정보가 없습니다.", curses.color_pair(4))
         else:
-            visible = self.filtered_items[self.scroll_top : self.scroll_top + list_height]
-            for offset, item in enumerate(visible):
-                abs_i = self.scroll_top + offset
+            cursor_disp = item_to_disp.get(self.cursor, 0)
+            if cursor_disp < self.scroll_top:
+                if cursor_disp > 0 and display_rows[cursor_disp - 1][0] == "sep":
+                    self.scroll_top = cursor_disp - 1
+                else:
+                    self.scroll_top = cursor_disp
+            elif cursor_disp >= self.scroll_top + list_height:
+                self.scroll_top = cursor_disp - list_height + 1
+            max_scroll = max(0, len(display_rows) - list_height)
+            self.scroll_top = max(0, min(self.scroll_top, max_scroll))
+
+            visible_rows = display_rows[self.scroll_top : self.scroll_top + list_height]
+            sel_attr = (curses.color_pair(2) | curses.A_BOLD) if curses.has_colors() else (curses.A_REVERSE | curses.A_BOLD)
+
+            for offset, row_entry in enumerate(visible_rows):
                 y = 3 + offset
+                kind = row_entry[0]
+
+                if kind == "sep":
+                    grp_name = str(row_entry[1])
+                    grp_cnt = int(row_entry[2])
+                    grp_attr = self._group_attr(grp_name)
+                    label = f" ── {sanitize_display_text(grp_name)} ({grp_cnt}건) "
+                    rem_dash = max(0, usable_w - disp_width(label))
+                    sep_segments: List[Tuple[str, int]] = [
+                        (" ── ", grp_attr | curses.A_DIM),
+                        (f"{sanitize_display_text(grp_name)}", grp_attr),
+                        (f" ({grp_cnt}건) ", curses.A_DIM),
+                        ("─" * rem_dash, grp_attr | curses.A_DIM),
+                    ]
+                    _draw_segments_windowed(stdscr, y, sep_segments, 0, usable_w)
+                    continue
+
+                abs_i = int(row_entry[1])
+                item: IndexedConnection = row_entry[2]
+                visible_item_indices.append(abs_i)
                 c = item.conn
                 is_cur = abs_i == self.cursor
                 checked = item.orig_idx in self.selected_orig_idxs
@@ -2540,35 +2671,65 @@ class ConnectionPickerTUI:
 
                 auth_txt = "KEY" if c.auth_type == "key" else "PWD"
                 chk_txt = ("[✓] " if checked else "[ ] ") if self.multi_select else ""
-                row_parts = [
-                    f"{fmt_col(f'{abs_i + 1:04d}', num_w)}",
-                    f"{fmt_col(c.group, grp_w)}",
-                    f"{fmt_full(c.name, name_w)}",
-                    f"{fmt_full(c.host, host_w)}",
-                    f"{fmt_col(str(c.port), port_w)}",
-                    f"{fmt_col(item.username_plain or '', user_w)}",
-                    f"{fmt_col(auth_txt, auth_w)}",
-                ]
-                if show_cred:
-                    row_parts.append(f"{fmt_col(cred_disp, cred_w)}")
-                row_text = f" {chk_txt}" + " ".join(row_parts)
-                row_win = slice_display_window(row_text, self.horiz_offset, w)
 
                 if is_cur:
-                    _safe_addstr(stdscr, y, 0, pad_right_width(row_win, w), curses.color_pair(2) | curses.A_BOLD)
+                    row_parts = [
+                        f"{fmt_col(f'{abs_i + 1:04d}', num_w)}",
+                        f"{fmt_col(c.group, grp_w)}",
+                        f"{fmt_full(c.name, name_w)}",
+                        f"{fmt_full(c.host, host_w)}",
+                        f"{fmt_col(str(c.port), port_w)}",
+                        f"{fmt_col(item.username_plain or '', user_w)}",
+                        f"{fmt_col(auth_txt, auth_w)}",
+                    ]
+                    if show_cred:
+                        row_parts.append(f"{fmt_col(cred_disp, cred_w)}")
+                    row_text = f" {chk_txt}" + " ".join(row_parts)
+                    row_win = slice_display_window(row_text, self.horiz_offset, usable_w)
+                    _fill_row_bg(stdscr, y, sel_attr)
+                    _safe_addstr(stdscr, y, 0, row_win, sel_attr)
                 else:
-                    attr = curses.color_pair(3) | curses.A_BOLD if (self.multi_select and checked) else 0
-                    _safe_addstr(stdscr, y, 0, row_win, attr)
+                    port_attr = (curses.color_pair(4) | curses.A_BOLD) if c.port != 22 else curses.A_DIM
+                    auth_attr = (
+                        (curses.color_pair(3) | curses.A_BOLD)
+                        if c.auth_type == "key"
+                        else (curses.color_pair(4) | curses.A_BOLD)
+                    )
+                    cred_attr = curses.color_pair(6) if show_plain else curses.A_DIM
+                    row_segments: List[Tuple[str, int]] = [(" ", 0)]
+                    if self.multi_select:
+                        chk_attr = (curses.color_pair(3) | curses.A_BOLD) if checked else curses.A_DIM
+                        row_segments.append((chk_txt, chk_attr))
+                    row_segments.extend([
+                        (fmt_col(f"{abs_i + 1:04d}", num_w), curses.color_pair(5) | curses.A_BOLD),
+                        (" ", 0),
+                        (fmt_col(c.group, grp_w), self._group_attr(c.group)),
+                        (" ", 0),
+                        (fmt_full(c.name, name_w), (curses.color_pair(3) | curses.A_BOLD) if (self.multi_select and checked) else curses.A_BOLD),
+                        (" ", 0),
+                        (fmt_full(c.host, host_w), curses.color_pair(7) | curses.A_BOLD),
+                        (" ", 0),
+                        (fmt_col(str(c.port), port_w), port_attr),
+                        (" ", 0),
+                        (fmt_col(item.username_plain or "", user_w), 0),
+                        (" ", 0),
+                        (fmt_col(auth_txt, auth_w), auth_attr),
+                    ])
+                    if show_cred:
+                        row_segments.append((" ", 0))
+                        row_segments.append((fmt_col(cred_disp, cred_w), cred_attr))
+                    _draw_segments_windowed(stdscr, y, row_segments, self.horiz_offset, usable_w)
 
         # Row h-3: Divider with scroll range
-        if self.filtered_items:
-            end_v = min(len(self.filtered_items), self.scroll_top + list_height)
-            scroll_tag = f" [{self.scroll_top + 1}-{end_v} / {len(self.filtered_items)}] "
+        if visible_item_indices:
+            scroll_tag = f" [#{visible_item_indices[0] + 1}-#{visible_item_indices[-1] + 1} / {len(self.filtered_items)}] "
+        elif self.filtered_items:
+            scroll_tag = f" [0 / {len(self.filtered_items)}] "
         else:
             scroll_tag = " [0 / 0] "
         if self._max_horiz > 0:
             scroll_tag = f" [◀/▶ +{self.horiz_offset}/{self._max_horiz}]" + scroll_tag
-        div_len = max(0, w - disp_width(scroll_tag))
+        div_len = max(0, usable_w - disp_width(scroll_tag))
         _safe_addstr(stdscr, h - 3, 0, "─" * div_len + scroll_tag, curses.A_DIM)
 
         # Row h-2: Untruncated detail line of highlighted connection
@@ -2576,11 +2737,11 @@ class ConnectionPickerTUI:
             cur_item = self.filtered_items[self.cursor]
             cc = cur_item.conn
             detail = (
-                f" ▶ [{cc.group}] {cc.name} │ {cur_item.username_plain or ''}@{cc.host}:{cc.port} "
-                f"│ auth: {cc.auth_type}"
+                f" ▶ [{cc.group}] {cc.name} | {cur_item.username_plain or ''}@{cc.host}:{cc.port} "
+                f"| auth: {cc.auth_type}"
             )
             if show_plain:
-                detail += f" │ cred: {cur_item.credential_plain or ''}"
+                detail += f" | cred: {cur_item.credential_plain or ''}"
             _safe_addstr(stdscr, h - 2, 0, detail, curses.color_pair(5) | curses.A_BOLD)
 
         # Row h-1: Keybinding hints
