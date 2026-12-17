@@ -1,6 +1,6 @@
-.TH NICCTL 1 "2026-12-17" "nicctl 2026.12.17.8" "User Commands"
+.TH NICCTL 1 "2026-12-17" "nicctl 2026.12.17.9" "User Commands"
 .SH NAME
-nicctl \- NetworkManager, Netplan, systemd-networkd, ifcfg 통합 NIC 조회·모니터링·제어 CLI/TUI 도구
+nicctl \- Linux(NetworkManager, Netplan, systemd-networkd, ifcfg) 및 macOS(networksetup) 통합 NIC 조회·모니터링·제어 CLI/TUI 도구
 
 .SH SYNOPSIS
 .B nicctl
@@ -13,7 +13,7 @@ nicctl \- NetworkManager, Netplan, systemd-networkd, ifcfg 통합 NIC 조회·�
 
 .SH DESCRIPTION
 .B nicctl
-은 RHEL/Rocky/AlmaLinux, Ubuntu, Arch Linux 등 다양한 리눅스 배포판에서 활성화된 네트워크 관리 백엔드(\fBNetworkManager\fR, \fBNetplan\fR, \fBsystemd\-networkd\fR, \fBifcfg\fR)를 자동 감지하여 단일 인터페이스로 추상화하는 순수 Python 3 표준 라이브러리 전용 CLI/TUI 도구입니다.
+은 RHEL/Rocky/AlmaLinux, Ubuntu, Arch Linux 및 macOS(Darwin)에서 활성화된 네트워크 관리 백엔드(\fBNetworkManager\fR, \fBNetplan\fR, \fBsystemd\-networkd\fR, \fBifcfg\fR, \fBmacOS networksetup\fR)를 자동 감지하여 단일 인터페이스로 추상화하는 순수 Python 3 표준 라이브러리 전용 CLI/TUI 도구입니다.
 .PP
 인자 없이 단독 실행하면 \fBcurses\fR 기반 실시간 대화형 대시보드가 열리며, 서브커맨드를 지정하면 자동화에 최적화된 Long Option 전용 CLI 모드로 동작합니다.
 

@@ -1,15 +1,15 @@
 # 🌐 nicctl
 
-RHEL/Rocky/AlmaLinux, Ubuntu, Arch Linux 등 다양한 Linux 배포판의 네트워크 관리 백엔드(**NetworkManager**, **Netplan**, **systemd-networkd**, **ifcfg**)를 단일 인터페이스로 추상화하여 **NIC 정보 조회, 실시간 트래픽 시각화 모니터링, IP/DNS 및 링크 상태 제어**를 제공하는 Python 3 표준 라이브러리 전용 CLI/TUI 도구입니다.
+RHEL/Rocky/AlmaLinux, Ubuntu, Arch Linux 등 Linux 배포판과 **macOS(Darwin)**의 네트워크 관리 백엔드(**NetworkManager**, **Netplan**, **systemd-networkd**, **ifcfg**, **macOS `networksetup`**)를 단일 인터페이스로 추상화하여 **NIC 정보 조회, 실시간 트래픽 시각화 모니터링, IP/DNS 및 링크 상태 제어**를 제공하는 Python 3 표준 라이브러리 전용 CLI/TUI 도구입니다.
 
 ---
 
 ## ✨ 주요 특징
 
 1. **백엔드 자동 감지 및 어댑터 추상화**
-   * OS 문자열 추측 대신 실제 활성화된 네트워크 데몬과 설정 파일을 순차 감지(`NetworkManager` → `Netplan` → `systemd-networkd` → `ifcfg`)하여 동일한 명령어로 설정을 반영합니다.
+   * Linux에서는 실제 활성화된 네트워크 데몬과 설정 파일을 순차 감지(`NetworkManager` → `Netplan` → `systemd-networkd` → `ifcfg`)하고, macOS에서는 `networksetup` + `ifconfig` 백엔드를 자동 연결하여 동일한 명령어로 조회·설정을 반영합니다.
 2. **Zero-Dependency 순수 Python 3 표준 라이브러리 구현**
-   * 외부 `pip` 패키지 없이 Python 3.8+ 내장 라이브러리(`curses`, `argparse`, `ipaddress`, `json`, `subprocess` 등)와 `/sys/class/net/`, `iproute2`만 사용하여 폐쇄망 및 최소 설치 서버에서도 즉시 실행됩니다.
+   * 외부 `pip` 패키지 없이 Python 3.8+ 내장 라이브러리(`curses`, `argparse`, `ipaddress`, `json`, `subprocess` 등)와 OS 기본 네트워크 도구(Linux `/sys/class/net`·`iproute2`, macOS `ifconfig`·`netstat`·`scutil`·`networksetup`)만 사용하여 폐쇄망 및 최소 설치 환경에서도 즉시 실행됩니다.
 3. **하이브리드 UX (대화형 TUI 대시보드 + Long Option 전용 CLI)**
    * 인자 없이 `nicctl`만 실행하면 터미널 크기 변화(`SIGWINCH`)에 자동 대응하는 `curses` 기반 실시간 대시보드가 열립니다.
    * `info`, `mon`, `set`, `up`, `down` 서브커맨드와 Long Option(`--option`) 전용 인터페이스로 자동화 스크립트 연동이 용이합니다.
