@@ -36,7 +36,7 @@ import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.17.1"
+SCRIPT_FILE_VERSION = "2026.12.17.2"
 DISPLAY_VERSION = "v1.0"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -1447,9 +1447,9 @@ def cmd_mon(args: argparse.Namespace) -> int:
         rates: Dict[str, NicRate] = {}
         issues_span: Tuple[int, int] = (-1, -1)
         mon_hints = (
-            " [i] Issues  [q/Esc] 종료",
-            " [i] 이슈  [q] 종료",
-            " [i] [q]종료",
+            " [?] Issues  [q/Esc] 종료",
+            " [?] 이슈  [q] 종료",
+            " [?] [q]종료",
         )
 
         def _render_mon() -> None:
@@ -1507,7 +1507,7 @@ def cmd_mon(args: argparse.Namespace) -> int:
             ch = stdscr.getch()
             if ch in (ord("q"), ord("Q"), 27):
                 break
-            if ch in (ord("i"), ord("I")):
+            if ch in (ord("?"), curses.KEY_F1):
                 _open_issues_modal(stdscr, backend.info)
                 stdscr.touchwin()
                 _render_mon()
@@ -2107,13 +2107,107 @@ def _draw_bottom_status_bar(
         _safe_draw_bar(win, y, 0, _truncate_display(tag, w, ellipsis=""), tag_attr)
 
 
-def _open_issues_modal(stdscr: "curses._CursesWindow", backend_info: BackendInfo) -> None:
-    """dockmon 스타일의 ISSUES / BUG REPORT 스크롤·복사 가능 모달 팝업을 표시합니다."""
+def _describe_arphrd_type(type_num: Optional[int]) -> str:
+    if type_num is None:
+        return "Unknown"
+    mapping = {
+        1: "Ethernet (1)",
+        24: "IEEE 1394 (24)",
+        32: "InfiniBand (32)",
+        512: "PPP (512)",
+        772: "Loopback (772)",
+        776: "IPv6-in-IPv4 Tunnel (776)",
+        778: "GRE Tunnel (778)",
+        801: "IEEE 802.11 Wireless (801)",
+        65534: "None / L3 Tunnel (65534)",
+    }
+    return mapping.get(type_num, f"Type {type_num}")
+
+
+def _build_nic_inspect_fields(
+    nic: NicInfo,
+    rate: NicRate,
+    backend_info: BackendInfo,
+    sysfs_dir: Path = SYSFS_NET_DIR,
+) -> List[Tuple[str, str]]:
+    """선택된 NIC의 정적·동적·커널(sysfs) 상세정보 모달 필드를 생성합니다."""
+    nic_dir = sysfs_dir / nic.name
+    ifindex = read_sysfs_text(nic_dir / "ifindex", "-") or "-"
+    duplex = read_sysfs_text(nic_dir / "duplex", "-") or "-"
+    txqlen_val = read_sysfs_int(nic_dir / "tx_queue_len", None)
+    txqlen = f"{txqlen_val:,}" if txqlen_val is not None else "-"
+    arphrd = _describe_arphrd_type(read_sysfs_int(nic_dir / "type", None))
+    try:
+        sysfs_real = os.path.realpath(str(nic_dir)) if nic_dir.exists() else "-"
+    except OSError:
+        sysfs_real = "-"
+
+    if nic.carrier == 1:
+        carrier_label = "Link Detected (1)"
+    elif nic.carrier == 0:
+        carrier_label = "No Carrier (0)"
+    else:
+        carrier_label = "Unknown"
+
+    kind_label = "Virtual" if nic.is_virtual else "Physical"
+    state_label = "UP" if nic.is_up else "DOWN"
+    ipv4_text = "\n".join(nic.ipv4_addrs) if nic.ipv4_addrs else "-"
+    ipv6_text = "\n".join(nic.ipv6_addrs) if nic.ipv6_addrs else "-"
+    dns_text = ", ".join(nic.dns_servers) if nic.dns_servers else "-"
+
+    return [
+        (
+            "INTERFACE",
+            f"Name    : {nic.name} ({kind_label})\n"
+            f"Type    : {arphrd}\n"
+            f"IfIndex : {ifindex}",
+        ),
+        (
+            "STATE & LINK",
+            f"State   : {state_label} (operstate: {nic.operstate})\n"
+            f"Carrier : {carrier_label}\n"
+            f"Speed   : {nic.speed_label()} | Duplex: {duplex}\n"
+            f"MTU     : {nic.mtu:,} | TX Queue Len: {txqlen}",
+        ),
+        (
+            "HARDWARE & DRIVER",
+            f"MAC     : {nic.mac}\n"
+            f"Driver  : {nic.driver}\n"
+            f"Sysfs   : {sysfs_real}",
+        ),
+        ("IPv4 ADDRESSES", ipv4_text),
+        ("IPv6 ADDRESSES", ipv6_text),
+        (
+            "ROUTING & DNS",
+            f"Gateway : {nic.gateway}\n"
+            f"DNS     : {dns_text}\n"
+            f"Backend : {backend_info.name} ({backend_info.detail})",
+        ),
+        (
+            "REAL-TIME TRAFFIC",
+            f"RX ▼ {format_rate(rate.rx_bytes_per_sec)}/s ({rate.rx_pps:,.1f} pps)\n"
+            f"TX ▲ {format_rate(rate.tx_bytes_per_sec)}/s ({rate.tx_pps:,.1f} pps)",
+        ),
+        (
+            "TOTAL STATISTICS",
+            f"RX Total          : {format_bytes(nic.counters.rx_bytes)} ({format_packets(nic.counters.rx_packets)})\n"
+            f"TX Total          : {format_bytes(nic.counters.tx_bytes)} ({format_packets(nic.counters.tx_packets)})\n"
+            f"RX Errors / Drops : {nic.counters.rx_errors:,} / {nic.counters.rx_dropped:,}\n"
+            f"TX Errors / Drops : {nic.counters.tx_errors:,} / {nic.counters.tx_dropped:,}",
+        ),
+    ]
+
+
+def _open_inspect_modal(
+    stdscr: "curses._CursesWindow",
+    title: str,
+    fields: Sequence[Tuple[str, str]],
+) -> None:
+    """dockmon 스타일의 공통 스크롤·복사 가능 상세정보 모달 팝업을 표시합니다."""
     h, w = stdscr.getmaxyx()
     if h < 10 or w < 44:
         return
 
-    fields = _build_issue_report_fields(backend_info)
     plain_text = _format_issue_fields_plain_text(fields)
     scroll_y = 0
     copy_notice = ""
@@ -2170,7 +2264,8 @@ def _open_issues_modal(stdscr: "curses._CursesWindow", backend_info: BackendInfo
             win.attron(curses.color_pair(4) | curses.A_BOLD)
             win.box()
             win.attroff(curses.color_pair(4) | curses.A_BOLD)
-            _safe_addstr(win, 0, 2, " ISSUES / BUG REPORT ", curses.color_pair(10) | curses.A_BOLD)
+            title_badge = _truncate_display(f" {title} ", max(6, mw - 4))
+            _safe_addstr(win, 0, 2, title_badge, curses.color_pair(10) | curses.A_BOLD)
 
             for i in range(content_h):
                 idx = scroll_y + i
@@ -2235,6 +2330,23 @@ def _open_issues_modal(stdscr: "curses._CursesWindow", backend_info: BackendInfo
         _safe_curs_set(0)
         stdscr.touchwin()
         stdscr.refresh()
+
+
+def _open_issues_modal(stdscr: "curses._CursesWindow", backend_info: BackendInfo) -> None:
+    """dockmon 스타일의 ISSUES / BUG REPORT 모달 팝업을 표시합니다."""
+    _open_inspect_modal(stdscr, "ISSUES / BUG REPORT", _build_issue_report_fields(backend_info))
+
+
+def _open_nic_inspect_modal(
+    stdscr: "curses._CursesWindow",
+    nic: NicInfo,
+    rate: NicRate,
+    backend_info: BackendInfo,
+    sysfs_dir: Path = SYSFS_NET_DIR,
+) -> None:
+    """선택된 NIC의 상세정보 모달 팝업을 표시합니다."""
+    fields = _build_nic_inspect_fields(nic, rate, backend_info, sysfs_dir=sysfs_dir)
+    _open_inspect_modal(stdscr, f"INSPECT NIC: {nic.name}", fields)
 
 
 class NicDashboardTUI:
@@ -2315,7 +2427,17 @@ class NicDashboardTUI:
                 continue
             if ch in (ord("q"), ord("Q")):
                 break
-            elif ch in (ord("i"), ord("I")):
+            elif ch in (ord("i"), ord("I")) and self.nics:
+                sel = self.nics[self.selected_idx]
+                _open_nic_inspect_modal(
+                    stdscr,
+                    sel,
+                    self.rates.get(sel.name, NicRate()),
+                    self.adapter.info,
+                    sysfs_dir=self.inspector.sysfs_dir,
+                )
+                last_refresh = time.monotonic()
+            elif ch in (ord("?"), curses.KEY_F1):
                 _open_issues_modal(stdscr, self.adapter.info)
                 last_refresh = time.monotonic()
             elif ch in (curses.KEY_UP, ord("k")):
@@ -2347,7 +2469,7 @@ class NicDashboardTUI:
                 self._toggle_link(stdscr, self.nics[self.selected_idx], bring_up=False)
                 self.refresh_data()
                 last_refresh = time.monotonic()
-            elif ch in (10, 13, curses.KEY_ENTER) and self.nics:
+            elif ch in (ord("e"), ord("E"), 10, 13, curses.KEY_ENTER) and self.nics:
                 self._open_set_modal(stdscr, self.nics[self.selected_idx])
                 self.refresh_data()
                 last_refresh = time.monotonic()
@@ -2640,11 +2762,11 @@ class NicDashboardTUI:
 
         # 하단 상태표시줄 (dockmon 스타일: 전체 배경색 + 우측 parkjunhong77@gmail.com)
         dashboard_hints = (
-            " [↑/↓] 선택 [Enter] 설정 [u/d] UP/DN [m] 모니터 [a] 가상 [i] Issues [r] 갱신 [q] 종료",
-            " [↑/↓] 선택 [Enter] 설정 [u/d] UP/DN [m] 모니터 [a] 가상 [i] 이슈 [q] 종료",
-            " [↑/↓] [Enter]설정 [u/d] [m]모니터 [a]가상 [i]이슈 [q]종료",
-            " [↑/↓] [Enter]설정 [u/d] [m]모니터 [i]이슈 [q]종료",
-            " [↑/↓] [Enter] [u/d] [m] [i] [q]종료",
+            " [↑/↓] 선택 [i] 상세 [e] 설정 [u/d] UP/DN [m] 모니터 [a] 가상 [r] 갱신 [q] 종료",
+            " [↑/↓] 선택 [i] 상세 [e] 설정 [u/d] UP/DN [m] 모니터 [a] 가상 [q] 종료",
+            " [↑/↓] [i]상세 [e]설정 [u/d]UP/DN [m]모니터 [a]가상 [q]종료",
+            " [↑/↓] [i]상세 [e]설정 [u/d] [m]모니터 [q]종료",
+            " [↑/↓] [i]상세 [e]설정 [u/d] [m] [q]종료",
         )
         _draw_bottom_status_bar(
             stdscr,
@@ -2678,9 +2800,9 @@ class NicDashboardTUI:
         )
         _safe_addstr(stdscr, 13, 2, f"Errors: {errs:,} | Drops: {drops:,}")
         focus_hints = (
-            " [m] 대시보드 복귀  [↑/↓] NIC 전환  [i] Issues  [q] 종료",
-            " [m] 대시보드  [↑/↓] NIC 전환  [i] 이슈  [q] 종료",
-            " [m] 복귀 [↑/↓] 전환 [i] 이슈 [q] 종료",
+            " [m] 대시보드 복귀  [↑/↓] NIC 전환  [i] 상세  [e] 설정  [q] 종료",
+            " [m] 대시보드 [↑/↓] 전환 [i] 상세 [e] 설정 [q] 종료",
+            " [m] 복귀 [↑/↓] [i]상세 [e]설정 [q]종료",
         )
         _draw_bottom_status_bar(
             stdscr,
