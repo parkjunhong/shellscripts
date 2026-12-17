@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import deque
 from contextlib import contextmanager
 import curses
@@ -23,6 +24,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -32,9 +34,12 @@ import sys
 import threading
 import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
+import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.10.6"
+SCRIPT_FILE_VERSION = "2026.12.17.1"
 DISPLAY_VERSION = "v1.0"
+ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
+AUTHOR_EMAIL = "parkjunhong77@gmail.com"
 BACKUP_ROOT_DIR = Path("/tmp/nicctl_backup")
 SYSFS_NET_DIR = Path("/sys/class/net")
 SPARK_CHARS = ("▁", "▂", "▃", "▄", "▅", "▆", "▇", "█")
@@ -1432,19 +1437,102 @@ def cmd_mon(args: argparse.Namespace) -> int:
     def _run_curses_mon(stdscr: "curses._CursesWindow") -> None:
         nonlocal prev_counters
         _init_curses_theme()
+        _enable_curses_mouse()
         stdscr.nodelay(True)
         stdscr.keypad(True)
         _safe_curs_set(0)
         last_sample = 0.0
+        last_clock_sec = -1
+        cur_nics: List[NicInfo] = list(nics)
+        rates: Dict[str, NicRate] = {}
+        issues_span: Tuple[int, int] = (-1, -1)
+        mon_hints = (
+            " [i] Issues  [q/Esc] 종료",
+            " [i] 이슈  [q] 종료",
+            " [i] [q]종료",
+        )
+
+        def _render_mon() -> None:
+            nonlocal issues_span
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            if h < 8 or w < 40:
+                _safe_addstr(
+                    stdscr,
+                    0,
+                    0,
+                    f"창 크기({w}x{h})가 너무 작습니다. 최소 40x8 이상으로 확대하세요.",
+                    curses.color_pair(3),
+                )
+                stdscr.refresh()
+                return
+            meta = f" | Backend: {backend.info.name} | mon | Refresh: {args.interval:g}s | Unit: {args.unit}"
+            issues_span = _draw_top_header(stdscr, w, f"nicctl {SCRIPT_FILE_VERSION}", meta)
+            row = 2
+            for nic in cur_nics:
+                if row + 3 >= h - 1:
+                    break
+                r = rates.get(nic.name, NicRate())
+                rx_val = r.rx_pps if args.unit == "pps" else r.rx_bytes_per_sec
+                tx_val = r.tx_pps if args.unit == "pps" else r.tx_bytes_per_sec
+                errs = nic.counters.rx_errors + nic.counters.tx_errors
+                drops = nic.counters.rx_dropped + nic.counters.tx_dropped
+                link_bps = (nic.speed_mbps or 1000) * 1_000_000 / 8.0
+                rx_ratio = (rx_val / link_bps) if args.unit != "pps" else min(1.0, rx_val / 10000.0)
+                tx_ratio = (tx_val / link_bps) if args.unit != "pps" else min(1.0, tx_val / 10000.0)
+                state_attr = curses.color_pair(2) if nic.is_up else curses.color_pair(3)
+
+                _safe_addstr(stdscr, row, 1, f"{nic.name}", curses.A_BOLD)
+                _safe_addstr(stdscr, row, 16, f"[{'UP' if nic.is_up else 'DOWN'}]", state_attr | curses.A_BOLD)
+                _safe_addstr(stdscr, row, 25, f"Speed: {nic.speed_label():<11} Err: {errs:,}  Drop: {drops:,}")
+                _safe_addstr(
+                    stdscr,
+                    row + 1,
+                    3,
+                    f"RX ▼ {format_rate(rx_val, args.unit):>9}  [{make_gauge_bar(rx_ratio, 16)}]  {make_sparkline(rx_hist.get(nic.name, []), 16)}",
+                    curses.color_pair(4),
+                )
+                _safe_addstr(
+                    stdscr,
+                    row + 2,
+                    3,
+                    f"TX ▲ {format_rate(tx_val, args.unit):>9}  [{make_gauge_bar(tx_ratio, 16)}]  {make_sparkline(tx_hist.get(nic.name, []), 16)}",
+                    curses.color_pair(5),
+                )
+                row += 4
+            _draw_bottom_status_bar(stdscr, h, w, hints_tiers=mon_hints)
+            stdscr.refresh()
 
         while True:
             ch = stdscr.getch()
             if ch in (ord("q"), ord("Q"), 27):
                 break
+            if ch in (ord("i"), ord("I")):
+                _open_issues_modal(stdscr, backend.info)
+                stdscr.touchwin()
+                _render_mon()
+                continue
+            if ch == curses.KEY_MOUSE:
+                try:
+                    _, mx, my, _, bstate = curses.getmouse()
+                except curses.error:
+                    mx, my, bstate = -1, -1, 0
+                if (
+                    my == 0
+                    and (bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED))
+                    and _span_contains(issues_span, mx)
+                ):
+                    _open_issues_modal(stdscr, backend.info)
+                    stdscr.touchwin()
+                    _render_mon()
+                    continue
             if ch == curses.KEY_RESIZE:
                 stdscr.clear()
                 last_sample = 0.0
+                last_clock_sec = -1
+
             now = time.monotonic()
+            need_render = False
             if now - last_sample >= args.interval:
                 last_sample = now
                 cur_nics = inspector.collect_all(
@@ -1455,47 +1543,21 @@ def cmd_mon(args: argparse.Namespace) -> int:
                 cur_counters = {n.name: n.counters for n in cur_nics}
                 rates = _compute_rates(prev_counters, cur_counters)
                 prev_counters = cur_counters
-
-                stdscr.erase()
-                h, w = stdscr.getmaxyx()
-                title = f" nicctl mon [{backend.info.name}]  interval={args.interval}s  unit={args.unit}  (q: 종료) "
-                _safe_addstr(stdscr, 0, 0, title.ljust(w), curses.color_pair(1) | curses.A_BOLD)
-                row = 2
                 for nic in cur_nics:
-                    if row + 3 >= h:
-                        break
                     r = rates.get(nic.name, NicRate())
                     rx_val = r.rx_pps if args.unit == "pps" else r.rx_bytes_per_sec
                     tx_val = r.tx_pps if args.unit == "pps" else r.tx_bytes_per_sec
                     rx_hist.setdefault(nic.name, deque([0.0] * 16, maxlen=16)).append(rx_val)
                     tx_hist.setdefault(nic.name, deque([0.0] * 16, maxlen=16)).append(tx_val)
+                need_render = True
 
-                    link_bps = (nic.speed_mbps or 1000) * 1_000_000 / 8.0
-                    rx_ratio = (rx_val / link_bps) if args.unit != "pps" else min(1.0, rx_val / 10000.0)
-                    tx_ratio = (tx_val / link_bps) if args.unit != "pps" else min(1.0, tx_val / 10000.0)
-                    errs = nic.counters.rx_errors + nic.counters.tx_errors
-                    drops = nic.counters.rx_dropped + nic.counters.tx_dropped
-                    state_attr = curses.color_pair(2) if nic.is_up else curses.color_pair(3)
+            cur_sec = int(time.time())
+            if cur_sec != last_clock_sec:
+                last_clock_sec = cur_sec
+                need_render = True
 
-                    _safe_addstr(stdscr, row, 1, f"{nic.name}", curses.A_BOLD)
-                    _safe_addstr(stdscr, row, 16, f"[{'UP' if nic.is_up else 'DOWN'}]", state_attr | curses.A_BOLD)
-                    _safe_addstr(stdscr, row, 25, f"Speed: {nic.speed_label():<11} Err: {errs:,}  Drop: {drops:,}")
-                    _safe_addstr(
-                        stdscr,
-                        row + 1,
-                        3,
-                        f"RX ▼ {format_rate(rx_val, args.unit):>9}  [{make_gauge_bar(rx_ratio, 16)}]  {make_sparkline(rx_hist[nic.name], 16)}",
-                        curses.color_pair(4),
-                    )
-                    _safe_addstr(
-                        stdscr,
-                        row + 2,
-                        3,
-                        f"TX ▲ {format_rate(tx_val, args.unit):>9}  [{make_gauge_bar(tx_ratio, 16)}]  {make_sparkline(tx_hist[nic.name], 16)}",
-                        curses.color_pair(5),
-                    )
-                    row += 4
-                stdscr.refresh()
+            if need_render:
+                _render_mon()
             time.sleep(0.05)
 
     _configure_curses_escdelay()
@@ -1632,17 +1694,115 @@ def _safe_curs_set(visibility: int) -> None:
         pass
 
 
+def _enable_curses_mouse() -> None:
+    try:
+        mask = curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED
+        if hasattr(curses, "BUTTON4_PRESSED"):
+            mask |= curses.BUTTON4_PRESSED
+        if hasattr(curses, "BUTTON5_PRESSED"):
+            mask |= curses.BUTTON5_PRESSED
+        curses.mousemask(mask)
+        curses.mouseinterval(0)
+    except curses.error:
+        pass
+
+
 def _init_curses_theme() -> None:
     _configure_curses_escdelay()
     if curses.has_colors():
         curses.start_color()
         curses.use_default_colors()
-        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)    # Title bar
-        curses.init_pair(2, curses.COLOR_GREEN, -1)                    # UP
+        curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_BLUE)     # Header / Footer bar (dockmon navy)
+        curses.init_pair(2, curses.COLOR_GREEN, -1)                    # UP / OK
         curses.init_pair(3, curses.COLOR_RED, -1)                      # DOWN / Error
-        curses.init_pair(4, curses.COLOR_CYAN, -1)                     # RX / Highlight
-        curses.init_pair(5, curses.COLOR_YELLOW, -1)                   # TX / Warning
+        curses.init_pair(4, curses.COLOR_CYAN, -1)                     # RX / Highlight / Modal border
+        curses.init_pair(5, curses.COLOR_YELLOW, -1)                   # TX / Warning / Modal label
         curses.init_pair(6, curses.COLOR_WHITE, curses.COLOR_BLUE)     # Selected row
+        curses.init_pair(7, curses.COLOR_WHITE, curses.COLOR_RED)      # Header Issues badge / Error badge
+        curses.init_pair(8, curses.COLOR_YELLOW, curses.COLOR_BLUE)    # Footer author cap (◀)
+        curses.init_pair(9, curses.COLOR_BLACK, curses.COLOR_YELLOW)   # Footer author badge
+        curses.init_pair(10, curses.COLOR_BLACK, curses.COLOR_GREEN)   # Modal title badge (ISSUES / BUG REPORT)
+        curses.init_pair(11, curses.COLOR_GREEN, curses.COLOR_BLUE)    # Footer status OK highlight
+
+
+def _char_display_width(ch: str) -> int:
+    if not ch:
+        return 0
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Me", "Cf") or cat.startswith("C"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def _display_width(text: str) -> int:
+    return sum(_char_display_width(ch) for ch in text)
+
+
+def _truncate_display(text: str, max_width: int, ellipsis: str = "…") -> str:
+    if max_width <= 0:
+        return ""
+    if _display_width(text) <= max_width:
+        return text
+    ell_w = _display_width(ellipsis)
+    if max_width <= ell_w:
+        out: List[str] = []
+        used = 0
+        for ch in text:
+            cw = _char_display_width(ch)
+            if used + cw > max_width:
+                break
+            out.append(ch)
+            used += cw
+        return "".join(out)
+    budget = max_width - ell_w
+    out = []
+    used = 0
+    for ch in text:
+        cw = _char_display_width(ch)
+        if used + cw > budget:
+            break
+        out.append(ch)
+        used += cw
+    return "".join(out) + ellipsis
+
+
+def _pad_display(text: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    clipped = _truncate_display(text, width, ellipsis="")
+    rem = width - _display_width(clipped)
+    if rem > 0:
+        return clipped + (" " * rem)
+    return clipped
+
+
+def _wrap_display_text(text: str, max_width: int) -> List[str]:
+    if max_width <= 0:
+        return [""]
+    result: List[str] = []
+    for raw_line in text.splitlines() or [""]:
+        if raw_line == "":
+            result.append("")
+            continue
+        cur: List[str] = []
+        cur_w = 0
+        for ch in raw_line:
+            cw = _char_display_width(ch)
+            if cur and cur_w + cw > max_width:
+                result.append("".join(cur))
+                cur = [ch]
+                cur_w = cw
+            else:
+                cur.append(ch)
+                cur_w += cw
+        result.append("".join(cur))
+    return result
+
+
+def _span_contains(span: Tuple[int, int], x: int) -> bool:
+    return span[0] >= 0 and span[0] <= x < span[1]
 
 
 def _safe_addstr(win: "curses._CursesWindow", y: int, x: int, text: str, attr: int = 0) -> None:
@@ -1650,15 +1810,431 @@ def _safe_addstr(win: "curses._CursesWindow", y: int, x: int, text: str, attr: i
     if y < 0 or y >= h or x >= w:
         return
     if x < 0:
-        text = text[-x:]
+        # 음수 x는 앞쪽 표시 폭만큼 건너뜀
+        skip = -x
+        skipped = 0
+        idx = 0
+        while idx < len(text) and skipped < skip:
+            skipped += _char_display_width(text[idx])
+            idx += 1
+        text = text[idx:]
         x = 0
-    max_len = w - x - 1 if y == h - 1 else w - x
-    if max_len <= 0:
+    max_cols = w - x - 1 if y == h - 1 else w - x
+    if max_cols <= 0:
+        return
+    clipped = _truncate_display(text, max_cols, ellipsis="")
+    if not clipped:
         return
     try:
-        win.addnstr(y, x, text, max_len, attr)
+        win.addstr(y, x, clipped, attr)
     except curses.error:
         pass
+
+
+def _safe_draw_bar(win: "curses._CursesWindow", y: int, x: int, text: str, attr: int = 0) -> None:
+    """마지막 행 우하단 셀(h-1, w-1)까지 배경색을 빈틈없이 채우는 바 출력 헬퍼."""
+    h, w = win.getmaxyx()
+    if y < 0 or y >= h or x < 0 or x >= w or not text:
+        return
+    max_cols = w - x
+    clipped = _truncate_display(text, max_cols, ellipsis="")
+    if not clipped:
+        return
+    if y < h - 1 or x + _display_width(clipped) < w:
+        try:
+            win.addstr(y, x, clipped, attr)
+        except curses.error:
+            pass
+        return
+    # y == h - 1 이고 마지막 열(w - 1)까지 채워야 하는 경우
+    body = clipped[:-1]
+    last_ch = clipped[-1]
+    if body:
+        try:
+            win.addstr(y, x, body, attr)
+        except curses.error:
+            pass
+    last_x = x + _display_width(body)
+    if last_x < w:
+        try:
+            win.insch(y, last_x, last_ch, attr)
+        except curses.error:
+            try:
+                win.addstr(y, last_x, last_ch, attr)
+            except curses.error:
+                pass
+
+
+def _detect_os_pretty_name() -> str:
+    os_release = Path("/etc/os-release")
+    if os_release.is_file():
+        try:
+            for line in os_release.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("PRETTY_NAME="):
+                    val = line.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return val
+        except OSError:
+            pass
+    return platform.system() or "Linux"
+
+
+def _detect_terminal_env_summary() -> str:
+    term = os.environ.get("TERM") or "unknown"
+    extras: List[str] = []
+    if os.environ.get("TERMINATOR_UUID"):
+        extras.append("Terminator")
+    if os.environ.get("TMUX"):
+        extras.append("tmux")
+    if os.environ.get("STY"):
+        extras.append("screen")
+    term_prog = os.environ.get("TERM_PROGRAM", "").strip()
+    if term_prog:
+        extras.append(term_prog)
+    if extras:
+        return f"TERM={term} ({', '.join(extras)})"
+    return f"TERM={term}"
+
+
+def _build_issue_report_fields(backend_info: BackendInfo) -> List[Tuple[str, str]]:
+    os_desc = f"{_detect_os_pretty_name()} ({platform.system().lower()}/{platform.machine()})"
+    py_ver = f"Python {sys.version.split()[0]}"
+    term_desc = _detect_terminal_env_summary()
+    guide = "\n".join(
+        [
+            "이슈/버그 리포트 또는 기능 제안 시 아래 정보를 함께 작성해 주시면 빠른 원인 파악에 큰 도움이 됩니다.",
+            "",
+            "1. 현재 실행 환경 (복사 권장)",
+            f"   - nicctl   : nicctl {SCRIPT_FILE_VERSION}",
+            f"   - OS       : {os_desc}",
+            f"   - Python   : {py_ver}",
+            f"   - Backend  : {backend_info.name} ({backend_info.detail})",
+            f"   - Terminal : {term_desc}",
+            "2. 재현 절차 (Steps to Reproduce)",
+            "   - 문제 발생 전 수행한 화면 이동·클릭·단축키·실행 명령 순서",
+            "3. 기대 동작 vs 실제 동작",
+            "   - 예상한 결과와 실제로 발생한 오류·화면 깨짐·오동작 현상",
+            "4. 참고 자료 (민감 정보 제외)",
+            "   - 화면 캡처 또는 nicctl --verbose / nicctl info --all --format json 출력",
+        ]
+    )
+    return [
+        ("Issues URL", ISSUES_URL),
+        ("이슈 / 버그 리포트 작성 안내", guide),
+        ("안내", "웹 브라우저에서 위 URL을 열어 이슈를 등록해 주세요. [Esc/Enter/q] 키로 닫을 수 있습니다."),
+    ]
+
+
+def _format_issue_fields_plain_text(fields: Sequence[Tuple[str, str]]) -> str:
+    return "\n\n".join(f"[{label}]\n{value or '-'}" for label, value in fields)
+
+
+def _copy_to_clipboard(text: str) -> Tuple[bool, str]:
+    """로컬 클립보드 유틸리티 또는 OSC 52 이스케이프 시퀀스로 텍스트를 복사합니다."""
+    is_ssh = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+    candidates: List[List[str]] = []
+    if not is_ssh:
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            candidates.append(["wl-copy"])
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                candidates.append(["xclip", "-selection", "clipboard"])
+            if shutil.which("xsel"):
+                candidates.append(["xsel", "--clipboard", "--input"])
+        if shutil.which("pbcopy"):
+            candidates.append(["pbcopy"])
+
+    for cmd in candidates:
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                input=text,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, f"클립보드에 복사했습니다 ({cmd[0]})."
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+
+    # OSC 52 폴백 (SSH / 원격 터미널 / 로컬 유틸리티 미설치 환경)
+    try:
+        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        seq = f"\033]52;c;{encoded}\a"
+        if os.environ.get("TMUX"):
+            seq = f"\033Ptmux;\033{seq}\033\\"
+        with open("/dev/tty", "w", encoding="ascii", errors="ignore") as tty:
+            tty.write(seq)
+            tty.flush()
+        return True, "클립보드에 복사 요청을 전송했습니다 (OSC 52)."
+    except OSError:
+        return False, "클립보드 도구를 찾지 못해 복사에 실패했습니다."
+
+
+def _draw_top_header(
+    win: "curses._CursesWindow",
+    w: int,
+    title_text: str,
+    meta_text: str,
+    now_str: Optional[str] = None,
+) -> Tuple[int, int]:
+    """dockmon 스타일 상단 타이틀 바(좌측 버전+백엔드, 우측 Issues 배지 + 실시간 시각)를 그립니다."""
+    if w <= 0:
+        return (-1, -1)
+
+    ts_str = (now_str or datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")) + " "
+    issues_lbl = " Issues "
+    issues_sep = " | "
+    issues_right = issues_lbl + issues_sep + ts_str
+
+    left_full = " " + title_text + meta_text
+    min_left_w = _display_width(" " + title_text)
+
+    show_issues = False
+    show_ts = False
+    left_render = left_full
+
+    if _display_width(left_full) + 1 + _display_width(issues_right) <= w:
+        show_issues = True
+        show_ts = True
+    elif min_left_w + 1 + _display_width(issues_right) <= w:
+        show_issues = True
+        show_ts = True
+        left_budget = max(min_left_w, w - 1 - _display_width(issues_right))
+        left_render = _truncate_display(left_full, left_budget)
+    elif min_left_w + 1 + _display_width(ts_str) <= w:
+        show_ts = True
+        left_budget = max(min_left_w, w - 1 - _display_width(ts_str))
+        left_render = _truncate_display(left_full, left_budget)
+    else:
+        left_render = _truncate_display(left_full, w)
+
+    right_render = issues_right if show_issues else (ts_str if show_ts else "")
+    gap = max(0, w - _display_width(left_render) - _display_width(right_render))
+    full_line = _pad_display(left_render + (" " * gap) + right_render, w)
+
+    hdr_attr = curses.color_pair(1) | curses.A_BOLD
+    _safe_draw_bar(win, 0, 0, full_line, hdr_attr)
+
+    # 좌측 버전 타이틀 강조(밑줄)
+    visible_title = _truncate_display(title_text, max(0, w - 1), ellipsis="")
+    if visible_title:
+        _safe_draw_bar(win, 0, 1, visible_title, hdr_attr | curses.A_UNDERLINE)
+
+    # 우측 Issues 빨간 배지 + 히트테스트 영역 반환
+    if show_issues:
+        issues_x = w - _display_width(issues_right)
+        issues_attr = curses.color_pair(7) | curses.A_BOLD | curses.A_UNDERLINE
+        _safe_draw_bar(win, 0, issues_x, issues_lbl, issues_attr)
+        return (issues_x, issues_x + _display_width(issues_lbl))
+
+    return (-1, -1)
+
+
+def _draw_bottom_status_bar(
+    win: "curses._CursesWindow",
+    h: int,
+    w: int,
+    hints_tiers: Sequence[str] = (),
+    status_msg: str = "",
+    status_is_err: bool = False,
+) -> None:
+    """dockmon 스타일 하단 상태표시줄(전체 배경색 + 우측 ◀ ✦ parkjunhong77@gmail.com 배지)을 그립니다."""
+    if h <= 0 or w <= 0:
+        return
+    y = h - 1
+    cap_txt = "◀"
+    prefix_txt = " ✦ "
+    suffix_txt = " "
+    cap_w = _display_width(cap_txt)
+    prefix_w = _display_width(prefix_txt)
+    suffix_w = _display_width(suffix_txt)
+    full_body = f"{prefix_txt}{AUTHOR_EMAIL}{suffix_txt}"
+    full_badge_w = cap_w + _display_width(full_body)
+    min_badge_w = cap_w + prefix_w + 3 + suffix_w  # 최소: "◀ ✦ p.. "
+
+    footer_attr = curses.color_pair(1)
+    cap_attr = curses.color_pair(8)
+    author_attr = curses.color_pair(9) | curses.A_BOLD
+
+    # 좌측 텍스트 선택
+    avail_for_left = w - full_badge_w - 1
+    if status_msg:
+        badge_prefix = " [ERROR] " if status_is_err else " ✓ "
+        left_text = badge_prefix + status_msg
+    else:
+        left_text = hints_tiers[-1] if hints_tiers else ""
+        for tier in hints_tiers:
+            if _display_width(tier) <= avail_for_left:
+                left_text = tier
+                break
+
+    left_need_w = _display_width(left_text) + 1
+    remain_w = w - left_need_w
+
+    # 상태 메시지가 길어도 넓은 화면에서는 작성자 배지를 유지하고 메시지만 말줄임 처리
+    if status_msg and remain_w < full_badge_w and w >= full_badge_w + 20:
+        left_text = _truncate_display(left_text, w - full_badge_w - 1)
+        remain_w = w - _display_width(left_text) - 1
+
+    if remain_w >= min_badge_w:
+        badge_body = full_body
+        if remain_w < full_badge_w:
+            email_max_w = remain_w - cap_w - prefix_w - suffix_w
+            short_email = _truncate_display(AUTHOR_EMAIL, email_max_w, ellipsis="..")
+            badge_body = f"{prefix_txt}{short_email}{suffix_txt}"
+        badge_w = cap_w + _display_width(badge_body)
+        left_w = max(0, w - badge_w)
+        _safe_draw_bar(win, y, 0, _pad_display(left_text, left_w), footer_attr)
+        badge_x = left_w
+        _safe_draw_bar(win, y, badge_x, cap_txt, cap_attr)
+        _safe_draw_bar(win, y, badge_x + cap_w, badge_body, author_attr)
+    else:
+        _safe_draw_bar(win, y, 0, _pad_display(_truncate_display(left_text, w), w), footer_attr)
+
+    # 상태 메시지 배지 하이라이트 오버레이
+    if status_msg:
+        if status_is_err:
+            tag = " [ERROR] "
+            tag_attr = curses.color_pair(7) | curses.A_BOLD
+        else:
+            tag = " ✓ "
+            tag_attr = curses.color_pair(11) | curses.A_BOLD
+        _safe_draw_bar(win, y, 0, _truncate_display(tag, w, ellipsis=""), tag_attr)
+
+
+def _open_issues_modal(stdscr: "curses._CursesWindow", backend_info: BackendInfo) -> None:
+    """dockmon 스타일의 ISSUES / BUG REPORT 스크롤·복사 가능 모달 팝업을 표시합니다."""
+    h, w = stdscr.getmaxyx()
+    if h < 10 or w < 44:
+        return
+
+    fields = _build_issue_report_fields(backend_info)
+    plain_text = _format_issue_fields_plain_text(fields)
+    scroll_y = 0
+    copy_notice = ""
+    copy_notice_expire = 0.0
+
+    def _compute_geometry() -> Tuple[int, int, int, int]:
+        sh, sw = stdscr.getmaxyx()
+        mw = min(sw - 4, max(48, int(sw * 0.88)))
+        mh = min(sh - 2, max(10, int(sh * 0.80)))
+        mw = max(20, min(mw, sw - 2))
+        mh = max(8, min(mh, sh - 2))
+        my = max(0, (sh - mh) // 2)
+        mx = max(0, (sw - mw) // 2)
+        return mh, mw, my, mx
+
+    def _build_lines(inner_w: int) -> List[Tuple[str, bool]]:
+        wrap_w = max(16, inner_w - 4)
+        lines: List[Tuple[str, bool]] = []
+        for label, value in fields:
+            lines.append((f"■ {label}", True))
+            val = value if value else "-"
+            for wl in _wrap_display_text(val, wrap_w):
+                lines.append((f"  {wl}", False))
+            lines.append(("", False))
+        return lines
+
+    mh, mw, my, mx = _compute_geometry()
+    win = curses.newwin(mh, mw, my, mx)
+    win.keypad(True)
+    win.timeout(200)
+
+    try:
+        while True:
+            sh, sw = stdscr.getmaxyx()
+            if sh < 10 or sw < 44:
+                break
+            new_mh, new_mw, new_my, new_mx = _compute_geometry()
+            if (new_mh, new_mw, new_my, new_mx) != (mh, mw, my, mx):
+                mh, mw, my, mx = new_mh, new_mw, new_my, new_mx
+                win = curses.newwin(mh, mw, my, mx)
+                win.keypad(True)
+                win.timeout(200)
+
+            inner_w = max(1, mw - 2)
+            content_h = max(1, mh - 3)
+            wrapped = _build_lines(inner_w)
+            max_scroll = max(0, len(wrapped) - content_h)
+            scroll_y = max(0, min(max_scroll, scroll_y))
+
+            if copy_notice and time.monotonic() >= copy_notice_expire:
+                copy_notice = ""
+
+            win.erase()
+            win.attron(curses.color_pair(4) | curses.A_BOLD)
+            win.box()
+            win.attroff(curses.color_pair(4) | curses.A_BOLD)
+            _safe_addstr(win, 0, 2, " ISSUES / BUG REPORT ", curses.color_pair(10) | curses.A_BOLD)
+
+            for i in range(content_h):
+                idx = scroll_y + i
+                if idx >= len(wrapped):
+                    break
+                line_text, is_label = wrapped[idx]
+                attr = (curses.color_pair(5) | curses.A_BOLD) if is_label else 0
+                _safe_addstr(win, 1 + i, 1, _pad_display(line_text, inner_w), attr)
+
+            if copy_notice:
+                footer_str = f" {copy_notice}   [Esc/Enter/q] Close "
+            else:
+                footer_str = " [↑/↓] Scroll   [y] Copy   [Esc/Enter/q] Close "
+            _safe_addstr(win, mh - 2, 1, _pad_display(footer_str, inner_w), curses.color_pair(1))
+
+            if max_scroll > 0:
+                ind = f" {scroll_y + 1}/{len(wrapped)} "
+                ind_x = max(2, mw - _display_width(ind) - 2)
+                _safe_addstr(win, mh - 1, ind_x, ind, curses.A_DIM)
+
+            win.refresh()
+
+            ch = win.getch()
+            if ch == -1:
+                continue
+            if ch == curses.KEY_RESIZE:
+                stdscr.clear()
+                stdscr.refresh()
+                continue
+            if ch in (27, 10, 13, curses.KEY_ENTER, ord("q"), ord("Q")):
+                break
+            elif ch in (curses.KEY_UP, ord("k"), ord("K")):
+                scroll_y = max(0, scroll_y - 1)
+            elif ch in (curses.KEY_DOWN, ord("j"), ord("J")):
+                scroll_y = min(max_scroll, scroll_y + 1)
+            elif ch == curses.KEY_PPAGE:
+                scroll_y = max(0, scroll_y - 8)
+            elif ch == curses.KEY_NPAGE:
+                scroll_y = min(max_scroll, scroll_y + 8)
+            elif ch == curses.KEY_HOME:
+                scroll_y = 0
+            elif ch == curses.KEY_END:
+                scroll_y = max_scroll
+            elif ch in (ord("y"), ord("Y")):
+                ok, msg = _copy_to_clipboard(plain_text)
+                copy_notice = ("✓ " if ok else "✗ ") + msg
+                copy_notice_expire = time.monotonic() + 3.0
+            elif ch == curses.KEY_MOUSE:
+                try:
+                    _, click_x, click_y, _, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                if hasattr(curses, "BUTTON4_PRESSED") and (bstate & curses.BUTTON4_PRESSED):
+                    scroll_y = max(0, scroll_y - 3)
+                elif hasattr(curses, "BUTTON5_PRESSED") and (bstate & curses.BUTTON5_PRESSED):
+                    scroll_y = min(max_scroll, scroll_y + 3)
+                elif bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    inside = (my <= click_y < my + mh) and (mx <= click_x < mx + mw)
+                    if not inside:
+                        break
+    finally:
+        _safe_curs_set(0)
+        stdscr.touchwin()
+        stdscr.refresh()
 
 
 class NicDashboardTUI:
@@ -1672,11 +2248,19 @@ class NicDashboardTUI:
         self.selected_idx = 0
         self.status_msg = ""
         self.status_is_err = False
+        self.status_expire_at = 0.0
+        self.issues_span: Tuple[int, int] = (-1, -1)
         self.nics: List[NicInfo] = []
         self.prev_counters: Dict[str, NicCounters] = {}
         self.rates: Dict[str, NicRate] = {}
         self.rx_hist: Dict[str, Deque[float]] = {}
         self.tx_hist: Dict[str, Deque[float]] = {}
+
+    def _set_status(self, msg: str, is_err: bool = False, duration: Optional[float] = None) -> None:
+        self.status_msg = msg
+        self.status_is_err = is_err
+        ttl = duration if duration is not None else (6.0 if is_err else 4.0)
+        self.status_expire_at = time.monotonic() + ttl
 
     def refresh_data(self) -> None:
         cur_nics = self.inspector.collect_all(include_virtual=self.include_virtual, with_dns=True)
@@ -1698,6 +2282,7 @@ class NicDashboardTUI:
 
     def run(self, stdscr: "curses._CursesWindow") -> None:
         _init_curses_theme()
+        _enable_curses_mouse()
         _safe_curs_set(0)
         stdscr.keypad(True)
         stdscr.timeout(200)
@@ -1705,6 +2290,9 @@ class NicDashboardTUI:
         last_refresh = time.monotonic()
 
         while True:
+            if self.status_msg and time.monotonic() >= self.status_expire_at:
+                self.status_msg = ""
+                self.status_is_err = False
             self._draw(stdscr)
             ch = stdscr.getch()
             now = time.monotonic()
@@ -1712,8 +2300,24 @@ class NicDashboardTUI:
             if ch == curses.KEY_RESIZE:
                 stdscr.clear()
                 continue
+            if ch == curses.KEY_MOUSE:
+                try:
+                    _, mx, my, _, bstate = curses.getmouse()
+                except curses.error:
+                    mx, my, bstate = -1, -1, 0
+                if (
+                    my == 0
+                    and (bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED))
+                    and _span_contains(self.issues_span, mx)
+                ):
+                    _open_issues_modal(stdscr, self.adapter.info)
+                    last_refresh = time.monotonic()
+                continue
             if ch in (ord("q"), ord("Q")):
                 break
+            elif ch in (ord("i"), ord("I")):
+                _open_issues_modal(stdscr, self.adapter.info)
+                last_refresh = time.monotonic()
             elif ch in (curses.KEY_UP, ord("k")):
                 if self.nics:
                     self.selected_idx = (self.selected_idx - 1) % len(self.nics)
@@ -1723,14 +2327,15 @@ class NicDashboardTUI:
             elif ch in (ord("r"), ord("R")):
                 self.refresh_data()
                 last_refresh = now
-                self.status_msg = "정보를 새로고침했습니다."
-                self.status_is_err = False
+                self._set_status("정보를 새로고침했습니다.", is_err=False)
             elif ch in (ord("a"), ord("A")):
                 self.include_virtual = not self.include_virtual
                 self.refresh_data()
                 last_refresh = now
-                self.status_msg = f"가상 인터페이스 표시: {'ON' if self.include_virtual else 'OFF'}"
-                self.status_is_err = False
+                self._set_status(
+                    f"가상 인터페이스 표시: {'ON' if self.include_virtual else 'OFF'}",
+                    is_err=False,
+                )
             elif ch in (ord("m"), ord("M")):
                 self.focus_monitor = not self.focus_monitor
                 stdscr.clear()
@@ -1829,25 +2434,21 @@ class NicDashboardTUI:
     def _toggle_link(self, stdscr: "curses._CursesWindow", nic: NicInfo, bring_up: bool) -> None:
         if not bring_up and detect_ssh_session_nic() == nic.name:
             if not self._confirm_modal(stdscr, f"경고: '{nic.name}'은(는) 현재 SSH 접속 인터페이스입니다. 계속 비활성화할까요? (y/N)"):
-                self.status_msg = "SSH 세션 보호를 위해 비활성화를 취소했습니다."
-                self.status_is_err = False
+                self._set_status("SSH 세션 보호를 위해 비활성화를 취소했습니다.", is_err=False)
                 return
         ok_auth, auth_err = self._ensure_sudo_in_tui(
             stdscr, f"{nic.name} {'활성화' if bring_up else '비활성화'}"
         )
         if not ok_auth:
-            self.status_msg = auth_err
-            self.status_is_err = True
+            self._set_status(auth_err, is_err=True)
             return
         try:
             plan = self.adapter.build_link_plan(nic.name, bring_up=bring_up, persist=False)
             with protect_ssh_session():
                 ok, msg = self.adapter.execute_plan(plan)
-            self.status_msg = msg
-            self.status_is_err = not ok
+            self._set_status(msg, is_err=not ok)
         except RuntimeError as exc:
-            self.status_msg = str(exc)
-            self.status_is_err = True
+            self._set_status(str(exc), is_err=True)
 
     def _confirm_modal(self, stdscr: "curses._CursesWindow", prompt: str) -> bool:
         h, w = stdscr.getmaxyx()
@@ -1868,8 +2469,7 @@ class NicDashboardTUI:
         h, w = stdscr.getmaxyx()
         mh, mw = 13, min(68, w - 4)
         if h < mh + 2 or w < 44:
-            self.status_msg = "터미널 창이 너무 작아 설정 팝업을 열 수 없습니다."
-            self.status_is_err = True
+            self._set_status("터미널 창이 너무 작아 설정 팝업을 열 수 없습니다.", is_err=True)
             return
 
         win = curses.newwin(mh, mw, (h - mh) // 2, (w - mw) // 2)
@@ -1940,11 +2540,9 @@ class NicDashboardTUI:
                     plan = self.adapter.build_set_plan(spec)
                     with protect_ssh_session():
                         ok, msg = self.adapter.execute_plan(plan)
-                    self.status_msg = msg
-                    self.status_is_err = not ok
+                    self._set_status(msg, is_err=not ok)
                 except RuntimeError as exc:
-                    self.status_msg = str(exc)
-                    self.status_is_err = True
+                    self._set_status(str(exc), is_err=True)
                 break
             elif focus_idx > 0:
                 label, val = fields[focus_idx]
@@ -1959,14 +2557,16 @@ class NicDashboardTUI:
         stdscr.erase()
         h, w = stdscr.getmaxyx()
         if h < 10 or w < 40:
+            self.issues_span = (-1, -1)
             _safe_addstr(stdscr, 0, 0, f"창 크기({w}x{h})가 너무 작습니다. 최소 40x10 이상으로 확대하세요.", curses.color_pair(3))
             stdscr.refresh()
             return
 
-        # 상단 타이틀 바
-        header = f"─ nicctl {DISPLAY_VERSION} [Backend: {self.adapter.info.name}] "
-        header_line = header + "─" * max(0, w - len(header))
-        _safe_addstr(stdscr, 0, 0, header_line, curses.color_pair(1) | curses.A_BOLD)
+        # 상단 타이틀 바 (dockmon 스타일)
+        header_meta = f" | Backend: {self.adapter.info.name}"
+        if self.focus_monitor and self.nics:
+            header_meta += " | Focus Monitor"
+        self.issues_span = _draw_top_header(stdscr, w, f"nicctl {SCRIPT_FILE_VERSION}", header_meta)
 
         if self.focus_monitor and self.nics:
             self._draw_focus_monitor(stdscr, h, w)
@@ -1986,7 +2586,7 @@ class NicDashboardTUI:
             curses.A_BOLD,
         )
 
-        footer_h = 3
+        footer_h = 1
         detail_h = 5
         max_table_rows = max(1, h - 2 - detail_h - footer_h)
 
@@ -2038,15 +2638,22 @@ class NicDashboardTUI:
         else:
             _safe_addstr(stdscr, detail_top + 2, 2, "표시할 인터페이스가 없습니다. [a]를 눌러 가상 인터페이스를 표시하세요.")
 
-        # 하단 단축키 및 상태 표시
-        footer_top = h - footer_h
-        _safe_addstr(stdscr, footer_top, 0, "├" + "─" * max(0, w - 2) + "┤")
-        if self.status_msg:
-            attr = curses.color_pair(3) if self.status_is_err else curses.color_pair(2)
-            _safe_addstr(stdscr, footer_top + 1, 1, self.status_msg, attr)
-        else:
-            _safe_addstr(stdscr, footer_top + 1, 1, "[↑/↓] NIC 선택  [Enter] IP/DNS 설정  [u] 활성화(UP)  [d] 비활성화(DOWN)")
-        _safe_addstr(stdscr, footer_top + 2, 1, "[m] 집중 모니터링(전체화면)  [a] 가상 NIC 토글  [r] 새로고침  [q] 종료")
+        # 하단 상태표시줄 (dockmon 스타일: 전체 배경색 + 우측 parkjunhong77@gmail.com)
+        dashboard_hints = (
+            " [↑/↓] 선택 [Enter] 설정 [u/d] UP/DN [m] 모니터 [a] 가상 [i] Issues [r] 갱신 [q] 종료",
+            " [↑/↓] 선택 [Enter] 설정 [u/d] UP/DN [m] 모니터 [a] 가상 [i] 이슈 [q] 종료",
+            " [↑/↓] [Enter]설정 [u/d] [m]모니터 [a]가상 [i]이슈 [q]종료",
+            " [↑/↓] [Enter]설정 [u/d] [m]모니터 [i]이슈 [q]종료",
+            " [↑/↓] [Enter] [u/d] [m] [i] [q]종료",
+        )
+        _draw_bottom_status_bar(
+            stdscr,
+            h,
+            w,
+            hints_tiers=dashboard_hints,
+            status_msg=self.status_msg,
+            status_is_err=self.status_is_err,
+        )
         stdscr.refresh()
 
     def _draw_focus_monitor(self, stdscr: "curses._CursesWindow", h: int, w: int) -> None:
@@ -2070,7 +2677,19 @@ class NicDashboardTUI:
             f"TX: {format_bytes(sel.counters.tx_bytes)} ({format_packets(sel.counters.tx_packets)})",
         )
         _safe_addstr(stdscr, 13, 2, f"Errors: {errs:,} | Drops: {drops:,}")
-        _safe_addstr(stdscr, h - 1, 2, "[m] 대시보드 복귀  [↑/↓] NIC 전환  [q] 종료", curses.A_DIM)
+        focus_hints = (
+            " [m] 대시보드 복귀  [↑/↓] NIC 전환  [i] Issues  [q] 종료",
+            " [m] 대시보드  [↑/↓] NIC 전환  [i] 이슈  [q] 종료",
+            " [m] 복귀 [↑/↓] 전환 [i] 이슈 [q] 종료",
+        )
+        _draw_bottom_status_bar(
+            stdscr,
+            h,
+            w,
+            hints_tiers=focus_hints,
+            status_msg=self.status_msg,
+            status_is_err=self.status_is_err,
+        )
 
 
 def run_tui(verbose: bool = False) -> int:
