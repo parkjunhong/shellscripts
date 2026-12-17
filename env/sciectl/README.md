@@ -28,6 +28,7 @@
   - (기존 Bash 버전 `sciectl`에서 Python 3 버전으로 최초 전환 시에는 `sciectl install --tool env/sciectl --no-update` 실행으로 교체할 수 있습니다.)
   - 로컬 Git 개발 작업 트리 내부 실행 시 소스 코드 유실 방지를 위해 자동 비활성화되며, `--no-update` 옵션 및 `SCIECTL_AUTO_UPDATE=false` 환경변수로 세밀하게 제어할 수 있습니다.
   - 본체 스크립트 교체 시 자동완성(`.completion`) 파일도 함께 동반 현행화됩니다.
+  - 원격 저장소에 `env/sciectl/sciectl.release`가 감지되면 `SHA256SUMS` 검증·안전 추출·`--version` 실행 스모크 테스트를 거쳐 외부 저장소 네이티브 바이너리(Go 등)로 원자적 자동 전환(Hand-off) 및 직접 재실행합니다(로컬 Git 작업 트리 내에서는 자동 차단).
 - **외부 저장소 릴리스(`.release`) 도구 통합 관리**:
   - Go/Rust 등 컴파일 언어로 고도화되어 외부 GitHub 저장소로 이관된 도구도 기존 `<category>/<tool>` 식별자 그대로 설치·조회·업데이트·제거할 수 있습니다.
   - 호스트 OS·CPU 아키텍처에 맞는 단일 번들(`.tar.gz`)만 선택 다운로드하고 `SHA256SUMS` 무결성 검증 및 안전 추출을 거쳐 바이너리·`.completion`·`man/`·`.post-install`을 일괄 설치합니다.

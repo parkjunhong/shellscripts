@@ -1,4 +1,4 @@
-.TH SCIECTL 1 "2026-12-17" "sciectl 2026.12.17.2" "User Commands"
+.TH SCIECTL 1 "2026-12-17" "sciectl 2026.12.17.3" "User Commands"
 .SH NAME
 sciectl \- Script, Command, Installer & Environment Controller
 
@@ -231,6 +231,9 @@ CLI 도구 및 매뉴얼 설치 범위를 지정한다 (\fBlocal\fR: \fI~/.local
 1 MiB 이상 대용량 릴리스 에셋은 \fBHEAD\fR 1회로 최종 CDN URL과 \fBAccept\-Ranges: bytes\fR를 사전 확인한 뒤, 기본 4개 병렬 \fBHTTP 206 Partial Content\fR 스트림(\fBSCIECTL_DOWNLOAD_STREAMS\fR, \fBSCIECTL_PARALLEL_MIN_BYTES\fR)으로 분할 다운로드한다.
 외부 불변 에셋 요청에는 불필요한 \fBCache\-Control: no\-cache\fR/\fBPragma: no\-cache\fR 헤더를 제외하며, 64 KiB 청크 스트리밍 읽기로 TTY \fBStepSpinner\fR에 실시간 수신 용량·진행률·전송 속도를 표시한다.
 서버가 Range를 지원하지 않거나 구간 수신 중 오류가 발생하면 즉시 단일 스트림 청크 다운로드로 안전하게 자동 폴백한다.
+.TP
+.B sciectl 자가 업데이트 외부 릴리스 자동 전환 (Hand\-off)
+원격 저장소에 \fIenv/sciectl/sciectl.release\fR 매니페스트가 감지되면, \fBSHA256SUMS\fR 무결성 검증·안전 추출 및 임시 바이너리 \fB\-\-version\fR 실행 스모크 검증을 거친 뒤 \fBsciectl\fR 본체·동반 자원·매니페스트를 네이티브 바이너리로 원자적 전환하고 직접 재실행(\fBexecv\fR)한다. 로컬 Git 개발 작업 트리 내에서는 소스 트리를 보호하기 위해 자동 전환을 수행하지 않는다.
 .TP
 .B 매니페스트 및 서브커맨드 통합
 매니페스트(\fI*.meta\fR)에 \fBSOURCE_TYPE=release\fR, \fBSOURCE_REPO\fR, \fBVERSION\fR, \fBBIN_SHA256\fR을 기록한다.
