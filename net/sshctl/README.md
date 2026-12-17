@@ -1,6 +1,6 @@
 # 🔑 sshctl
 
-OpenSSH 기반의 다중 서버 접속 정보(호스트, 포트, 계정, 비밀번호/키 인증, 그룹)를 암호화하여 안전하게 저장하고, 고성능 컬러 CLI 및 선택적 인터랙티브 `curses` TUI(`--tui`)를 통해 고속 검색·일괄 관리·즉시 SSH 접속을 수행하는 **Pure Python 3 (표준 라이브러리 전용, Python 3.8+)** CLI/TUI 도구입니다.
+OpenSSH 기반의 다중 서버 접속 정보(호스트, 포트, 계정, 비밀번호/키 인증, 그룹)를 암호화하여 안전하게 저장하고, 인터랙티브 `curses` TUI(기본) 및 고성능 컬러 CLI(`--no-tui` / `--list-all`)를 통해 고속 검색·일괄 관리·즉시 SSH 접속을 수행하는 **Pure Python 3 (표준 라이브러리 전용, Python 3.8+)** CLI/TUI 도구입니다.
 
 ---
 
@@ -14,10 +14,9 @@ OpenSSH 기반의 다중 서버 접속 정보(호스트, 포트, 계정, 비밀�
    * 사용자 계정명(`username`) 및 비밀번호/키 경로(`credential`)를 OpenSSH 개인키(`masterkey.pem`) 파생 대칭키(AES-256-CBC)로 암호화 저장합니다.
    * 프로세스 내부 암복호화 및 `sshpass -d <fd>` 파이프 전달로 명령행 인자(`/proc/<pid>/cmdline`) 비밀 노출을 차단합니다.
    * 화면 출력 시 credential은 기본적으로 `****************` 마스킹되며, 접속·삭제·그룹이동 모드에서는 항상 마스킹이 강제됩니다.
-3. **고성능 컬러 CLI (기본) & 선택적 인터랙티브 TUI (`--tui`)**
-   * **기본 CLI**: Unicode 라운드 박스 테이블, 그룹별 색상 및 경계 구분선, `KEY`/`PWD` 인증 배지, 비표준 포트(`!= 22`) 강조, 터미널 폭 맞춤 전각(한글) 자동 축약, 다중 선택 시 콤마·범위·전체(`1,3-5`, `all`) 입력을 지원합니다.
-   * **인터랙티브 TUI (`--tui`)**: 방향키(`↑/↓`), 숫자 즉시 점프(`0-9`), 실시간 증분 검색(`/`), 그룹 순환 필터(`Tab`), 체크박스 다중 선택(`Space`/`a`)을 제공하며, 선택 확정 시 깔끔한 접속 요약 카드를 남긴 뒤 SSH 세션에 진입합니다.
-   * 파이프/리다이렉션 또는 `--no-color` 지정 시 ANSI 제어문자가 제거된 평문 테이블로 자동 전환됩니다.
+3. **인터랙티브 TUI (기본) & 고성능 컬러 CLI (`--no-tui` / `--list-all`)**
+   * **인터랙티브 TUI (대화형 선택 모드 기본)**: 그룹별 컬러 구분선·컬럼별 컬러링, `Name`/`Host` 무절삭 우선 배분, 실시간 터미널 창 크기 변경 대응(`resizeterm` + 전체 재그리기), 방향키(`↑/↓`), 가로 스크롤(`←/→`), 숫자 즉시 점프(`0-9`), 실시간 증분 검색(`/`), 그룹 순환 필터(`Tab`), 체크박스 다중 선택(`Space`/`a`)을 제공합니다. 선택 확정 시 깔끔한 접속 요약 카드를 남긴 뒤 SSH 세션에 진입합니다.
+   * **고성능 컬러 CLI (`--no-tui`, `--list-all`, 파이프 자동 폴백)**: Unicode 라운드 박스 테이블, 그룹별 색상 및 경계 구분선, `KEY`/`PWD` 인증 배지, 비표준 포트(`!= 22`) 강조, 다중 선택 시 콤마·범위·전체(`1,3-5`, `all`) 입력을 지원하며, 파이프/리다이렉션 또는 `--no-color` 지정 시 평문 테이블로 자동 전환됩니다.
 4. **풍부한 검색 표현식(Search Expression) 지원**
    * `{키워드}`, `%포함%`, `접두사%`, `%접미사`, `and`, `or`, 중첩 중괄호 및 암묵적 `and` 조합으로 `group`/`name`/`host`를 정밀 필터링합니다.
 5. **지능형 Bash 자동 완성 (`sshctl.completion`)**
@@ -41,7 +40,8 @@ sshctl [Global Options] [커맨드/표현식]
 | `--masterkey <file>` | `~/.sshctl/masterkey.pem` | 민감정보 암/복호화에 사용할 OpenSSH 개인키 경로 (`SSH_CMD_MASTERKEY` 지원) |
 | `--show-credential` | 비활성 (마스킹) | `--list-all`, `--add-connection`, `--modify-connection`에서 credential 평문 출력 |
 | `--number <N>` | - | 필터링된 결과 중 N번째 항목으로 즉시 바로 접속 (connect 모드 전용) |
-| `--tui` | 비활성 (CLI 기본) | 인터랙티브 `curses` TUI 선택기 활성화 (`--list-all --tui` 시 읽기 전용 탐색) |
+| `--no-tui` | 비활성 (TUI 기본) | 인터랙티브 `curses` TUI를 끄고 컬러 CLI 테이블 + 번호 프롬프트로 실행 |
+| `--tui` | 대화형 모드 기본 | 인터랙티브 `curses` TUI 명시적 활성화 (`--list-all --tui` 시 읽기 전용 탐색) |
 | `--no-color` | 비활성 | ANSI 컬러 및 Unicode 박스 비활성화 (`NO_COLOR` 환경변수 자동 감지) |
 | `--help` | - | 도움말 메시지 출력 및 종료 |
 
@@ -69,6 +69,7 @@ sshctl [Global Options] [커맨드/표현식]
 | `Space` / `a` | 다중 선택 모드(`--delete-connection`, `--modify-credential`) 체크박스 토글 / 전체 선택 |
 | `s` | credential 평문/마스킹 토글 (`--list-all`, `--modify-connection` 한정) |
 | `Enter` | 선택 확정 |
+| `Ctrl+L` | 화면 전체 수동 새로고침 |
 | `q` / `Esc` | 취소 및 종료 |
 
 ---
@@ -76,11 +77,11 @@ sshctl [Global Options] [커맨드/표현식]
 ## 🚀 사용 예시
 
 ```bash
-# 1) 전체 서버 목록 컬러 CLI 조회 및 번호 선택 접속
+# 1) 인터랙티브 TUI(기본)로 실시간 검색/그룹 필터링 후 접속
 sshctl
 
-# 2) 인터랙티브 TUI로 실시간 검색/그룹 필터링 후 접속
-sshctl --tui
+# 2) TUI 없이 컬러 CLI 테이블 조회 및 번호 선택 접속
+sshctl --no-tui
 
 # 3) 'prod' 그룹 중 1번째 서버로 목록 출력 없이 즉시 접속
 sshctl "{prod}" --number 1
@@ -95,7 +96,7 @@ sshctl --add-connection
 sshctl --modify-connection "api-server" --show-credential
 
 # 7) TUI 체크박스로 다수 서버 비밀번호 일괄 변경
-sshctl --modify-credential --tui
+sshctl --modify-credential
 
 # 8) 파이프 연동 (ANSI 제어문자 자동 제거)
 sshctl --list-all | grep prod

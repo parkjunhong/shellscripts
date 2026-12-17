@@ -1,4 +1,4 @@
-.TH SSHCTL 1 "2026-12-16" "sshctl 2026.12.16.3" "User Commands"
+.TH SSHCTL 1 "2026-12-17" "sshctl 2026.12.17.1" "User Commands"
 .SH NAME
 sshctl \- manage SSH connections via encrypted JSON configuration (Pure Python 3)
 
@@ -18,8 +18,8 @@ JSON 기반 설정 파일(\fIconfiguration.conf\fR)에 다중 서버의 SSH 연�
 민감정보(username, credential)는 OpenSSH 개인키(\fImasterkey.pem\fR)에서 파생된 대칭키(AES-256-CBC)로 암호화된 상태(\fBENC::<base64>\fR)로 저장되며,
 내장 Pure Python AES-256-CBC 엔진과 세션 캐싱·지연 복호화를 통해 외부 \fBjq\fR/\fBopenssl\fR 서브프로세스 없이 고속으로 처리된다.
 
-기본 인터페이스는 그룹 구분선·인증 방식 배지(KEY/PWD)·비표준 포트 강조를 지원하는 고성능 컬러 CLI이며,
-\fB\-\-tui\fR 옵션을 지정하면 방향키 탐색, 실시간 증분 검색(\fB/\fR), 그룹 순환(\fBTab\fR), 체크박스 다중 선택(\fBSpace\fR)을 지원하는 \fBcurses\fR TUI를 활성화할 수 있다.
+대화형 선택 모드(접속, 수정, 삭제, 그룹 이동, 비밀번호 일괄 변경)에서는 그룹 구분선·컬럼별 컬러링·실시간 검색(\fB/\fR)·그룹 순환(\fBTab\fR)·체크박스 다중 선택(\fBSpace\fR) 및 실시간 창 크기 변경을 지원하는 \fBcurses\fR TUI가 기본으로 동작한다.
+\fB\-\-no\-tui\fR 옵션을 지정하거나 비대화형 환경(파이프)에서는 고성능 컬러 CLI 테이블로 자동 전환되며, \fB\-\-list\-all\fR은 기본 CLI 테이블 출력을 유지한다(\fB\-\-list\-all \-\-tui\fR 시 읽기 전용 TUI).
 
 .SH GLOBAL OPTIONS
 모든 옵션은 Long Option 전용이며, 모드와 함께 또는 단독으로 사용할 수 있다.
@@ -49,10 +49,15 @@ JSON 기반 설정 파일(\fIconfiguration.conf\fR)에 다중 서버의 SSH 연�
 접속/삭제/그룹이동 모드에서는 보안 정책상 항상 마스킹이 강제된다.
 
 .TP
+.BR \-\-no\-tui
+인터랙티브 \fBcurses\fR TUI를 비활성화하고 고성능 컬러 CLI 테이블 + 번호 입력 프롬프트 모드로 실행한다.
+\fB\-\-tui\fR 옵션과 함께 사용할 수 없다.
+
+.TP
 .BR \-\-tui
-인터랙티브 \fBcurses\fR TUI 선택기를 활성화한다.
+인터랙티브 \fBcurses\fR TUI 선택기를 명시적으로 활성화한다.
+접속·수정·삭제·그룹이동·비밀번호 일괄변경에서는 기본값이 TUI이며, \fB\-\-list\-all \-\-tui\fR 조합 시 읽기 전용 탐색 모드로 동작한다.
 방향키(\fB↑/↓\fR), 가로 스크롤(\fB←/→\fR), 숫자 즉시 점프(\fB0-9\fR), 실시간 검색(\fB/\fR), 그룹 순환(\fBTab\fR), 다중 선택(\fBSpace\fR/\fBa\fR)을 지원하며, Name 및 Host 컬럼이 잘리지 않도록 우선 배분한다.
-\fB\-\-list\-all \-\-tui\fR 조합 시 읽기 전용 탐색 모드로 동작한다.
 
 .TP
 .BR \-\-no\-color
@@ -125,11 +130,11 @@ SSH 연결정보가 암호화되어 저장되는 기본 JSON 설정 파일.
 
 .SH EXAMPLES
 .TP
-.B sshctl dev
-"dev" 문자열을 포함하는 서버를 컬러 CLI 목록으로 조회하여 번호 선택 접속한다.
+.B sshctl
+인터랙티브 TUI(기본)를 열어 방향키·실시간 검색·그룹 순환으로 서버를 선택하고 접속한다.
 .TP
-.B sshctl \-\-tui
-인터랙티브 TUI를 열어 방향키·실시간 검색·그룹 순환으로 서버를 선택하고 접속한다.
+.B sshctl dev \-\-no\-tui
+"dev" 문자열을 포함하는 서버를 컬러 CLI 목록으로 조회하여 번호 선택 접속한다.
 .TP
 .B sshctl mycom \-\-number 2
 "mycom" 검색 결과 중 2번째 서버로 목록 선택 없이 즉시 접속한다.
@@ -137,7 +142,7 @@ SSH 연결정보가 암호화되어 저장되는 기본 JSON 설정 파일.
 .B sshctl \-\-list\-all \-\-show\-credential
 등록된 모든 연결정보를 평문 비밀번호/키 경로와 함께 조회한다.
 .TP
-.B sshctl \-\-modify\-credential \-\-tui
+.B sshctl \-\-modify\-credential
 TUI 체크박스 다중 선택으로 다수의 서버 비밀번호를 일괄 변경한다.
 
 .SH SEE ALSO

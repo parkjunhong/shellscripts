@@ -8,7 +8,7 @@
 #   1. insert 'source <path>/sciectl.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 #   2. copy the completion file to /usr/share/bash-completion/completions/sciectl (1st) or /etc/bash_completion.d/sciectl.completion (2nd) for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.10.1"
+# readonly SCRIPT_FILE_VERSION="2026.12.17.1"
 
 # =======================================
 # [Bash Completion Parameter Description]
@@ -174,7 +174,7 @@ for item in data.get("tree", []):
             continue
         if cat == "env" and tool in ("installers", "commands", "keys", "catalogs"):
             continue
-        if fname == tool or fname == f"{tool}.sh":
+        if fname == tool or fname == f"{tool}.sh" or fname == f"{tool}.release":
             tools.add(f"{cat}/{tool}")
     elif len(parts) == 4 and parts[0] == "env":
         sub, name, fname = parts[1], parts[2], parts[3]
