@@ -91,7 +91,8 @@ VERSION_REGEX=v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)
 1. **GitHub API Rate-Limit(시간당 60회) 무제한 우회 및 중복 요청 차단**
    - `RELEASE_TAG=latest` 조회 시 1순위로 `HEAD https://github.com/<REPO>/releases/latest` (리다이렉트 미추적) 요청의 `Location` 헤더(`.../releases/tag/v#.#.#`)를 파싱하여 **GitHub REST API Rate-Limit 없이** 최신 태그를 즉시 획득합니다.
    - `INCLUDE_PRERELEASE=true`이거나 웹 리다이렉트 실패 시에만 GitHub REST API(`/repos/<REPO>/releases/latest`)로 폴백하며, `GITHUB_TOKEN` 또는 `GH_TOKEN` 환경변수가 설정된 경우 `Authorization: Bearer` 헤더를 자동 첨부합니다(도메인 변경 리다이렉트 시 인증 헤더 자동 제거).
-   - 실행 세션 단위의 스레드-세이프 메모리 캐시로 동일 릴리스 매니페스트·태그의 중복 조회를 차단하며, 외부 바이너리 다운로드 시에는 `?v=` 캐시버스팅 쿼리를 배제하고 60초 타임아웃·최대 3회 재시도·TTY `StepSpinner` 진행 시각화를 적용합니다.
+   - 실행 세션 단위의 스레드-세이프 메모리 캐시로 동일 릴리스 매니페스트·태그의 중복 조회를 차단하며, 외부 불변 릴리스 에셋 다운로드 시에는 `?v=` 캐시버스팅 쿼리와 `Cache-Control: no-cache`/`Pragma: no-cache` 헤더를 제외하고 60초 타임아웃·최대 3회 재시도를 적용합니다.
+   - **4x HTTP Range 멀티 스트림 병렬 다운로드 & 실시간 진행률 시각화**: 1 MiB 이상 대용량 에셋은 `HEAD` 1회로 최종 CDN URL(`release-assets.githubusercontent.com`)과 `Accept-Ranges: bytes`를 사전 해석한 뒤 기본 4개 병렬 `HTTP 206 Partial Content` 스트림으로 분할 수신하여 단일 TCP 스트림 혼잡 구간에서도 다운로드 속도를 높입니다. 모든 구간은 64 KiB 청크 스트리밍으로 읽어 TTY `StepSpinner`에 실시간 용량·백분율·속도(`1.8/3.1 MB, 58%, 920 KB/s`)를 표시하며, Range 미지원·구간 오류 시 즉시 단일 스트림 청크 다운로드로 안전하게 자동 폴백합니다.
 
 2. **버전 체계 전환 정책 (`SCRIPT_FILE_VERSION` → `v#.#.#` 무조건 마이그레이션)**
    - 기존 Bash/Python 스크립트 방식으로 설치된 도구(`SOURCE_TYPE != release`, `SCRIPT_FILE_VERSION` 보유 또는 `#!` 텍스트 스크립트)가 존재하는 상태에서 외부 릴리스 도구를 설치·업데이트할 때는 날짜형 버전(`2026.12.15.3`)과 SemVer(`v2.0.3`) 간 숫자 역전(`2026 > 2`)을 방지하기 위해 **버전 비교를 수행하지 않고 무조건 외부 저장소 릴리스(`v#.#.#`)로 전환 설치**합니다.
@@ -109,7 +110,7 @@ VERSION_REGEX=v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)
 5. **전체 서브커맨드 통합 및 환경변수 오버라이드**
    - **매니페스트(`*.meta`)**: `SOURCE_TYPE=release`, `SOURCE_REPO`, `VERSION=v#.#.#`, `BIN_SHA256` 필드를 기록하여 `list --installed`, `update`, `remove`, `--rebuild` 전 구간에서 일관되게 추적합니다.
    - **서브커맨드 연동**: `list --type tools` 및 `refresh`·`sciectl.completion`은 `<tool>.release`를 정식 Canonical 도구로 인식하며, `info`는 `README.md`가 없어도 `<tool>.release`의 `DESCRIPTION`·`DOCS_URL`·`REPO` 릴리스 주소를 출력합니다. `--rebuild`의 completion 버전 보정 단계에서는 `SOURCE_TYPE=release` 도구를 자동 제외하고 확장 메타 필드를 보존합니다.
-   - **지원 환경변수**: `SCIECTL_GITHUB_WEB_URL`, `SCIECTL_GITHUB_API_URL`, `SCIECTL_FORCE_OS`, `SCIECTL_FORCE_ARCH`, `GITHUB_TOKEN` / `GH_TOKEN`.
+   - **지원 환경변수**: `SCIECTL_GITHUB_WEB_URL`, `SCIECTL_GITHUB_API_URL`, `SCIECTL_FORCE_OS`, `SCIECTL_FORCE_ARCH`, `SCIECTL_DOWNLOAD_STREAMS` (기본 `4`, 범위 `1~8`), `SCIECTL_PARALLEL_MIN_BYTES` (기본 `1048576`), `GITHUB_TOKEN` / `GH_TOKEN`.
 
 ---
 
