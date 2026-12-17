@@ -1,4 +1,4 @@
-.TH NICCTL 1 "2026-12-17" "nicctl 2026.12.17.4" "User Commands"
+.TH NICCTL 1 "2026-12-17" "nicctl 2026.12.17.5" "User Commands"
 .SH NAME
 nicctl \- NetworkManager, Netplan, systemd-networkd, ifcfg 통합 NIC 조회·모니터링·제어 CLI/TUI 도구
 
@@ -111,6 +111,9 @@ NIC별 실시간 송수신 속도(RX/TX), 패킷 수(pps), 에러/드롭 수치�
 .TP
 .B E / e
 선택된 NIC의 IP/Gateway/DNS 설정 팝업 폼을 엽니다.
+.TP
+.B F2
+htop 스타일 컬럼 설정 모달(\fBCOLUMN CONFIGURATION\fR)을 열어 대시보드 테이블의 전체 컬럼(\fBINTERFACE\fR, \fBSTATE\fR, \fBIPv4\fR, \fBDNS\fR, \fBSPEED\fR, \fBRX / TX\fR, \fBGATEWAY\fR, \fBMAC\fR, \fBMTU\fR, \fBDRIVER\fR, \fBIPv6\fR, \fBTYPE\fR, \fBERR/DROP\fR, \fBTOTAL RX/TX\fR)의 노출 여부와 출력 순서를 편집하고 \fI~/.config/nicctl/config.json\fR에 저장합니다.
 .TP
 .B u / d
 선택된 NIC를 즉시 활성화(\fBu\fR) 또는 비활성화(\fBd\fR)합니다.
