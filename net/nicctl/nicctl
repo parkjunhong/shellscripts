@@ -37,7 +37,7 @@ import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.17.4"
+SCRIPT_FILE_VERSION = "2026.12.17.5"
 DISPLAY_VERSION = "v1.0"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -286,6 +286,255 @@ class ApplyPlan:
     commands: List[List[str]] = field(default_factory=list)
     file_changes: List[Tuple[Path, str]] = field(default_factory=list)
     backup_targets: List[Path] = field(default_factory=list)
+
+
+@dataclass
+class ColumnSpec:
+    """TUI 대시보드 테이블의 단일 컬럼 명세(노출 여부, 순서, 폭 규칙)."""
+    key: str
+    label: str
+    visible: bool
+    order: int
+    min_w: int
+    pref_w: int
+    flex: int = 0
+
+
+def default_dashboard_columns() -> List[ColumnSpec]:
+    """대시보드 기본 컬럼 목록을 반환합니다 (IPv4와 SPEED 사이에 DNS 기본 노출)."""
+    return [
+        ColumnSpec("interface", "INTERFACE", True, 1, 8, 12, 1),
+        ColumnSpec("state", "STATE", True, 2, 5, 6, 0),
+        ColumnSpec("ipv4", "IPv4", True, 3, 14, 18, 2),
+        ColumnSpec("dns", "DNS", True, 4, 10, 16, 2),
+        ColumnSpec("speed", "SPEED", True, 5, 7, 9, 0),
+        ColumnSpec("rxtx", "RX / TX (Real-time)", True, 6, 19, 21, 1),
+        ColumnSpec("gateway", "GATEWAY", False, 7, 11, 15, 1),
+        ColumnSpec("mac", "MAC", False, 8, 17, 17, 0),
+        ColumnSpec("mtu", "MTU", False, 9, 5, 6, 0),
+        ColumnSpec("driver", "DRIVER", False, 10, 8, 12, 1),
+        ColumnSpec("ipv6", "IPv6", False, 11, 16, 24, 2),
+        ColumnSpec("type", "TYPE", False, 12, 8, 8, 0),
+        ColumnSpec("errors", "ERR/DROP", False, 13, 8, 11, 0),
+        ColumnSpec("total", "TOTAL RX/TX", False, 14, 18, 24, 1),
+    ]
+
+
+def _get_config_path() -> Path:
+    """nicctl 사용자 설정 파일 경로(${XDG_CONFIG_HOME:-~/.config}/nicctl/config.json)를 반환합니다."""
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "nicctl" / "config.json"
+
+
+def _normalize_column_specs(columns: Sequence[ColumnSpec]) -> List[ColumnSpec]:
+    """컬럼 목록을 order 순으로 정렬·정규화하고 최소 1개 활성 컬럼을 보장합니다."""
+    defaults = default_dashboard_columns()
+    by_key: Dict[str, ColumnSpec] = {}
+    for col in columns:
+        by_key[col.key] = ColumnSpec(
+            key=col.key,
+            label=col.label,
+            visible=bool(col.visible),
+            order=int(col.order),
+            min_w=col.min_w,
+            pref_w=col.pref_w,
+            flex=col.flex,
+        )
+
+    merged: List[ColumnSpec] = []
+    max_order = max((c.order for c in by_key.values()), default=0)
+    for dcol in defaults:
+        if dcol.key in by_key:
+            c = by_key[dcol.key]
+            merged.append(
+                ColumnSpec(
+                    key=dcol.key,
+                    label=dcol.label,
+                    visible=c.visible,
+                    order=c.order,
+                    min_w=dcol.min_w,
+                    pref_w=dcol.pref_w,
+                    flex=dcol.flex,
+                )
+            )
+        else:
+            max_order += 1
+            merged.append(
+                ColumnSpec(
+                    key=dcol.key,
+                    label=dcol.label,
+                    visible=dcol.visible,
+                    order=max_order,
+                    min_w=dcol.min_w,
+                    pref_w=dcol.pref_w,
+                    flex=dcol.flex,
+                )
+            )
+
+    merged.sort(key=lambda c: (not c.visible, c.order))
+    if not any(c.visible for c in merged) and merged:
+        merged[0].visible = True
+    for idx, col in enumerate(merged, start=1):
+        col.order = idx
+    return merged
+
+
+def load_column_config(config_path: Optional[Path] = None) -> List[ColumnSpec]:
+    """저장된 컬럼 설정을 로드하고, 파일이 없거나 손상된 경우 기본값을 반환합니다."""
+    path = config_path or _get_config_path()
+    defaults = default_dashboard_columns()
+    if not path.is_file():
+        return defaults
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return defaults
+    if not isinstance(raw, dict):
+        return defaults
+    raw_cols = raw.get("columns")
+    if not isinstance(raw_cols, list):
+        return defaults
+
+    default_map = {c.key: c for c in defaults}
+    loaded: List[ColumnSpec] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw_cols, start=1):
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key", "")).strip()
+        if key not in default_map or key in seen:
+            continue
+        seen.add(key)
+        dcol = default_map[key]
+        vis = bool(item.get("visible", dcol.visible))
+        order_raw = item.get("order", idx)
+        order = int(order_raw) if isinstance(order_raw, int) else idx
+        loaded.append(
+            ColumnSpec(
+                key=dcol.key,
+                label=dcol.label,
+                visible=vis,
+                order=order,
+                min_w=dcol.min_w,
+                pref_w=dcol.pref_w,
+                flex=dcol.flex,
+            )
+        )
+    if not loaded:
+        return defaults
+    return _normalize_column_specs(loaded)
+
+
+def save_column_config(
+    columns: Sequence[ColumnSpec],
+    config_path: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """컬럼 설정을 config.json에 원자적으로 저장합니다."""
+    path = config_path or _get_config_path()
+    normalized = _normalize_column_specs(columns)
+    payload = {
+        "version": 1,
+        "columns": [
+            {"key": c.key, "visible": c.visible, "order": c.order}
+            for c in normalized
+        ],
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
+        tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+        return True, f"컬럼 설정을 저장했습니다 ({path})."
+    except OSError as exc:
+        return False, f"컬럼 설정 파일 저장 실패(현재 세션만 반영): {exc}"
+
+
+def _format_nic_column_value(col_key: str, nic: NicInfo, rate: NicRate) -> str:
+    """단일 NIC의 지정 컬럼 키에 대응하는 셀 문자열을 반환합니다."""
+    if col_key == "interface":
+        return nic.name
+    if col_key == "state":
+        return "UP" if nic.is_up else "DOWN"
+    if col_key == "ipv4":
+        return nic.primary_ipv4()
+    if col_key == "dns":
+        return ", ".join(nic.dns_servers) if nic.dns_servers else "-"
+    if col_key == "speed":
+        return nic.speed_label()
+    if col_key == "rxtx":
+        rx_s = format_rate(rate.rx_bytes_per_sec, "auto")
+        tx_s = format_rate(rate.tx_bytes_per_sec, "auto")
+        return f"▼ {rx_s}  ▲ {tx_s}"
+    if col_key == "gateway":
+        return nic.gateway
+    if col_key == "mac":
+        return nic.mac
+    if col_key == "mtu":
+        return f"{nic.mtu:,}"
+    if col_key == "driver":
+        return nic.driver
+    if col_key == "ipv6":
+        return nic.ipv6_addrs[0] if nic.ipv6_addrs else "-"
+    if col_key == "type":
+        return "Virtual" if nic.is_virtual else "Physical"
+    if col_key == "errors":
+        errs = nic.counters.rx_errors + nic.counters.tx_errors
+        drops = nic.counters.rx_dropped + nic.counters.tx_dropped
+        return f"{errs:,}/{drops:,}"
+    if col_key == "total":
+        return f"{format_bytes(nic.counters.rx_bytes)} / {format_bytes(nic.counters.tx_bytes)}"
+    return "-"
+
+
+def _compute_column_widths(active_cols: Sequence[ColumnSpec], total_width: int) -> List[int]:
+    """가용 가로 폭(total_width)에 맞춰 활성 컬럼별 표시 폭을 계산합니다."""
+    if not active_cols:
+        return []
+    gaps = max(0, len(active_cols) - 1)
+    usable = max(len(active_cols), total_width - gaps)
+    widths = [c.pref_w for c in active_cols]
+    total_pref = sum(widths)
+
+    if total_pref < usable:
+        extra = usable - total_pref
+        flex_indices = [i for i, c in enumerate(active_cols) if c.flex > 0]
+        if flex_indices:
+            caps = [c.pref_w + 16 for c in active_cols]
+            while extra > 0:
+                progressed = False
+                for i in flex_indices:
+                    step = min(extra, active_cols[i].flex, caps[i] - widths[i])
+                    if step > 0:
+                        widths[i] += step
+                        extra -= step
+                        progressed = True
+                        if extra <= 0:
+                            break
+                if not progressed:
+                    break
+    elif total_pref > usable:
+        deficit = total_pref - usable
+        # flex가 큰 컬럼부터, 그다음 나머지 컬럼을 min_w까지 균형 축소
+        while deficit > 0:
+            shrinkable = [i for i, c in enumerate(active_cols) if widths[i] > c.min_w]
+            if not shrinkable:
+                break
+            progressed = False
+            for i in shrinkable:
+                if deficit <= 0:
+                    break
+                if widths[i] > active_cols[i].min_w:
+                    widths[i] -= 1
+                    deficit -= 1
+                    progressed = True
+            if not progressed:
+                break
+    return widths
 
 
 # ==============================================================================
@@ -1704,6 +1953,10 @@ def _safe_curs_set(visibility: int) -> None:
 def _enable_curses_mouse() -> None:
     try:
         mask = curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED
+        if hasattr(curses, "BUTTON3_CLICKED"):
+            mask |= curses.BUTTON3_CLICKED
+        if hasattr(curses, "BUTTON3_PRESSED"):
+            mask |= curses.BUTTON3_PRESSED
         if hasattr(curses, "BUTTON4_PRESSED"):
             mask |= curses.BUTTON4_PRESSED
         if hasattr(curses, "BUTTON5_PRESSED"):
@@ -2424,12 +2677,279 @@ def _open_nic_inspect_modal(
     _open_inspect_modal(stdscr, f"INSPECT NIC: {nic.name}", fields)
 
 
+def _open_columns_modal(
+    stdscr: "curses._CursesWindow",
+    columns: Sequence[ColumnSpec],
+    config_path: Path,
+) -> Optional[List[ColumnSpec]]:
+    """dockmon htop 스타일 좌측(ACTIVE)/우측(AVAILABLE) 컬럼 노출·순서 편집 모달(F2)을 표시합니다."""
+    sh, sw = stdscr.getmaxyx()
+    if sh < 12 or sw < 52:
+        return None
+
+    working = _normalize_column_specs(columns)
+    side = 0  # 0: ACTIVE, 1: AVAILABLE
+    idx_active = 0
+    idx_avail = 0
+    scroll_active = 0
+    scroll_avail = 0
+    notice_msg = ""
+    notice_expire = 0.0
+
+    def _split() -> Tuple[List[ColumnSpec], List[ColumnSpec]]:
+        ordered = sorted(working, key=lambda c: c.order)
+        act = [c for c in ordered if c.visible]
+        avl = [c for c in ordered if not c.visible]
+        return act, avl
+
+    def _sync(act: List[ColumnSpec], avl: List[ColumnSpec]) -> None:
+        nonlocal working
+        combined = act + avl
+        for i, col in enumerate(combined, start=1):
+            col.order = i
+        working = combined
+
+    def _clamp_scroll(idx: int, scroll: int, list_h: int, total: int) -> int:
+        if total <= list_h:
+            return 0
+        if idx < scroll:
+            scroll = idx
+        elif idx >= scroll + list_h:
+            scroll = idx - list_h + 1
+        return max(0, min(total - list_h, scroll))
+
+    def _toggle_focused() -> None:
+        nonlocal idx_active, idx_avail, notice_msg, notice_expire
+        act, avl = _split()
+        if side == 0:
+            if not act:
+                return
+            if len(act) <= 1:
+                notice_msg = "최소 1개 이상의 컬럼은 활성화되어야 합니다."
+                notice_expire = time.monotonic() + 2.5
+                return
+            target = act.pop(idx_active)
+            target.visible = False
+            avl.insert(0, target)
+            idx_active = max(0, min(len(act) - 1, idx_active))
+            _sync(act, avl)
+        else:
+            if not avl:
+                return
+            target = avl.pop(idx_avail)
+            target.visible = True
+            act.append(target)
+            idx_avail = max(0, min(len(avl) - 1, idx_avail))
+            _sync(act, avl)
+
+    def _move_order(delta: int) -> None:
+        nonlocal idx_active
+        if side != 0:
+            return
+        act, avl = _split()
+        if len(act) <= 1:
+            return
+        new_idx = idx_active + delta
+        if 0 <= new_idx < len(act):
+            act[idx_active], act[new_idx] = act[new_idx], act[idx_active]
+            idx_active = new_idx
+            _sync(act, avl)
+
+    def _compute_geometry() -> Tuple[int, int, int, int]:
+        h_cur, w_cur = stdscr.getmaxyx()
+        mw = min(w_cur - 4, max(56, min(86, int(w_cur * 0.86))))
+        mh = min(h_cur - 2, max(12, min(22, int(h_cur * 0.78))))
+        mw = max(48, min(mw, w_cur - 2))
+        mh = max(10, min(mh, h_cur - 2))
+        my = max(0, (h_cur - mh) // 2)
+        mx = max(0, (w_cur - mw) // 2)
+        return mh, mw, my, mx
+
+    mh, mw, my, mx = _compute_geometry()
+    win = curses.newwin(mh, mw, my, mx)
+    win.keypad(True)
+    win.timeout(200)
+
+    try:
+        while True:
+            cur_h, cur_w = stdscr.getmaxyx()
+            if cur_h < 12 or cur_w < 52:
+                return None
+            new_geom = _compute_geometry()
+            if new_geom != (mh, mw, my, mx):
+                mh, mw, my, mx = new_geom
+                win = curses.newwin(mh, mw, my, mx)
+                win.keypad(True)
+                win.timeout(200)
+
+            inner_w = max(1, mw - 2)
+            half_w = inner_w // 2
+            right_w = max(1, inner_w - half_w - 1)
+            split_x_rel = 1 + half_w
+            list_h = max(1, mh - 5)
+
+            act, avl = _split()
+            idx_active = max(0, min(len(act) - 1, idx_active)) if act else 0
+            idx_avail = max(0, min(len(avl) - 1, idx_avail)) if avl else 0
+            scroll_active = _clamp_scroll(idx_active, scroll_active, list_h, len(act))
+            scroll_avail = _clamp_scroll(idx_avail, scroll_avail, list_h, len(avl))
+
+            if notice_msg and time.monotonic() >= notice_expire:
+                notice_msg = ""
+
+            win.erase()
+            win.attron(curses.color_pair(4) | curses.A_BOLD)
+            win.box()
+            win.attroff(curses.color_pair(4) | curses.A_BOLD)
+            title_badge = _truncate_display(" COLUMN CONFIGURATION - INTERFACES ", max(10, mw - 4))
+            _safe_addstr(win, 0, 2, title_badge, curses.color_pair(10) | curses.A_BOLD)
+
+            cfg_line = _truncate_display(f" Config: {config_path}", inner_w)
+            _safe_addstr(win, 1, 1, _pad_display(cfg_line, inner_w), curses.A_DIM)
+
+            left_hdr_attr = (curses.color_pair(10) | curses.A_BOLD) if side == 0 else (curses.color_pair(5) | curses.A_BOLD)
+            right_hdr_attr = (curses.color_pair(10) | curses.A_BOLD) if side == 1 else (curses.color_pair(5) | curses.A_BOLD)
+            _safe_addstr(win, 2, 1, _pad_display(" ACTIVE COLUMNS (Order: Top->R)", half_w), left_hdr_attr)
+            _safe_addstr(win, 2, split_x_rel, "│", curses.A_DIM)
+            _safe_addstr(win, 2, split_x_rel + 1, _pad_display(" AVAILABLE COLUMNS", right_w), right_hdr_attr)
+
+            for row in range(list_h):
+                y = 3 + row
+                a_idx = scroll_active + row
+                if a_idx < len(act):
+                    txt = f" [x] {a_idx + 1}. {act[a_idx].label}"
+                    attr = (curses.color_pair(6) | curses.A_BOLD) if (side == 0 and a_idx == idx_active) else 0
+                    _safe_addstr(win, y, 1, _pad_display(_truncate_display(txt, half_w), half_w), attr)
+                else:
+                    _safe_addstr(win, y, 1, " " * half_w)
+
+                _safe_addstr(win, y, split_x_rel, "│", curses.A_DIM)
+
+                v_idx = scroll_avail + row
+                if v_idx < len(avl):
+                    txt = f" [ ] {avl[v_idx].label}"
+                    attr = (curses.color_pair(6) | curses.A_BOLD) if (side == 1 and v_idx == idx_avail) else curses.A_DIM
+                    _safe_addstr(win, y, split_x_rel + 1, _pad_display(_truncate_display(txt, right_w), right_w), attr)
+                else:
+                    _safe_addstr(win, y, split_x_rel + 1, " " * right_w)
+
+            if notice_msg:
+                footer_str = f" [!] {notice_msg}"
+                footer_attr = curses.color_pair(7) | curses.A_BOLD
+            else:
+                wide_footer = " [↑/↓] 선택  [Tab] 이동  [Space] 설정·해제  [u/d] 순서  [r] 초기화  [Enter] 저장  [Esc] 취소 "
+                mid_footer = " [↑/↓]선택 [Tab]패널 [Space]토글 [u/d]순서 [r]초기화 [Enter]저장 [Esc]취소 "
+                short_footer = " [Space]토글 [u/d]순서 [r]초기화 [Enter]저장 [Esc]취소 "
+                if _display_width(wide_footer) <= inner_w:
+                    footer_str = wide_footer
+                elif _display_width(mid_footer) <= inner_w:
+                    footer_str = mid_footer
+                else:
+                    footer_str = short_footer
+                footer_attr = curses.color_pair(1)
+            _safe_addstr(win, mh - 2, 1, _pad_display(_truncate_display(footer_str, inner_w), inner_w), footer_attr)
+            win.refresh()
+
+            ch = win.getch()
+            if ch == -1:
+                continue
+            if ch == curses.KEY_RESIZE:
+                stdscr.clear()
+                stdscr.refresh()
+                continue
+            if ch in (27, ord("q"), ord("Q")):
+                return None
+            if ch in (10, 13, curses.KEY_ENTER):
+                return _normalize_column_specs(working)
+            if ch in (9, curses.KEY_BTAB, curses.KEY_LEFT, curses.KEY_RIGHT):
+                side = 1 - side
+            elif ch in (curses.KEY_UP, ord("k"), ord("K")):
+                if side == 0 and act:
+                    idx_active = max(0, idx_active - 1)
+                elif side == 1 and avl:
+                    idx_avail = max(0, idx_avail - 1)
+            elif ch in (curses.KEY_DOWN, ord("j"), ord("J")):
+                if side == 0 and act:
+                    idx_active = min(len(act) - 1, idx_active + 1)
+                elif side == 1 and avl:
+                    idx_avail = min(len(avl) - 1, idx_avail + 1)
+            elif ch == ord(" "):
+                _toggle_focused()
+            elif ch in (ord("u"), ord("U"), curses.KEY_PPAGE):
+                _move_order(-1)
+            elif ch in (ord("d"), ord("D"), curses.KEY_NPAGE):
+                _move_order(1)
+            elif ch in (ord("r"), ord("R")):
+                working = default_dashboard_columns()
+                idx_active = 0
+                idx_avail = 0
+                scroll_active = 0
+                scroll_avail = 0
+                notice_msg = "기본 컬럼 설정으로 초기화했습니다 (Enter로 저장)."
+                notice_expire = time.monotonic() + 2.5
+            elif ch == curses.KEY_MOUSE:
+                try:
+                    _, click_x, click_y, _, bstate = curses.getmouse()
+                except curses.error:
+                    continue
+                inside = (my <= click_y < my + mh) and (mx <= click_x < mx + mw)
+                if not inside:
+                    if bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                        return None
+                    continue
+                rel_x = click_x - mx
+                rel_row = click_y - (my + 3)
+                if hasattr(curses, "BUTTON4_PRESSED") and (bstate & curses.BUTTON4_PRESSED):
+                    if rel_x < split_x_rel and act:
+                        idx_active = max(0, idx_active - 1)
+                    elif rel_x > split_x_rel and avl:
+                        idx_avail = max(0, idx_avail - 1)
+                elif hasattr(curses, "BUTTON5_PRESSED") and (bstate & curses.BUTTON5_PRESSED):
+                    if rel_x < split_x_rel and act:
+                        idx_active = min(len(act) - 1, idx_active + 1)
+                    elif rel_x > split_x_rel and avl:
+                        idx_avail = min(len(avl) - 1, idx_avail + 1)
+                elif (
+                    (hasattr(curses, "BUTTON3_CLICKED") and (bstate & curses.BUTTON3_CLICKED))
+                    or (hasattr(curses, "BUTTON3_PRESSED") and (bstate & curses.BUTTON3_PRESSED))
+                ):
+                    if 0 <= rel_row < list_h:
+                        if rel_x < split_x_rel and scroll_active + rel_row < len(act):
+                            side = 0
+                            idx_active = scroll_active + rel_row
+                            _toggle_focused()
+                        elif rel_x > split_x_rel and scroll_avail + rel_row < len(avl):
+                            side = 1
+                            idx_avail = scroll_avail + rel_row
+                            _toggle_focused()
+                elif bstate & (curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED):
+                    if rel_x < split_x_rel:
+                        side = 0
+                        if 0 <= rel_row < list_h and scroll_active + rel_row < len(act):
+                            idx_active = scroll_active + rel_row
+                    elif rel_x > split_x_rel:
+                        side = 1
+                        if 0 <= rel_row < list_h and scroll_avail + rel_row < len(avl):
+                            idx_avail = scroll_avail + rel_row
+    finally:
+        _safe_curs_set(0)
+        stdscr.touchwin()
+        stdscr.refresh()
+
+
 class NicDashboardTUI:
     """curses 기반 대화형 NIC 대시보드 및 팝업 설정 UI."""
 
-    def __init__(self, inspector: NetworkInspector, adapter: BaseBackendAdapter) -> None:
+    def __init__(
+        self,
+        inspector: NetworkInspector,
+        adapter: BaseBackendAdapter,
+        config_path: Optional[Path] = None,
+    ) -> None:
         self.inspector = inspector
         self.adapter = adapter
+        self.config_path = config_path or _get_config_path()
+        self.columns: List[ColumnSpec] = load_column_config(self.config_path)
         self.include_virtual = False
         self.focus_monitor = False
         self.selected_idx = 0
@@ -2512,6 +3032,13 @@ class NicDashboardTUI:
                     self.adapter.info,
                     sysfs_dir=self.inspector.sysfs_dir,
                 )
+                last_refresh = time.monotonic()
+            elif ch == curses.KEY_F2:
+                updated_cols = _open_columns_modal(stdscr, self.columns, self.config_path)
+                if updated_cols is not None:
+                    self.columns = updated_cols
+                    ok_save, save_msg = save_column_config(self.columns, self.config_path)
+                    self._set_status(save_msg, is_err=not ok_save)
                 last_refresh = time.monotonic()
             elif ch in (ord("?"), curses.KEY_F1):
                 _open_issues_modal(stdscr, self.adapter.info)
@@ -2773,18 +3300,18 @@ class NicDashboardTUI:
             stdscr.refresh()
             return
 
-        # 테이블 헤더
-        col_nic = max(10, min(16, w // 6))
-        col_state = 7
-        col_ip = max(16, min(22, w // 4))
-        col_spd = 11
-        _safe_addstr(
-            stdscr,
-            1,
-            1,
-            f"  {'INTERFACE':<{col_nic}} {'STATE':<{col_state}} {'IPv4':<{col_ip}} {'SPEED':<{col_spd}} RX / TX (Real-time)",
-            curses.A_BOLD,
-        )
+        # 테이블 헤더 (F2 설정 기반 동적 컬럼)
+        active_cols = [c for c in sorted(self.columns, key=lambda c: c.order) if c.visible]
+        if not active_cols:
+            active_cols = [default_dashboard_columns()[0]]
+        table_usable_w = max(10, w - 4)
+        col_widths = _compute_column_widths(active_cols, table_usable_w)
+
+        header_cells = [
+            _pad_display(_truncate_display(col.label, cw), cw)
+            for col, cw in zip(active_cols, col_widths)
+        ]
+        _safe_addstr(stdscr, 1, 1, "  " + " ".join(header_cells), curses.A_BOLD)
 
         footer_h = 1
         detail_h = 5
@@ -2795,27 +3322,42 @@ class NicDashboardTUI:
         if self.selected_idx >= max_table_rows:
             start_idx = self.selected_idx - max_table_rows + 1
 
+        # 비선택 행에서 STATE 컬럼 시맨틱 컬러를 적용하기 위한 x 오프셋 사전 계산
+        state_col_info: Optional[Tuple[int, int]] = None
+        cursor_x = 3  # x=1 + "> " (2 cols)
+        for col, cw in zip(active_cols, col_widths):
+            if col.key == "state":
+                state_col_info = (cursor_x, cw)
+                break
+            cursor_x += cw + 1
+
         row_y = 2
         for idx in range(start_idx, min(len(self.nics), start_idx + max_table_rows)):
             nic = self.nics[idx]
             is_sel = idx == self.selected_idx
             pointer = ">" if is_sel else " "
-            state_str = "UP" if nic.is_up else "DOWN"
-            ipv4 = nic.primary_ipv4()
-            spd = nic.speed_label()
             rate = self.rates.get(nic.name, NicRate())
-            rx_s = format_rate(rate.rx_bytes_per_sec, "auto")
-            tx_s = format_rate(rate.tx_bytes_per_sec, "auto")
-            line = (
-                f"{pointer} {nic.name:<{col_nic}} {state_str:<{col_state}} "
-                f"{ipv4:<{col_ip}} {spd:<{col_spd}} ▼ {rx_s}  ▲ {tx_s}"
-            )
+            cells = [
+                _pad_display(_truncate_display(_format_nic_column_value(col.key, nic, rate), cw), cw)
+                for col, cw in zip(active_cols, col_widths)
+            ]
+            line = f"{pointer} " + " ".join(cells)
             if is_sel:
-                _safe_addstr(stdscr, row_y, 1, line.ljust(max(0, w - 2)), curses.color_pair(6) | curses.A_BOLD)
+                _safe_addstr(stdscr, row_y, 1, _pad_display(line, max(0, w - 2)), curses.color_pair(6) | curses.A_BOLD)
             else:
                 _safe_addstr(stdscr, row_y, 1, line)
-                state_attr = curses.color_pair(2) if nic.is_up else curses.color_pair(3)
-                _safe_addstr(stdscr, row_y, 3 + col_nic + 1, f"{state_str:<{col_state}}", state_attr | curses.A_BOLD)
+                if state_col_info is not None:
+                    sx, sw = state_col_info
+                    if sx < w - 1:
+                        state_str = "UP" if nic.is_up else "DOWN"
+                        state_attr = curses.color_pair(2) if nic.is_up else curses.color_pair(3)
+                        _safe_addstr(
+                            stdscr,
+                            row_y,
+                            sx,
+                            _pad_display(_truncate_display(state_str, sw), sw),
+                            state_attr | curses.A_BOLD,
+                        )
             row_y += 1
 
         # 중단 상세 정보 패널
@@ -2840,11 +3382,12 @@ class NicDashboardTUI:
 
         # 하단 상태표시줄 (dockmon 스타일: 전체 배경색 + 우측 parkjunhong77@gmail.com)
         dashboard_hints = (
-            " [↑/↓] 선택 [i] 상세 [e] 설정 [u/d] UP/DN [m] 모니터 [a] 가상 [r] 갱신 [q] 종료",
-            " [↑/↓] 선택 [i] 상세 [e] 설정 [u/d] UP/DN [m] 모니터 [a] 가상 [q] 종료",
-            " [↑/↓] [i]상세 [e]설정 [u/d]UP/DN [m]모니터 [a]가상 [q]종료",
-            " [↑/↓] [i]상세 [e]설정 [u/d] [m]모니터 [q]종료",
-            " [↑/↓] [i]상세 [e]설정 [u/d] [m] [q]종료",
+            " [↑/↓] 선택 [i] 상세 [e] 설정 [F2] 컬럼 [u/d] UP/DN [m] 모니터 [a] 가상 [r] 갱신 [q] 종료",
+            " [↑/↓] 선택 [i] 상세 [e] 설정 [F2] 컬럼 [u/d] UP/DN [m] 모니터 [a] 가상 [q] 종료",
+            " [↑/↓] [i]상세 [e]설정 [F2]컬럼 [u/d]UP/DN [m]모니터 [a]가상 [q]종료",
+            " [↑/↓] [i]상세 [e]설정 [F2]컬럼 [u/d] [m]모니터 [a]가상 [q]종료",
+            " [↑/↓] [i]상세 [e]설정 [F2]컬럼 [u/d] [m]모니터 [q]종료",
+            " [↑/↓] [i]상세 [e]설정 [F2]컬럼 [u/d] [q]종료",
         )
         _draw_bottom_status_bar(
             stdscr,
