@@ -1,4 +1,4 @@
-.TH SCIECTL 1 "2026-12-10" "sciectl 2026.12.10.1" "User Commands"
+.TH SCIECTL 1 "2026-12-17" "sciectl 2026.12.17.1" "User Commands"
 .SH NAME
 sciectl \- Script, Command, Installer & Environment Controller
 
@@ -203,7 +203,34 @@ CLI 도구 및 매뉴얼 설치 범위를 지정한다 (\fBlocal\fR: \fI~/.local
 .SH COMPLETION
 .B sciectl.completion
 은 서브커맨드별 옵션 자동완성 및 콤마(,) 구분 다중 값 입력 시 중복 후보 자동 제외 기능을 제공한다.
-특히 \fB\-\-catalog\fR가 선행 지정된 경우 해당 카탈로그(상속 포함)에 실제 정의된 컴포넌트 옵션과 후보값만 지능적으로 필터링(Scoping)하여 제안한다.
+특히 \fB\-\-catalog\fR가 선행 지정된 경우 해당 카탈로그(상속 포함)에 실제 정의된 컴포넌트 옵션과 후보값만 지능적으로 필터링(Scoping)하여 제안하며, \fI<tool>.release\fR 외부 릴리스 도구도 정식 Canonical 도구 후보에 자동 포함한다.
+
+.SH EXTERNAL RELEASE TOOLS (.release)
+.B sciectl
+은 \fI<category>/<tool>\fR 경로에 실행 스크립트 본체가 없고 \fI<tool>.release\fR 매니페스트 파일이 존재하는 경우, 외부 GitHub 저장소의 Releases 배포물로부터 도구를 설치·업데이트·제거하는 외부 릴리스 파이프라인으로 자동 분기한다.
+.TP
+.B 플랫폼 선택 설치 및 아카이브 규격
+실행 호스트의 OS(\fBlinux\fR/\fBdarwin\fR)와 CPU 아키텍처(\fBamd64\fR/\fBarm64\fR)를 자동 판별하여 \fI<tool>\-<os>\-<arch>.tar.gz\fR 단일 번들만 선택 다운로드한다.
+아카이브 내부는 기존 Canonical 구조(\fI<tool>\fR, \fI<tool>.completion\fR, \fI<tool>.post\-install\fR, \fIman/man[1\-8]/\fR)를 그대로 따르며, \fBASSET_FORMAT=raw\fR 개별 에셋 방식도 함께 지원한다.
+.TP
+.B GitHub API Rate\-Limit 우회 및 세션 캐싱
+\fBRELEASE_TAG=latest\fR 조회 시 1순위로 \fBHEAD https://github.com/<REPO>/releases/latest\fR (리다이렉트 미추적) 응답의 \fBLocation\fR 헤더에서 최신 태그(\fBv#.#.#\fR)를 추출하여 미인증 API Rate\-Limit(시간당 60회)을 회피한다.
+프리릴리스 포함 설정(\fBINCLUDE_PRERELEASE=true\fR) 또는 웹 리다이렉트 실패 시에만 GitHub REST API로 폴백하며, \fBGITHUB_TOKEN\fR/\fBGH_TOKEN\fR 환경변수가 존재하면 인증 헤더를 자동 첨부한다(외부 도메인 리다이렉트 시 인증 헤더 자동 제거).
+.TP
+.B 버전 전환 정책 및 멱등성 최적화
+이전 스크립트 방식(\fBSCRIPT_FILE_VERSION\fR 보유, \fBSOURCE_TYPE != release\fR 또는 텍스트 셔뱅 스크립트)으로 설치된 도구가 존재할 경우 날짜형 버전과 SemVer(\fBv#.#.#\fR) 간 역전을 방지하기 위해 \fB버전 비교 없이 무조건 외부 릴리스 버전으로 전환 설치\fR한다.
+이미 외부 릴리스로 설치된 이후에는 SemVer 비교(정식 > 프리릴리스)를 수행하며, 동일 태그이면서 매니페스트의 \fBBIN_SHA256\fR 및 동반 파일(\fI.completion\fR, \fIman\fR)이 모두 정상 일치하면(\fB\-\-force\fR 미지정 시) 대용량 아카이브 다운로드를 생략한다.
+.TP
+.B 무결성 검증, 안전 추출 및 동반 자원·후처리 추적
+다운로드된 모든 에셋은 \fBSHA256SUMS\fR로 SHA\-256 무결성을 검증하며 불일치 시 즉시 설치를 중단한다.
+\fBtar.gz\fR 추출 시 절대 경로, 상위 경로 탐색(\fB..\fR, Zip Slip), 심볼릭 링크·하드 링크·특수 디바이스 노드를 원천 차단한다.
+외부 저장소의 \fI.completion\fR 파일에는 \fBSCRIPT_FILE_VERSION\fR 표기가 없으므로 본체 설치·업데이트 시 버전 비교를 우회하여 동반 \fI.completion\fR과 \fIman/\fR을 함께 동기화하며, \fB\-\-rebuild\fR의 completion 버전 보정 단계에서는 \fBSOURCE_TYPE=release\fR 도구를 자동 제외한다.
+후처리 훅(\fI<tool>.post\-install\fR)은 \fBsciectl_track_file\fR, \fBsciectl_track_dir\fR, \fBsciectl_track_shell_block\fR(별칭 \fBsciectl_track_block\fR), \fBsciectl_apply_shell_block\fR을 통해 생성물과 설정 블록을 매니페스트에 기록하며, \fBsciectl remove\fR 실행 시 모두 역추적 제거된다.
+.TP
+.B 매니페스트 및 서브커맨드 통합
+매니페스트(\fI*.meta\fR)에 \fBSOURCE_TYPE=release\fR, \fBSOURCE_REPO\fR, \fBVERSION\fR, \fBBIN_SHA256\fR을 기록한다.
+\fBinfo\fR는 \fIREADME.md\fR 없이도 \fI<tool>.release\fR의 \fBDESCRIPTION\fR, \fBDOCS_URL\fR, 릴리스 URL을 출력하며, 레거시 매니페스트 복구 시 \fBVERSION_CMD\fR와 \fBVERSION_REGEX\fR로 설치 바이너리의 버전을 판별한다.
+환경변수 \fBSCIECTL_GITHUB_WEB_URL\fR, \fBSCIECTL_GITHUB_API_URL\fR, \fBSCIECTL_FORCE_OS\fR, \fBSCIECTL_FORCE_ARCH\fR, \fBGITHUB_TOKEN\fR(\fBGH_TOKEN\fR)을 지원한다.
 
 .SH EXAMPLES
 .TP

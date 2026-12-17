@@ -20,17 +20,20 @@ from dataclasses import dataclass, field
 import difflib
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
 import platform
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import ssl
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -40,7 +43,7 @@ import urllib.parse
 import urllib.request
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION="2026.12.10.1"
+SCRIPT_FILE_VERSION = "2026.12.17.1"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -48,6 +51,14 @@ REPO_BASE_URL = os.environ.get(
 REPO_WEB_BASE_URL = os.environ.get(
     "SCIECTL_REPO_WEB_URL",
     "https://github.com/parkjunhong/shellscripts/blob/main",
+).rstrip("/")
+GITHUB_WEB_BASE_URL = os.environ.get(
+    "SCIECTL_GITHUB_WEB_URL",
+    "https://github.com",
+).rstrip("/")
+GITHUB_API_BASE_URL = os.environ.get(
+    "SCIECTL_GITHUB_API_URL",
+    "https://api.github.com",
 ).rstrip("/")
 
 # ==============================================================================
@@ -572,6 +583,41 @@ class InstalledRecord:
     meta_file: str
     updated_at: str = ""
     key_body: str = ""
+    source_type: str = "script"  # "script" | "release"
+    source_repo: str = ""
+    bin_sha256: str = ""
+
+
+@dataclass
+class ReleaseSpec:
+    """외부 저장소 릴리스 도구 매니페스트(<tool>.release) 데이터 모델."""
+
+    tool_id: str
+    tool_name: str
+    title: str = ""
+    description: str = ""
+    homepage: str = ""
+    docs_url: str = ""
+    depends: List[str] = field(default_factory=list)
+    provider: str = "github-release"
+    repo: str = ""
+    release_tag: str = "latest"
+    include_prerelease: bool = False
+    asset_format: str = "archive"  # "archive" | "raw"
+    archive_type: str = "tar.gz"
+    asset_pattern: str = "{tool}-{os}-{arch}.tar.gz"
+    checksum_asset: str = "SHA256SUMS"
+    checksum_algo: str = "sha256"
+    binary_path: str = ""
+    completion_path: str = ""
+    man_dir: str = "man"
+    post_install_path: str = ""
+    binary_asset: str = ""
+    completion_asset: str = ""
+    man_assets: List[str] = field(default_factory=list)
+    post_install_asset: str = ""
+    version_cmd: str = ""
+    version_regex: str = r"v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)"
 
 
 @dataclass
@@ -620,6 +666,9 @@ class AppContext:
         self.verified_deps: Set[Tuple[str, str]] = set()
         self._thread_local = threading.local()
         self._ssl_ctx = ssl.create_default_context()
+        self._cache_lock = threading.Lock()
+        self._release_spec_cache: Dict[str, Optional[ReleaseSpec]] = {}
+        self._release_tag_cache: Dict[Tuple[str, str, str, bool], Tuple[str, str]] = {}
 
     def detect_pkg_manager(self) -> PackageManagerConfig:
         """OS 패키지 매니저(apt, dnf, pacman, brew)를 감지합니다."""
@@ -762,11 +811,34 @@ class AppContext:
         method: str = "GET",
         timeout: float = 8.0,
         max_redirects: int = 5,
+        follow_redirects: bool = True,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> Tuple[int, bytes, float, str]:
         """Thread-local HTTP Keep-Alive 커넥션으로 요청을 수행합니다."""
+        status, body, elapsed, err, _ = self._http_request_with_location(
+            url,
+            method=method,
+            timeout=timeout,
+            max_redirects=max_redirects,
+            follow_redirects=follow_redirects,
+            extra_headers=extra_headers,
+        )
+        return status, body, elapsed, err
+
+    def _http_request_with_location(
+        self,
+        url: str,
+        method: str = "GET",
+        timeout: float = 8.0,
+        max_redirects: int = 5,
+        follow_redirects: bool = True,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, bytes, float, str, str]:
+        """Thread-local HTTP Keep-Alive 커넥션으로 요청하고 Location 헤더를 함께 반환합니다."""
         t0 = time.monotonic()
         current_url = url
-        headers = {
+        initial_netloc = urllib.parse.urlparse(url).netloc
+        base_headers = {
             "User-Agent": f"sciectl/{SCRIPT_FILE_VERSION}",
             "Cache-Control": "no-cache",
             "Pragma": "no-cache",
@@ -780,24 +852,92 @@ class AppContext:
             if parsed.query:
                 path = f"{path}?{parsed.query}"
 
+            req_headers = dict(base_headers)
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    if k.lower() == "authorization" and netloc != initial_netloc:
+                        continue
+                    req_headers[k] = v
+
             conn = self._get_connection(scheme, netloc, timeout)
             try:
                 conn.timeout = timeout
-                conn.request(method, path, headers=headers)
+                conn.request(method, path, headers=req_headers)
                 resp = conn.getresponse()
                 body = resp.read()
                 status = resp.status
-                location = resp.getheader("Location")
+                location = resp.getheader("Location") or ""
             except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
                 self._drop_connection(scheme, netloc)
                 raise exc
 
             if status in (301, 302, 303, 307, 308) and location:
-                current_url = urllib.parse.urljoin(current_url, location)
+                resolved_loc = urllib.parse.urljoin(current_url, location)
+                if not follow_redirects:
+                    return status, body, time.monotonic() - t0, "", resolved_loc
+                current_url = resolved_loc
                 continue
             elapsed = time.monotonic() - t0
-            return status, body, elapsed, ""
-        return 0, b"", time.monotonic() - t0, "Too Many Redirects"
+            return status, body, elapsed, "", location
+        return 0, b"", time.monotonic() - t0, "Too Many Redirects", ""
+
+    def fetch_external_bytes(
+        self,
+        url: str,
+        label: str = "",
+        show_progress: bool = False,
+        timeout: float = 60.0,
+        max_retries: int = 3,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[Optional[bytes], str]:
+        """외부 HTTP/HTTPS 리소스(GitHub Releases 에셋 등)를 캐시버스팅 쿼리 없이 다운로드합니다."""
+        disp = label or url
+        use_spinner = show_progress and sys.stderr.isatty()
+        if show_progress and not use_spinner:
+            print(f" - [⬇️ ] 외부 릴리스 다운로드 중: {disp}")
+        elif use_spinner:
+            ACTIVE_SPINNER.start(f"외부 릴리스 다운로드 중 ({disp})")
+
+        last_err = ""
+        try:
+            for attempt in range(max_retries + 1):
+                try:
+                    status, body, elapsed, redir_err = self._http_request(
+                        url,
+                        method="GET",
+                        timeout=timeout,
+                        max_redirects=10,
+                        follow_redirects=True,
+                        extra_headers=extra_headers,
+                    )
+                    if redir_err:
+                        last_err = redir_err
+                    elif 200 <= status < 300 and len(body) > 0:
+                        if use_spinner:
+                            ACTIVE_SPINNER.stop_line(clear_only=True)
+                        if show_progress:
+                            size_mb = len(body) / (1024 * 1024)
+                            size_str = f"{size_mb:.2f} MB" if size_mb >= 1.0 else f"{len(body)} bytes"
+                            echo_i(f" - [⬇️ ] 외부 다운로드 완료: {disp} ({size_str}, {elapsed:.2f}s)")
+                        self.last_fetch_error = ""
+                        return body, ""
+                    elif status >= 400:
+                        last_err = f"HTTP {status}"
+                        if status in (401, 403, 404):
+                            break
+                    else:
+                        last_err = "Empty Response"
+                except Exception as exc:
+                    last_err = self._format_exception(exc)
+
+                if attempt < max_retries:
+                    time.sleep(0.5)
+        finally:
+            if use_spinner:
+                ACTIVE_SPINNER.stop_line(clear_only=True)
+
+        self.last_fetch_error = last_err or "Fetch Error"
+        return None, self.last_fetch_error
 
     def _format_exception(self, exc: Exception) -> str:
         if isinstance(exc, ssl.SSLError):
@@ -944,21 +1084,448 @@ def extract_script_version(file_path: Path) -> str:
         return ""
 
 
-def _parse_version_tuple(ver: str) -> Tuple[Tuple[int, object], ...]:
-    parts: List[Tuple[int, object]] = []
-    for seg in ver.strip().split("."):
+def _normalize_version_str(ver: str) -> str:
+    """선행 v/V 접두사 및 빌드 메타데이터(+...)를 정규화합니다."""
+    s = ver.strip()
+    if s.startswith(("v", "V")) and len(s) > 1 and s[1].isdigit():
+        s = s[1:]
+    if "+" in s:
+        s = s.split("+", 1)[0]
+    return s
+
+
+def _parse_version_tuple(ver: str) -> Tuple[Tuple[Tuple[int, object], ...], int, Tuple[Tuple[int, object], ...]]:
+    """날짜형(2026.12.15.3) 및 SemVer(v2.0.3, v2.0.3-rc.1) 비교용 키를 반환합니다.
+    정식 릴리스(prerelease 없음: flag=1)가 프리릴리스(flag=0)보다 높게 평가됩니다.
+    """
+    norm = _normalize_version_str(ver)
+    if "-" in norm:
+        core_str, pre_str = norm.split("-", 1)
+        is_release = 0
+    else:
+        core_str, pre_str = norm, ""
+        is_release = 1
+
+    core_parts: List[Tuple[int, object]] = []
+    for seg in core_str.split("."):
         if seg.isdigit():
-            parts.append((0, int(seg)))
+            core_parts.append((0, int(seg)))
         else:
-            parts.append((1, seg))
-    return tuple(parts)
+            core_parts.append((1, seg))
+
+    pre_parts: List[Tuple[int, object]] = []
+    if pre_str:
+        for seg in re.split(r"[.-]", pre_str):
+            if seg.isdigit():
+                pre_parts.append((0, int(seg)))
+            else:
+                pre_parts.append((1, seg))
+
+    return tuple(core_parts), is_release, tuple(pre_parts)
 
 
 def is_newer_version(local_ver: str, remote_ver: str) -> bool:
-    """원격 버전이 로컬 버전보다 엄격히 높은지 비교합니다."""
-    if not local_ver or not remote_ver or local_ver == remote_ver:
+    """원격 버전이 로컬 버전보다 엄격히 높은지 비교합니다 (날짜형 및 SemVer 지원)."""
+    if not local_ver or not remote_ver:
+        return False
+    if _normalize_version_str(local_ver) == _normalize_version_str(remote_ver):
         return False
     return _parse_version_tuple(remote_ver) > _parse_version_tuple(local_ver)
+
+
+# ==============================================================================
+# 외부 저장소 릴리스(<tool>.release) 파서, 태그 조회, 무결성 검증 및 안전 추출
+# ==============================================================================
+def _detect_release_platform() -> Tuple[str, str]:
+    """현재 실행 환경의 (os, arch)를 외부 릴리스 표준 표기(linux|darwin, amd64|arm64)로 반환합니다."""
+    os_name = TARGET_OS
+    raw_arch = (os.environ.get("SCIECTL_FORCE_ARCH") or platform.machine() or "").strip().lower()
+    arch_map = {
+        "x86_64": "amd64",
+        "amd64": "amd64",
+        "aarch64": "arm64",
+        "arm64": "arm64",
+    }
+    return os_name, arch_map.get(raw_arch, raw_arch)
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest().lower()
+
+
+def _sha256_file(file_path: Path) -> str:
+    if not file_path.is_file():
+        return ""
+    h = hashlib.sha256()
+    try:
+        with file_path.open("rb") as fp:
+            for chunk in iter(lambda: fp.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest().lower()
+    except OSError:
+        return ""
+
+
+def parse_release_manifest(text: str, default_tool_name: str = "", tool_id: str = "") -> ReleaseSpec:
+    """<tool>.release KEY=VALUE 매니페스트 문자열을 ReleaseSpec으로 파싱합니다."""
+    kv: Dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip().upper()
+        val = val.strip()
+        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
+            val = val[1:-1]
+        kv[key] = val
+
+    t_name = kv.get("TOOL_NAME") or default_tool_name or (Path(tool_id).name if tool_id else "")
+    deps = [d.strip() for d in kv.get("DEPENDS", "").split(",") if d.strip()]
+    man_assets = [m.strip() for m in kv.get("MAN_ASSETS", "").split(",") if m.strip()]
+    repo = kv.get("REPO", "").strip().strip("/")
+    homepage = kv.get("HOMEPAGE", "") or (f"{GITHUB_WEB_BASE_URL}/{repo}" if repo else "")
+    docs_url = kv.get("DOCS_URL", "") or (f"{homepage}#readme" if homepage else "")
+
+    return ReleaseSpec(
+        tool_id=tool_id or t_name,
+        tool_name=t_name,
+        title=kv.get("TITLE", ""),
+        description=kv.get("DESCRIPTION", ""),
+        homepage=homepage,
+        docs_url=docs_url,
+        depends=deps,
+        provider=(kv.get("PROVIDER", "github-release") or "github-release").lower(),
+        repo=repo,
+        release_tag=kv.get("RELEASE_TAG", "latest") or "latest",
+        include_prerelease=kv.get("INCLUDE_PRERELEASE", "false").lower() in ("true", "1", "yes"),
+        asset_format=(kv.get("ASSET_FORMAT", "archive") or "archive").lower(),
+        archive_type=(kv.get("ARCHIVE_TYPE", "tar.gz") or "tar.gz").lower(),
+        asset_pattern=kv.get("ASSET_PATTERN", "{tool}-{os}-{arch}.tar.gz") or "{tool}-{os}-{arch}.tar.gz",
+        checksum_asset=kv.get("CHECKSUM_ASSET", "SHA256SUMS"),
+        checksum_algo=(kv.get("CHECKSUM_ALGO", "sha256") or "sha256").lower(),
+        binary_path=kv.get("BINARY_PATH", t_name) or t_name,
+        completion_path=kv.get("COMPLETION_PATH", f"{t_name}.completion"),
+        man_dir=kv.get("MAN_DIR", "man"),
+        post_install_path=kv.get("POST_INSTALL_PATH", f"{t_name}.post-install"),
+        binary_asset=kv.get("BINARY_ASSET", f"{t_name}-{{os}}-{{arch}}"),
+        completion_asset=kv.get("COMPLETION_ASSET", f"{t_name}.completion"),
+        man_assets=man_assets,
+        post_install_asset=kv.get("POST_INSTALL_ASSET", f"{t_name}.post-install"),
+        version_cmd=kv.get("VERSION_CMD", f"{{bin}} --version"),
+        version_regex=kv.get("VERSION_REGEX", r"v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)")
+        or r"v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)",
+    )
+
+
+def fetch_release_spec(ctx: AppContext, raw_id_or_ref: str) -> Optional[ReleaseSpec]:
+    """<category>/<tool> 식별자 또는 경로에서 <tool>.release 매니페스트를 조회·캐싱합니다."""
+    if not raw_id_or_ref or raw_id_or_ref.startswith(("http://", "https://")):
+        return None
+    resolved_ref = resolve_tool_path(raw_id_or_ref)
+    if resolved_ref.endswith(".release"):
+        rel_path = resolved_ref
+        tool_name = Path(resolved_ref).name[:-len(".release")]
+        tool_id = str(Path(resolved_ref).parent)
+    else:
+        rel_path = f"{resolved_ref}.release"
+        tool_name = Path(resolved_ref).name
+        tool_id = raw_id_or_ref if raw_id_or_ref.count("/") == 1 else str(Path(resolved_ref).parent)
+
+    with ctx._cache_lock:
+        if rel_path in ctx._release_spec_cache:
+            return ctx._release_spec_cache[rel_path]
+
+    data, _ = ctx.fetch_bytes(rel_path)
+    spec: Optional[ReleaseSpec] = None
+    if data is not None:
+        spec = parse_release_manifest(
+            data.decode("utf-8", errors="replace"),
+            default_tool_name=tool_name,
+            tool_id=tool_id,
+        )
+    with ctx._cache_lock:
+        ctx._release_spec_cache[rel_path] = spec
+    return spec
+
+
+def _render_release_template(pattern: str, spec: ReleaseSpec, os_name: str, arch_name: str, tag: str) -> str:
+    version = _normalize_version_str(tag)
+    return (
+        pattern.replace("{tool}", spec.tool_name)
+        .replace("{os}", os_name)
+        .replace("{arch}", arch_name)
+        .replace("{tag}", tag)
+        .replace("{version}", version)
+    )
+
+
+def _github_api_headers() -> Dict[str, str]:
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    if token.strip():
+        headers["Authorization"] = f"Bearer {token.strip()}"
+    return headers
+
+
+def resolve_github_release_tag(ctx: AppContext, spec: ReleaseSpec) -> Tuple[str, str]:
+    """외부 GitHub 저장소의 대상 릴리스 태그(v#.#.#)를 조회합니다.
+    1순위: HEAD /<repo>/releases/latest 의 302 Location 헤더 파싱 (API Rate-Limit 우회)
+    2순위: GitHub Releases REST API 폴백 (GH_TOKEN/GITHUB_TOKEN 자동 활용)
+    """
+    if not spec.repo:
+        return "", "REPO 미지정"
+    if spec.release_tag and spec.release_tag.lower() != "latest":
+        return spec.release_tag, ""
+
+    cache_key = (spec.provider, spec.repo, spec.release_tag, spec.include_prerelease)
+    with ctx._cache_lock:
+        if cache_key in ctx._release_tag_cache:
+            return ctx._release_tag_cache[cache_key]
+
+    tag = ""
+    last_err = ""
+
+    # 1순위: 정식 latest는 GitHub 웹 리다이렉트(HEAD)로 Rate-Limit 없이 최신 태그 획득
+    if not spec.include_prerelease:
+        latest_web_url = f"{GITHUB_WEB_BASE_URL}/{spec.repo}/releases/latest"
+        for method in ("HEAD", "GET"):
+            for attempt in range(3):
+                try:
+                    status, _, _, redir_err, location = ctx._http_request_with_location(
+                        latest_web_url,
+                        method=method,
+                        timeout=8.0,
+                        follow_redirects=False,
+                    )
+                    if redir_err:
+                        last_err = redir_err
+                    elif status in (301, 302, 303, 307, 308) and location:
+                        m = re.search(r"/releases/tag/([^/?#]+)", location)
+                        if m:
+                            tag = urllib.parse.unquote(m.group(1)).strip()
+                            break
+                        last_err = f"Unexpected Redirect ({location})"
+                    elif status == 404:
+                        last_err = "HTTP 404 (No Releases)"
+                        break
+                    else:
+                        last_err = f"HTTP {status}"
+                except Exception as exc:
+                    last_err = ctx._format_exception(exc)
+                if attempt < 2:
+                    time.sleep(0.3)
+            if tag or last_err == "HTTP 404 (No Releases)":
+                break
+
+    # 2순위 폴백: GitHub REST API (프리릴리스 포함 설정 또는 웹 리다이렉트 실패 시)
+    if not tag:
+        api_path = f"/repos/{spec.repo}/releases" if spec.include_prerelease else f"/repos/{spec.repo}/releases/latest"
+        api_url = f"{GITHUB_API_BASE_URL}{api_path}"
+        api_headers = _github_api_headers()
+        for attempt in range(2):
+            try:
+                status, body, _, redir_err = ctx._http_request(
+                    api_url,
+                    method="GET",
+                    timeout=10.0,
+                    follow_redirects=True,
+                    extra_headers=api_headers,
+                )
+                if redir_err:
+                    last_err = redir_err
+                elif 200 <= status < 300 and body:
+                    payload = json.loads(body.decode("utf-8", errors="replace"))
+                    if isinstance(payload, list):
+                        for rel in payload:
+                            if isinstance(rel, dict) and not rel.get("draft"):
+                                tag = str(rel.get("tag_name") or "").strip()
+                                if tag:
+                                    break
+                    elif isinstance(payload, dict):
+                        tag = str(payload.get("tag_name") or "").strip()
+                    if tag:
+                        break
+                    last_err = "Empty Release Tag"
+                elif status == 403:
+                    last_err = "GitHub API Rate Limit (HTTP 403)"
+                    break
+                else:
+                    last_err = f"HTTP {status}"
+            except Exception as exc:
+                last_err = ctx._format_exception(exc)
+            if attempt < 1:
+                time.sleep(0.3)
+
+    result = (tag, "" if tag else (last_err or "Release Tag Resolve Failed"))
+    if tag:
+        with ctx._cache_lock:
+            ctx._release_tag_cache[cache_key] = result
+    return result
+
+
+def _build_github_release_asset_url(repo: str, tag: str, asset_name: str) -> str:
+    quoted_tag = urllib.parse.quote(tag, safe="")
+    quoted_asset = urllib.parse.quote(asset_name, safe="")
+    return f"{GITHUB_WEB_BASE_URL}/{repo}/releases/download/{quoted_tag}/{quoted_asset}"
+
+
+def _parse_checksum_file(text: str) -> Dict[str, str]:
+    """SHA256SUMS 형식(<hex>  <filename> 또는 <hex> *<filename>)을 {filename: hex}로 파싱합니다."""
+    mapping: Dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", line)
+        if not m:
+            continue
+        digest = m.group(1).lower()
+        fname = m.group(2).strip()
+        if fname.startswith("./"):
+            fname = fname[2:]
+        mapping[fname] = digest
+        mapping[Path(fname).name] = digest
+    return mapping
+
+
+def _verify_asset_checksum(
+    checksum_map: Dict[str, str],
+    asset_name: str,
+    data: bytes,
+    algo: str = "sha256",
+) -> Tuple[bool, str, str]:
+    """다운로드한 에셋의 SHA-256 해시를 SHA256SUMS 기대값과 검증합니다."""
+    if algo.lower() != "sha256":
+        return False, "", f"지원하지 않는 체크섬 알고리즘입니다: {algo}"
+    expected = checksum_map.get(asset_name) or checksum_map.get(Path(asset_name).name)
+    if not expected:
+        return False, "", f"체크섬 파일에 '{asset_name}' 항목이 없습니다."
+    actual = _sha256_bytes(data)
+    if actual != expected:
+        return False, actual, f"SHA-256 불일치 (expected={expected[:16]}..., actual={actual[:16]}...)"
+    return True, actual, ""
+
+
+def _safe_extract_targz(archive_bytes: bytes, dest_dir: Path) -> Tuple[bool, str]:
+    """Zip Slip 및 위험 링크/디바이스 노드를 차단하며 tar.gz 아카이브를 안전하게 추출합니다."""
+    dest_resolved = dest_dir.resolve()
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+            members = tf.getmembers()
+            safe_entries: List[Tuple[tarfile.TarInfo, Path]] = []
+            for member in members:
+                raw_name = member.name.replace("\\", "/")
+                if raw_name in ("", ".", "./"):
+                    continue
+                if raw_name.startswith("/"):
+                    return False, f"절대 경로 아카이브 엔트리 차단: {member.name}"
+                parts = [p for p in raw_name.split("/") if p not in ("", ".")]
+                if not parts:
+                    continue
+                if any(p == ".." for p in parts):
+                    return False, f"상위 경로 탐색(Zip Slip) 아카이브 엔트리 차단: {member.name}"
+                if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo() or member.isdev():
+                    return False, f"허용되지 않는 링크/특수 파일 엔트리 차단: {member.name}"
+                if not (member.isdir() or member.isfile()):
+                    return False, f"지원하지 않는 아카이브 엔트리 유형: {member.name}"
+                target_path = (dest_resolved / Path(*parts)).resolve()
+                try:
+                    target_path.relative_to(dest_resolved)
+                except ValueError:
+                    return False, f"추출 대상 디렉토리 이탈 차단: {member.name}"
+                safe_entries.append((member, target_path))
+
+            for member, target_path in safe_entries:
+                if member.isdir():
+                    target_path.mkdir(parents=True, exist_ok=True)
+                elif member.isfile():
+                    target_path.parent.mkdir(parents=True, exist_ok=True)
+                    src_fp = tf.extractfile(member)
+                    if src_fp is None:
+                        return False, f"아카이브 파일 읽기 실패: {member.name}"
+                    with src_fp, target_path.open("wb") as out_fp:
+                        shutil.copyfileobj(src_fp, out_fp)
+                    mode = member.mode & 0o777
+                    if mode:
+                        try:
+                            os.chmod(target_path, mode)
+                        except OSError:
+                            pass
+        return True, ""
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        return False, f"tar.gz 압축 해제 실패: {exc}"
+
+
+def _locate_archive_root(extract_dir: Path, binary_rel: str) -> Path:
+    """추출 디렉토리 루트 또는 단일 최상위 디렉토리에서 binary_rel이 위치한 기준 루트를 탐색합니다."""
+    norm_bin = binary_rel.lstrip("./")
+    if (extract_dir / norm_bin).is_file():
+        return extract_dir
+    subdirs = [p for p in extract_dir.iterdir() if p.is_dir()]
+    if len(subdirs) == 1 and (subdirs[0] / norm_bin).is_file():
+        return subdirs[0]
+    return extract_dir
+
+
+def _extract_release_binary_version(bin_path: Path, spec: ReleaseSpec) -> str:
+    """VERSION_CMD 및 VERSION_REGEX를 이용해 설치된 외부 바이너리에서 버전을 추출합니다."""
+    if not bin_path.is_file() or not spec.version_cmd:
+        return ""
+    try:
+        tokens = shlex.split(spec.version_cmd)
+    except ValueError:
+        return ""
+    cmd = [str(bin_path) if tok == "{bin}" else tok.replace("{bin}", str(bin_path)) for tok in tokens]
+    if not cmd:
+        return ""
+    try:
+        res = run_cmd(cmd, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    combined = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
+    if not combined:
+        return ""
+    try:
+        m = re.search(spec.version_regex, combined)
+    except re.error:
+        return ""
+    if not m:
+        return ""
+    ver = m.group(1) if m.lastindex else m.group(0)
+    ver = ver.strip()
+    if ver and not ver.startswith(("v", "V")) and re.match(r"^[0-9]+\.[0-9]+\.[0-9]+", ver):
+        ver = f"v{ver}"
+    return ver
+
+
+def _is_legacy_script_install(dest_bin: Path, existing_meta: Dict[str, str]) -> bool:
+    """기존 설치본이 이전 스크립트 방식(SCRIPT_FILE_VERSION 등)인지 판별합니다.
+    외부 릴리스 도구 설치 시 스크립트 방식 설치본이 감지되면 버전 비교 없이 무조건 전환 설치합니다.
+    """
+    if not dest_bin.is_file():
+        return False
+    src_type = (existing_meta.get("SOURCE_TYPE") or "").strip().lower()
+    if src_type and src_type != "release":
+        return True
+    try:
+        head = dest_bin.read_bytes()[:4096]
+    except OSError:
+        return False
+    if b"\x00" not in head:
+        text = head.decode("utf-8", errors="replace")
+        if extract_script_version_from_text(text):
+            return True
+        if src_type == "release":
+            return False
+        if text.startswith("#!"):
+            return True
+    if src_type == "release":
+        return False
+    rec_ver = (existing_meta.get("VERSION") or "").strip()
+    if re.match(r"^\d{4}\.\d{2}\.\d{2}(?:\.\d+)?$", rec_ver):
+        return True
+    return False
 
 
 def get_display_width(text: str) -> int:
@@ -1333,18 +1900,28 @@ def manifest_save_tool(
     extra_files: str = "",
     extra_dirs: str = "",
     shell_blocks: str = "",
+    source_type: str = "",
+    source_repo: str = "",
+    bin_sha256: str = "",
 ) -> None:
     meta_dir = manifest_tools_dir(target_scope)
     meta_file = meta_dir / f"{cmd_name}.meta"
     use_sudo = target_scope == "global"
     now = manifest_now_iso()
-    installed_at = parse_manifest_file(meta_file).get("INSTALLED_AT") or now
+    prev_meta = parse_manifest_file(meta_file)
+    installed_at = prev_meta.get("INSTALLED_AT") or now
+    eff_source_type = source_type or prev_meta.get("SOURCE_TYPE") or "script"
+    eff_source_repo = source_repo if source_type else (source_repo or prev_meta.get("SOURCE_REPO", ""))
+    eff_bin_sha256 = bin_sha256 if (bin_sha256 or source_type) else prev_meta.get("BIN_SHA256", "")
 
     content = "\n".join([
         f"TOOL_ID={tool_id}",
         f"CMD_NAME={cmd_name}",
         f"TARGET_SCOPE={target_scope}",
+        f"SOURCE_TYPE={eff_source_type}",
+        f"SOURCE_REPO={eff_source_repo}",
         f"VERSION={version}",
+        f"BIN_SHA256={eff_bin_sha256}",
         f"BIN_PATH={bin_path}",
         f"COMPLETION_PATH={comp_path}",
         f"MAN_PATHS={man_paths}",
@@ -1428,7 +2005,7 @@ def manifest_collect_known_tools(ctx: AppContext) -> List[str]:
                 tool_name = t_dir.name
                 if cat_name == "env" and tool_name in ("installers", "commands", "keys", "catalogs"):
                     continue
-                if (t_dir / tool_name).is_file() or (t_dir / f"{tool_name}.sh").is_file():
+                if (t_dir / tool_name).is_file() or (t_dir / f"{tool_name}.sh").is_file() or (t_dir / f"{tool_name}.release").is_file():
                     tid = f"{cat_name}/{tool_name}"
                     if tid not in seen:
                         seen.add(tid)
@@ -1461,7 +2038,7 @@ def manifest_collect_known_tools(ctx: AppContext) -> List[str]:
                 continue
             if cat_name == "env" and tool_name in ("installers", "commands", "keys", "catalogs"):
                 continue
-            if fname == tool_name or fname == f"{tool_name}.sh":
+            if fname == tool_name or fname == f"{tool_name}.sh" or fname == f"{tool_name}.release":
                 tid = f"{cat_name}/{tool_name}"
                 if tid not in seen:
                     seen.add(tid)
@@ -1601,13 +2178,42 @@ def manifest_sync_legacy(ctx: AppContext) -> None:
                 if (meta_dir / f"{cmd_name}.meta").is_file() or cmd_name not in cmd_to_tid:
                     continue
                 try:
-                    head_text = "\n".join(f.read_text(encoding="utf-8", errors="replace").splitlines()[:40])
+                    raw_head = f.read_bytes()[:4096]
                 except OSError:
                     continue
-                if META_HEADER_RE.search(head_text):
-                    ver = extract_script_version(f)
+                is_binary = b"\x00" in raw_head
+                if not is_binary:
+                    head_text = "\n".join(raw_head.decode("utf-8", errors="replace").splitlines()[:40])
+                    if META_HEADER_RE.search(head_text):
+                        ver = extract_script_version(f)
+                        comp_path, man_paths = manifest_discover_companions(cmd_name, scope)
+                        manifest_save_tool(
+                            cmd_to_tid[cmd_name],
+                            cmd_name,
+                            scope,
+                            ver,
+                            str(f),
+                            comp_path,
+                            man_paths,
+                            source_type="script",
+                        )
+                        continue
+                rel_spec = fetch_release_spec(ctx, cmd_to_tid[cmd_name])
+                if rel_spec is not None:
+                    ver = _extract_release_binary_version(f, rel_spec)
                     comp_path, man_paths = manifest_discover_companions(cmd_name, scope)
-                    manifest_save_tool(cmd_to_tid[cmd_name], cmd_name, scope, ver, str(f), comp_path, man_paths)
+                    manifest_save_tool(
+                        cmd_to_tid[cmd_name],
+                        cmd_name,
+                        scope,
+                        ver or "unknown",
+                        str(f),
+                        comp_path,
+                        man_paths,
+                        source_type="release",
+                        source_repo=rel_spec.repo,
+                        bin_sha256=_sha256_file(f),
+                    )
 
     auth_file = Path.home() / ".ssh" / "authorized_keys"
     if auth_file.is_file():
@@ -1655,6 +2261,9 @@ def manifest_list_installed(ctx: AppContext, filter_scope: str = "all") -> List[
                     primary_path=bpath,
                     meta_file=str(mf),
                     updated_at=fields.get("UPDATED_AT", "")[:19] or "0000-00-00T00:00:00",
+                    source_type=fields.get("SOURCE_TYPE", "") or "script",
+                    source_repo=fields.get("SOURCE_REPO", ""),
+                    bin_sha256=fields.get("BIN_SHA256", ""),
                 )
             )
 
@@ -2206,6 +2815,8 @@ def install_completion(
     scope: str = "local",
     force_overwrite: bool = False,
     quiet: bool = False,
+    comp_bytes: Optional[bytes] = None,
+    skip_version_check: bool = False,
 ) -> str:
     """Bash Completion 파일을 설치 범위(local/global)에 맞는 표준 경로에 설치합니다."""
     if scope == "local":
@@ -2240,7 +2851,10 @@ def install_completion(
         comp_dir = Path(comp_dir_str)
         use_sudo = not os.access(comp_dir, os.W_OK)
 
-    data, _ = ctx.fetch_bytes(comp_ref)
+    if comp_bytes is not None:
+        data: Optional[bytes] = comp_bytes
+    else:
+        data, _ = ctx.fetch_bytes(comp_ref)
     if data is None:
         return ""
 
@@ -2258,13 +2872,13 @@ def install_completion(
         except OSError:
             same = False
         if not same:
-            local_ver = extract_script_version(target_comp_file)
-            remote_ver = extract_script_version_from_text(data.decode("utf-8", errors="replace"))
+            local_ver = "" if skip_version_check else extract_script_version(target_comp_file)
+            remote_ver = "" if skip_version_check else extract_script_version_from_text(data.decode("utf-8", errors="replace"))
             should_update = False
             ask_confirm = False
             prompt_msg = f"> '{target_cmd} completion' 내용이 다릅니다. 업데이트하시겠습니까? (y/Enter: 취소): "
 
-            if force_overwrite:
+            if force_overwrite or skip_version_check:
                 should_update = True
             elif local_ver and remote_ver:
                 if is_newer_version(local_ver, remote_ver):
@@ -2295,7 +2909,7 @@ def install_completion(
 
             if should_update:
                 do_update = True
-                if not force_overwrite and (ask_confirm or sys.stdin.isatty()):
+                if not force_overwrite and not skip_version_check and (ask_confirm or sys.stdin.isatty()):
                     do_update = _prompt_yes_no(prompt_msg)
                 if do_update:
                     _atomic_move_file(temp_comp, target_comp_file, use_sudo=use_sudo, mode="644")
@@ -2329,13 +2943,18 @@ def install_manpages(
     scope: str = "local",
     force_overwrite: bool = False,
     quiet: bool = False,
+    local_man_dir: Optional[Path] = None,
+    man_bytes_map: Optional[Dict[str, bytes]] = None,
 ) -> str:
     """도구의 연관 man 페이지 파일들을 시스템 표준 man 경로에 설치합니다."""
-    if resolved_ref.startswith(("https://", "http://")):
-        return ""
-    tool_dir = str(Path(resolved_ref).parent)
-    if not tool_dir or tool_dir == ".":
-        return ""
+    if local_man_dir is None and man_bytes_map is None:
+        if resolved_ref.startswith(("https://", "http://")):
+            return ""
+        tool_dir = str(Path(resolved_ref).parent)
+        if not tool_dir or tool_dir == ".":
+            return ""
+    else:
+        tool_dir = ""
 
     if scope == "local":
         man_base_dir = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share")) / "man"
@@ -2346,28 +2965,43 @@ def install_manpages(
             if bp and (Path(bp) / "share" / "man").is_dir():
                 man_base_dir = Path(bp) / "share" / "man"
 
-    man_rel_list: List[str] = []
-    local_root = ctx.detect_local_repo(abort_on_missing=False)
-    if local_root is not None and (local_root / tool_dir / "man").is_dir():
-        for p in sorted((local_root / tool_dir / "man").rglob("*")):
+    man_entries: List[Tuple[str, Optional[bytes]]] = []
+    if local_man_dir is not None and local_man_dir.is_dir():
+        for p in sorted(local_man_dir.rglob("*")):
             if p.is_file() and re.search(r"\.[1-8]$", p.name):
-                man_rel_list.append(str(p.relative_to(local_root)))
+                try:
+                    man_entries.append((p.name, p.read_bytes()))
+                except OSError:
+                    continue
+    elif man_bytes_map is not None:
+        for mname in sorted(man_bytes_map.keys()):
+            if re.search(r"\.[1-8]$", Path(mname).name):
+                man_entries.append((Path(mname).name, man_bytes_map[mname]))
     else:
-        man_rel_list.append(f"{tool_dir}/man/man1/{target_cmd}.1")
-        if target_cmd == "sshctl":
-            man_rel_list.extend([f"{tool_dir}/man/man5/sshctl.conf.5", f"{tool_dir}/man/man7/sshctl-security.7"])
-        elif target_cmd == "sciectl":
-            man_rel_list.append(f"{tool_dir}/man/man5/sciectl-catalog.5")
+        man_rel_list: List[str] = []
+        local_root = ctx.detect_local_repo(abort_on_missing=False)
+        if local_root is not None and (local_root / tool_dir / "man").is_dir():
+            for p in sorted((local_root / tool_dir / "man").rglob("*")):
+                if p.is_file() and re.search(r"\.[1-8]$", p.name):
+                    man_rel_list.append(str(p.relative_to(local_root)))
+        else:
+            man_rel_list.append(f"{tool_dir}/man/man1/{target_cmd}.1")
+            if target_cmd == "sshctl":
+                man_rel_list.extend([f"{tool_dir}/man/man5/sshctl.conf.5", f"{tool_dir}/man/man7/sshctl-security.7"])
+            elif target_cmd == "sciectl":
+                man_rel_list.append(f"{tool_dir}/man/man5/sciectl-catalog.5")
+        for man_rel in man_rel_list:
+            data, _ = ctx.fetch_bytes(man_rel)
+            if data is not None:
+                man_entries.append((Path(man_rel).name, data))
 
     any_installed = False
     need_sudo_man = False
     recorded: List[str] = []
 
-    for man_rel in man_rel_list:
-        data, _ = ctx.fetch_bytes(man_rel)
+    for man_bname, data in man_entries:
         if data is None:
             continue
-        man_bname = Path(man_rel).name
         man_sec = man_bname.rsplit(".", 1)[-1]
         man_sec_dir = man_base_dir / f"man{man_sec}"
         target_man_file = man_sec_dir / man_bname
@@ -2438,6 +3072,349 @@ def install_manpages(
     return ":".join(recorded)
 
 
+def _install_release_tool(
+    ctx: AppContext,
+    raw_id: str,
+    resolved_ref: str,
+    spec: ReleaseSpec,
+    target_scope: str = "local",
+    force_overwrite: bool = False,
+    auto_yes: bool = False,
+    _visited_deps: Optional[Set[str]] = None,
+) -> None:
+    """외부 저장소 릴리스(<tool>.release) 기반으로 바이너리 및 동반 자원을 설치·업데이트합니다."""
+    func_name = "_install_release_tool"
+    target_cmd = spec.tool_name or Path(resolved_ref).name
+    use_sudo = target_scope == "global"
+    bin_dir = Path("/usr/local/bin") if use_sudo else (Path.home() / ".local" / "bin")
+    dest_bin = bin_dir / target_cmd
+    meta_tool_id = raw_id if raw_id.count("/") == 1 else str(Path(resolved_ref).parent)
+
+    if spec.provider != "github-release":
+        echo_e(f" - [❌] 지원하지 않는 외부 릴리스 PROVIDER입니다: '{spec.provider}' ({resolved_ref}.release)")
+        _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 미지원 PROVIDER ({spec.provider})")
+        return
+    if not spec.repo:
+        echo_e(f" - [❌] '{target_cmd}' 릴리스 매니페스트에 REPO가 지정되지 않았습니다.")
+        _add_notice(f" - [{func_name}] [❌] '{target_cmd}' REPO 누락")
+        return
+
+    # 1) 선행 의존 도구 재귀 설치
+    visited = set(_visited_deps) if _visited_deps is not None else set()
+    visited.add(resolved_ref)
+    for dep in spec.depends:
+        dep_ref = resolve_tool_path(dep)
+        if dep_ref in visited or (dep_ref, target_scope) in ctx.verified_deps:
+            continue
+        echo_i(f" - 선행 의존 도구 확인/설치: '{dep}' -> '{Path(dep_ref).name}'")
+        install_tool(
+            ctx,
+            dep,
+            target_scope=target_scope,
+            force_overwrite=force_overwrite,
+            auto_yes=auto_yes,
+            _visited_deps=visited,
+        )
+        ctx.verified_deps.add((dep_ref, target_scope))
+
+    # 2) 실행 플랫폼/아키텍처 확인
+    os_name, arch_name = _detect_release_platform()
+    if os_name not in ("linux", "darwin") or arch_name not in ("amd64", "arm64"):
+        echo_e(f" - [❌] '{target_cmd}' 외부 릴리스는 현재 플랫폼({os_name}/{arch_name})을 지원하지 않습니다.")
+        _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 미지원 플랫폼 ({os_name}/{arch_name})")
+        return
+
+    # 3) 외부 GitHub Releases 최신 태그 조회 (Rate-Limit 무제한 우회)
+    remote_tag, tag_err = resolve_github_release_tag(ctx, spec)
+    if not remote_tag:
+        echo_e(f" - [❌] '{target_cmd}' 외부 릴리스({spec.repo}) 최신 태그를 조회할 수 없습니다 ({tag_err}).")
+        _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 릴리스 태그 조회 실패 ({tag_err})")
+        return
+
+    echo_i(f" - 외부 저장소 릴리스 확인: {spec.repo} @ {remote_tag} ({os_name}/{arch_name})")
+
+    existing_meta = parse_manifest_file(manifest_tools_dir(target_scope) / f"{target_cmd}.meta")
+    is_legacy_script = _is_legacy_script_install(dest_bin, existing_meta)
+    local_ver = ""
+    if dest_bin.is_file():
+        if is_legacy_script:
+            local_ver = extract_script_version(dest_bin) or existing_meta.get("VERSION", "")
+        else:
+            local_ver = existing_meta.get("VERSION", "")
+            if not local_ver or local_ver == "unknown":
+                local_ver = _extract_release_binary_version(dest_bin, spec)
+
+    # 4) 기존 설치본 상태 판별 (스크립트 → 외부 릴리스는 버전 비교 없이 무조건 전환 설치)
+    if dest_bin.is_file():
+        if is_legacy_script:
+            ver_disp = f"v{local_ver}" if local_ver and not local_ver.startswith(("v", "V")) else (local_ver or "legacy-script")
+            echo_i(
+                f" - 기존 스크립트 설치본({ver_disp}) 감지: 버전 비교 없이 외부 저장소 릴리스({remote_tag})로 전환 설치합니다."
+            )
+        elif not force_overwrite:
+            if local_ver and _normalize_version_str(local_ver) == _normalize_version_str(remote_tag):
+                recorded_sha = existing_meta.get("BIN_SHA256", "").strip().lower()
+                actual_sha = _sha256_file(dest_bin)
+                sha_ok = (not recorded_sha) or (actual_sha == recorded_sha)
+                rec_comp = existing_meta.get("COMPLETION_PATH", "")
+                rec_mans = [p for p in existing_meta.get("MAN_PATHS", "").split(":") if p]
+                comp_ok = (not spec.completion_path) or (bool(rec_comp) and Path(rec_comp).is_file())
+                man_ok = (not rec_mans) or all(Path(mp).is_file() for mp in rec_mans)
+                if sha_ok and comp_ok and man_ok:
+                    echo_w(f" - '{target_cmd}' 외부 릴리스({remote_tag})가 이미 최신 상태입니다. (다운로드 생략)")
+                    if not recorded_sha or existing_meta.get("SOURCE_TYPE") != "release":
+                        manifest_save_tool(
+                            meta_tool_id,
+                            target_cmd,
+                            target_scope,
+                            remote_tag,
+                            str(dest_bin),
+                            rec_comp,
+                            existing_meta.get("MAN_PATHS", ""),
+                            extra_files=existing_meta.get("EXTRA_FILES", ""),
+                            extra_dirs=existing_meta.get("EXTRA_DIRS", ""),
+                            shell_blocks=existing_meta.get("SHELL_BLOCKS", ""),
+                            source_type="release",
+                            source_repo=spec.repo,
+                            bin_sha256=actual_sha,
+                        )
+                    return
+            elif local_ver and is_newer_version(remote_tag, local_ver):
+                echo_w(f" - '{target_cmd}' 로컬 버전({local_ver})이 외부 릴리스({remote_tag})보다 최신이므로 유지합니다.")
+                return
+            elif local_ver and is_newer_version(local_ver, remote_tag):
+                if not auto_yes and sys.stdin.isatty():
+                    if not _prompt_yes_no(f"> '{target_cmd}' 새 외부 릴리스가 있습니다 ({local_ver} -> {remote_tag}). 업데이트하시겠습니까? (y/Enter: 취소): "):
+                        echo_w(f" - '{target_cmd}' 기존 실행 파일을 유지합니다 (업데이트 취소).")
+                        return
+
+    # 5) SHA256SUMS 다운로드 및 파싱
+    checksum_map: Dict[str, str] = {}
+    if spec.checksum_asset:
+        cs_name = _render_release_template(spec.checksum_asset, spec, os_name, arch_name, remote_tag)
+        cs_url = _build_github_release_asset_url(spec.repo, remote_tag, cs_name)
+        cs_bytes, cs_err = ctx.fetch_external_bytes(cs_url, label=f"{spec.repo}/{cs_name}", show_progress=False, timeout=20.0)
+        if cs_bytes is None:
+            echo_e(f" - [❌] '{target_cmd}' 무결성 검증 파일({cs_name}) 다운로드 실패 ({cs_err}). 설치를 중단합니다.")
+            _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 체크섬 파일 다운로드 실패 ({cs_name}: {cs_err})")
+            return
+        checksum_map = _parse_checksum_file(cs_bytes.decode("utf-8", errors="replace"))
+        if not checksum_map:
+            echo_e(f" - [❌] '{target_cmd}' 체크섬 파일({cs_name}) 형식이 올바르지 않아 설치를 중단합니다.")
+            _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 체크섬 파일 파싱 실패 ({cs_name})")
+            return
+
+    # 6) 에셋 다운로드, 무결성 검증 및 임시 추출
+    temp_work_dir = Path(tempfile.mkdtemp(prefix=f"sciectl_rel_{target_cmd}_"))
+    try:
+        bin_bytes: Optional[bytes] = None
+        comp_bytes: Optional[bytes] = None
+        local_man_dir: Optional[Path] = None
+        man_bytes_map: Optional[Dict[str, bytes]] = None
+        hook_bytes: Optional[bytes] = None
+
+        if spec.asset_format == "archive":
+            asset_name = _render_release_template(spec.asset_pattern, spec, os_name, arch_name, remote_tag)
+            asset_url = _build_github_release_asset_url(spec.repo, remote_tag, asset_name)
+            archive_bytes, dl_err = ctx.fetch_external_bytes(
+                asset_url,
+                label=f"{asset_name} ({remote_tag})",
+                show_progress=True,
+                timeout=60.0,
+            )
+            if archive_bytes is None:
+                echo_e(f" - [❌] '{target_cmd}' 릴리스 아카이브({asset_name}) 다운로드 실패 ({dl_err}).")
+                _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 아카이브 다운로드 실패 ({asset_name}: {dl_err})")
+                return
+
+            if checksum_map:
+                ok, digest, cs_msg = _verify_asset_checksum(checksum_map, asset_name, archive_bytes, algo=spec.checksum_algo)
+                if not ok:
+                    echo_e(f" - [❌] '{target_cmd}' 아카이브 무결성 검증 실패: {cs_msg}")
+                    _add_notice(f" - [{func_name}] [❌] '{target_cmd}' SHA-256 검증 실패 ({asset_name})")
+                    return
+                echo_i(f" - [🔐] SHA-256 무결성 검증 통과: {asset_name} ({digest[:16]}...)")
+
+            extract_dir = temp_work_dir / "extracted"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            ok_ext, ext_err = _safe_extract_targz(archive_bytes, extract_dir)
+            if not ok_ext:
+                echo_e(f" - [❌] '{target_cmd}' 아카이브 추출 실패: {ext_err}")
+                _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 아카이브 추출 실패 ({ext_err})")
+                return
+
+            root_dir = _locate_archive_root(extract_dir, spec.binary_path)
+            bin_src = root_dir / spec.binary_path.lstrip("./")
+            if not bin_src.is_file():
+                echo_e(f" - [❌] 아카이브 내부에서 실행 파일('{spec.binary_path}')을 찾을 수 없습니다.")
+                _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 아카이브 내 실행 파일 누락 ({spec.binary_path})")
+                return
+            bin_bytes = bin_src.read_bytes()
+
+            if spec.completion_path:
+                comp_src = root_dir / spec.completion_path.lstrip("./")
+                if comp_src.is_file():
+                    comp_bytes = comp_src.read_bytes()
+
+            if spec.man_dir:
+                cand_man = root_dir / spec.man_dir.lstrip("./")
+                if cand_man.is_dir():
+                    local_man_dir = cand_man
+
+            if spec.post_install_path:
+                hook_src = root_dir / spec.post_install_path.lstrip("./")
+                if hook_src.is_file():
+                    hook_bytes = hook_src.read_bytes()
+
+        elif spec.asset_format == "raw":
+            bin_asset = _render_release_template(spec.binary_asset, spec, os_name, arch_name, remote_tag)
+            bin_url = _build_github_release_asset_url(spec.repo, remote_tag, bin_asset)
+            bin_bytes, dl_err = ctx.fetch_external_bytes(bin_url, label=f"{bin_asset} ({remote_tag})", show_progress=True, timeout=60.0)
+            if bin_bytes is None:
+                echo_e(f" - [❌] '{target_cmd}' 릴리스 바이너리({bin_asset}) 다운로드 실패 ({dl_err}).")
+                _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 바이너리 다운로드 실패 ({bin_asset}: {dl_err})")
+                return
+            if checksum_map:
+                ok, digest, cs_msg = _verify_asset_checksum(checksum_map, bin_asset, bin_bytes, algo=spec.checksum_algo)
+                if not ok:
+                    echo_e(f" - [❌] '{target_cmd}' 바이너리 무결성 검증 실패: {cs_msg}")
+                    _add_notice(f" - [{func_name}] [❌] '{target_cmd}' SHA-256 검증 실패 ({bin_asset})")
+                    return
+                echo_i(f" - [🔐] SHA-256 무결성 검증 통과: {bin_asset} ({digest[:16]}...)")
+
+            if spec.completion_asset:
+                c_name = _render_release_template(spec.completion_asset, spec, os_name, arch_name, remote_tag)
+                c_data, _ = ctx.fetch_external_bytes(_build_github_release_asset_url(spec.repo, remote_tag, c_name), label=c_name, timeout=20.0)
+                if c_data is not None:
+                    if checksum_map and c_name in checksum_map:
+                        ok_c, _, cs_msg_c = _verify_asset_checksum(checksum_map, c_name, c_data, algo=spec.checksum_algo)
+                        if not ok_c:
+                            echo_e(f" - [❌] '{c_name}' 무결성 검증 실패: {cs_msg_c}")
+                            return
+                    comp_bytes = c_data
+
+            if spec.man_assets:
+                man_bytes_map = {}
+                for ma_tpl in spec.man_assets:
+                    m_name = _render_release_template(ma_tpl, spec, os_name, arch_name, remote_tag)
+                    m_data, _ = ctx.fetch_external_bytes(_build_github_release_asset_url(spec.repo, remote_tag, m_name), label=m_name, timeout=20.0)
+                    if m_data is not None:
+                        if checksum_map and m_name in checksum_map:
+                            ok_m, _, cs_msg_m = _verify_asset_checksum(checksum_map, m_name, m_data, algo=spec.checksum_algo)
+                            if not ok_m:
+                                echo_e(f" - [❌] '{m_name}' 무결성 검증 실패: {cs_msg_m}")
+                                return
+                        man_bytes_map[m_name] = m_data
+
+            if spec.post_install_asset:
+                h_name = _render_release_template(spec.post_install_asset, spec, os_name, arch_name, remote_tag)
+                h_data, _ = ctx.fetch_external_bytes(_build_github_release_asset_url(spec.repo, remote_tag, h_name), label=h_name, timeout=20.0)
+                if h_data is not None:
+                    if checksum_map and h_name in checksum_map:
+                        ok_h, _, cs_msg_h = _verify_asset_checksum(checksum_map, h_name, h_data, algo=spec.checksum_algo)
+                        if not ok_h:
+                            echo_e(f" - [❌] '{h_name}' 무결성 검증 실패: {cs_msg_h}")
+                            return
+                    hook_bytes = h_data
+        else:
+            echo_e(f" - [❌] 지원하지 않는 ASSET_FORMAT입니다: '{spec.asset_format}'")
+            return
+
+        assert bin_bytes is not None
+        if use_sudo:
+            run_cmd(["sudo", "mkdir", "-p", str(bin_dir)])
+        else:
+            bin_dir.mkdir(parents=True, exist_ok=True)
+
+        # 7) 바이너리 원자적 배치 (0755)
+        with tempfile.NamedTemporaryFile("wb", prefix=f"{target_cmd}.", delete=False) as tf:
+            tf.write(bin_bytes)
+            temp_bin = Path(tf.name)
+
+        was_installed = dest_bin.is_file()
+        if not _atomic_move_file(temp_bin, dest_bin, use_sudo=use_sudo, mode="755"):
+            temp_bin.unlink(missing_ok=True)
+            echo_e(f" - [❌] '{target_cmd}' 실행 파일 배치에 실패했습니다: {dest_bin}")
+            _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 바이너리 배치 실패 ({dest_bin})")
+            return
+
+        if is_legacy_script:
+            echo_i(f" - '{target_cmd}' 외부 저장소 릴리스({remote_tag})로 전환 설치했습니다. ({dest_bin})")
+        elif was_installed:
+            if local_ver and local_ver != remote_tag:
+                echo_i(f" - '{target_cmd}' 실행 파일이 업데이트되었습니다 ({local_ver} -> {remote_tag}). ({dest_bin})")
+            else:
+                echo_i(f" - '{target_cmd}' 실행 파일이 업데이트되었습니다 ({remote_tag}). ({dest_bin})")
+        else:
+            echo_i(f" - '{target_cmd}' 실행 파일을 설치했습니다 ({remote_tag}). ({dest_bin})")
+
+        # 8) 동반 자원 설치 (.completion은 외부 저장소에 SCRIPT_FILE_VERSION 미포함이므로 버전 비교 우회)
+        comp_path = ""
+        if comp_bytes is not None:
+            comp_path = install_completion(
+                ctx,
+                f"{resolved_ref}.completion",
+                target_cmd,
+                scope=target_scope,
+                force_overwrite=True,
+                comp_bytes=comp_bytes,
+                skip_version_check=True,
+            )
+
+        man_paths = ""
+        if local_man_dir is not None or man_bytes_map is not None:
+            man_paths = install_manpages(
+                ctx,
+                resolved_ref,
+                target_cmd,
+                scope=target_scope,
+                force_overwrite=True,
+                local_man_dir=local_man_dir,
+                man_bytes_map=man_bytes_map,
+            )
+
+        extra_files = existing_meta.get("EXTRA_FILES", "")
+        extra_dirs = existing_meta.get("EXTRA_DIRS", "")
+        shell_blocks = existing_meta.get("SHELL_BLOCKS", "")
+        if hook_bytes is not None:
+            hook_files, hook_dirs, hook_blocks = run_tool_post_install(
+                ctx,
+                resolved_ref,
+                target_cmd,
+                target_scope=target_scope,
+                dest_bin=dest_bin,
+                auto_yes=auto_yes,
+                hook_bytes=hook_bytes,
+                hook_label=f"{spec.repo}@{remote_tag}/{spec.post_install_path or spec.post_install_asset}",
+            )
+            extra_files = _merge_tracked_items(":", extra_files, hook_files)
+            extra_dirs = _merge_tracked_items(":", extra_dirs, hook_dirs)
+            shell_blocks = _merge_tracked_items(";", shell_blocks, hook_blocks)
+
+        if not target_cmd.endswith(".sh"):
+            _remove_legacy_sh_tool(f"{target_cmd}.sh", bin_dir)
+
+        # 9) 매니페스트 기록 (SOURCE_TYPE=release, SOURCE_REPO, VERSION=v#.#.#, BIN_SHA256)
+        if dest_bin.is_file():
+            manifest_save_tool(
+                meta_tool_id,
+                target_cmd,
+                target_scope,
+                remote_tag,
+                str(dest_bin),
+                comp_path,
+                man_paths,
+                extra_files=extra_files,
+                extra_dirs=extra_dirs,
+                shell_blocks=shell_blocks,
+                source_type="release",
+                source_repo=spec.repo,
+                bin_sha256=_sha256_bytes(bin_bytes),
+            )
+    finally:
+        shutil.rmtree(temp_work_dir, ignore_errors=True)
+
+
 def install_tool(
     ctx: AppContext,
     raw_id: str,
@@ -2446,7 +3423,7 @@ def install_tool(
     auto_yes: bool = False,
     _visited_deps: Optional[Set[str]] = None,
 ) -> None:
-    """단일 커스텀 도구 및 연관 .completion, man 페이지 파일을 설치합니다."""
+    """단일 커스텀 도구(스크립트 또는 외부 릴리스 .release) 및 연관 .completion, man 페이지 파일을 설치합니다."""
     func_name = "_install_tool"
     resolved_ref = resolve_tool_path(raw_id)
     target_cmd = Path(resolved_ref).name
@@ -2457,12 +3434,64 @@ def install_tool(
 
     use_sudo = target_scope == "global"
     bin_dir = Path("/usr/local/bin") if use_sudo else (Path.home() / ".local" / "bin")
+    existing_meta = parse_manifest_file(manifest_tools_dir(target_scope) / f"{target_cmd}.meta")
 
-    data, _ = ctx.fetch_bytes(resolved_ref, show_progress=True)
+    # 1) 로컬 저장소 또는 기존 release 매니페스트 기준으로 .release 우선 판별 (불필요한 404 방지)
+    local_root = ctx.detect_local_repo(abort_on_missing=False)
+    if local_root is not None and not resolved_ref.startswith(("https://", "http://")):
+        if not (local_root / resolved_ref).is_file() and (local_root / f"{resolved_ref}.release").is_file():
+            rel_spec = fetch_release_spec(ctx, resolved_ref)
+            if rel_spec is not None:
+                _install_release_tool(
+                    ctx,
+                    raw_id,
+                    resolved_ref,
+                    rel_spec,
+                    target_scope=target_scope,
+                    force_overwrite=force_overwrite,
+                    auto_yes=auto_yes,
+                    _visited_deps=_visited_deps,
+                )
+                return
+    elif existing_meta.get("SOURCE_TYPE") == "release" and not resolved_ref.startswith(("https://", "http://")):
+        rel_spec = fetch_release_spec(ctx, resolved_ref)
+        if rel_spec is not None:
+            _install_release_tool(
+                ctx,
+                raw_id,
+                resolved_ref,
+                rel_spec,
+                target_scope=target_scope,
+                force_overwrite=force_overwrite,
+                auto_yes=auto_yes,
+                _visited_deps=_visited_deps,
+            )
+            return
+
+    data, _ = ctx.fetch_bytes(resolved_ref, show_progress=False, max_retries=1)
     if data is None:
+        # <tool> 본체가 없으면 <tool>.release 매니페스트 확인 후 외부 릴리스 파이프라인으로 분기
+        rel_spec = fetch_release_spec(ctx, resolved_ref)
+        if rel_spec is not None:
+            _install_release_tool(
+                ctx,
+                raw_id,
+                resolved_ref,
+                rel_spec,
+                target_scope=target_scope,
+                force_overwrite=force_overwrite,
+                auto_yes=auto_yes,
+                _visited_deps=_visited_deps,
+            )
+            return
         echo_e(f" - [❌] '{target_cmd}' 도구 파일을 가져올 수 없어 설치를 생략합니다. ({resolved_ref})")
         _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 다운로드 실패 ({resolved_ref})")
         return
+
+    if local_root is not None:
+        print(f" - [⬇️ ] 로컬 복사 완료: {resolved_ref} ({len(data)} bytes)")
+    else:
+        echo_i(f" - [⬇️ ] 다운로드 완료: {resolved_ref} ({len(data)} bytes)")
 
     visited = set(_visited_deps) if _visited_deps is not None else set()
     visited.add(resolved_ref)
@@ -2563,7 +3592,6 @@ def install_tool(
     extra_dirs = ""
     shell_blocks = ""
 
-    existing_meta = parse_manifest_file(manifest_tools_dir(target_scope) / f"{target_cmd}.meta")
     if sync_companions:
         comp_force = force_overwrite or auto_yes
         comp_path = install_completion(ctx, f"{resolved_ref}.completion", target_cmd, scope=target_scope, force_overwrite=comp_force)
@@ -2604,6 +3632,7 @@ def install_tool(
             extra_files=extra_files,
             extra_dirs=extra_dirs,
             shell_blocks=shell_blocks,
+            source_type="script",
         )
 
 
@@ -2614,10 +3643,15 @@ def run_tool_post_install(
     target_scope: str,
     dest_bin: Path,
     auto_yes: bool = False,
+    hook_bytes: Optional[bytes] = None,
+    hook_label: str = "",
 ) -> Tuple[str, str, str]:
     """도구 동반 후처리 훅(<tool>.post-install)이 존재하면 실행하고 추적된 산출물을 반환합니다."""
-    hook_ref = f"{resolved_ref}.post-install"
-    data, _ = ctx.fetch_bytes(hook_ref)
+    hook_ref = hook_label or f"{resolved_ref}.post-install"
+    if hook_bytes is not None:
+        data: Optional[bytes] = hook_bytes
+    else:
+        data, _ = ctx.fetch_bytes(hook_ref)
     if data is None or not data.strip():
         return "", "", ""
 
@@ -2742,6 +3776,9 @@ sciectl_track_shell_block() {
   local block_id="${2:-}"
   [[ -n "$target_file" && -n "$block_id" && -n "${SCIECTL_TRACK_FILE:-}" ]] || return 0
   echo "SHELL_BLOCK|${target_file}|${block_id}" >> "$SCIECTL_TRACK_FILE"
+}
+sciectl_track_block() {
+  sciectl_track_shell_block "$@"
 }
 sciectl_apply_shell_block() {
   local block_id="${1:-}"
@@ -2954,7 +3991,41 @@ def check_records_update_status(
         try:
             if rec.rec_type == "tool":
                 resolved_ref = resolve_tool_path(rec.rec_id)
-                data, err = ctx.fetch_bytes(resolved_ref)
+                local_root = ctx.detect_local_repo(abort_on_missing=False)
+                rel_spec: Optional[ReleaseSpec] = None
+                data: Optional[bytes] = None
+                err = ""
+
+                if rec.source_type == "release":
+                    rel_spec = fetch_release_spec(ctx, resolved_ref)
+                elif local_root is not None and not resolved_ref.startswith(("https://", "http://")):
+                    if (local_root / resolved_ref).is_file():
+                        data, err = ctx.fetch_bytes(resolved_ref)
+                    elif (local_root / f"{resolved_ref}.release").is_file():
+                        rel_spec = fetch_release_spec(ctx, resolved_ref)
+                    else:
+                        err = "Local Not Found"
+                else:
+                    data, err = ctx.fetch_bytes(resolved_ref, max_retries=1)
+                    if data is None:
+                        rel_spec = fetch_release_spec(ctx, resolved_ref)
+
+                if rel_spec is not None:
+                    remote_tag, tag_err = resolve_github_release_tag(ctx, rel_spec)
+                    if not remote_tag:
+                        return rec.meta_file, UpdateCheckResult(status="unknown", fail_reason=tag_err or "Release Tag Error")
+                    existing_meta = parse_manifest_file(Path(rec.meta_file))
+                    if _is_legacy_script_install(Path(rec.primary_path), existing_meta) or rec.source_type != "release":
+                        return rec.meta_file, UpdateCheckResult(status="updatable", remote_ver=remote_tag)
+                    local_ver = "" if rec.version == "unknown" else rec.version
+                    if not local_ver:
+                        local_ver = _extract_release_binary_version(Path(rec.primary_path), rel_spec)
+                    if not local_ver or is_newer_version(local_ver, remote_tag):
+                        status = "updatable"
+                    else:
+                        status = "up-to-date"
+                    return rec.meta_file, UpdateCheckResult(status=status, remote_ver=remote_tag)
+
                 if data is None:
                     return rec.meta_file, UpdateCheckResult(status="unknown", fail_reason=err or "Fetch Error")
                 local_ver = "" if rec.version == "unknown" else rec.version
@@ -3188,12 +4259,24 @@ def cmd_list(ctx: AppContext, args: Sequence[str]) -> None:
     local_root = ctx.detect_local_repo(abort_on_missing=False)
     if list_type in ("tools", "tool", "all"):
         echo_i("🛠️  [커스텀 CLI 도구(Tools) 목록]")
+        known_tools = manifest_collect_known_tools(ctx)
         if local_root is not None:
-            for tid in manifest_collect_known_tools(ctx):
+            for tid in known_tools:
                 cat_name, tool_name = tid.split("/", 1)
                 t_dir = local_root / cat_name / tool_name
-                exec_name = tool_name if (t_dir / tool_name).is_file() else f"{tool_name}.sh"
-                print(f"  - {tid:<32s} ({cat_name}/{tool_name}/{exec_name})")
+                if (t_dir / tool_name).is_file():
+                    disp_path = f"{cat_name}/{tool_name}/{tool_name}"
+                elif (t_dir / f"{tool_name}.sh").is_file():
+                    disp_path = f"{cat_name}/{tool_name}/{tool_name}.sh"
+                elif (t_dir / f"{tool_name}.release").is_file():
+                    disp_path = f"{cat_name}/{tool_name}/{tool_name}.release [external]"
+                else:
+                    disp_path = f"{cat_name}/{tool_name}/{tool_name}"
+                print(f"  - {tid:<32s} ({disp_path})")
+        elif known_tools:
+            for tid in known_tools:
+                cat_name, tool_name = tid.split("/", 1)
+                print(f"  - {tid:<32s} ({cat_name}/{tool_name}/{tool_name})")
         else:
             for tid, path_str in (
                 ("utils/scriptctl", "utils/scriptctl/scriptctl"),
@@ -3291,35 +4374,76 @@ def _extract_readme_summary(ctx: AppContext, readme_rel: str) -> str:
     return " ".join(parts) if parts else "설명이 제공되지 않습니다."
 
 
+def _resolve_tool_canonical_id(ctx: AppContext, item: str) -> str:
+    if "/" in item:
+        return item
+    if item == "sciectl":
+        return "env/sciectl"
+    local_root = ctx.detect_local_repo(abort_on_missing=False)
+    if local_root is not None:
+        for c_dir in sorted(local_root.iterdir()):
+            if c_dir.is_dir() and (c_dir / item).is_dir():
+                return f"{c_dir.name}/{item}"
+    for tid in manifest_collect_known_tools(ctx):
+        if Path(tid).name == item:
+            return tid
+    return item
+
+
+def _resolve_tool_docs_url(ctx: AppContext, item: str) -> str:
+    canon_id = _resolve_tool_canonical_id(ctx, item)
+    rel_spec = fetch_release_spec(ctx, canon_id)
+    if rel_spec is not None and (rel_spec.docs_url or rel_spec.homepage):
+        return rel_spec.docs_url or rel_spec.homepage
+    return f"{REPO_WEB_BASE_URL}/{_resolve_component_readme_rel(ctx, 'tool', canon_id)}"
+
+
 def _print_component_info(ctx: AppContext, comp_type: str, item: str) -> None:
+    rel_spec: Optional[ReleaseSpec] = None
     if comp_type == "tool":
         emoji = "🚀"
-        disp_name = Path(item).name
+        canon_item = _resolve_tool_canonical_id(ctx, item)
+        disp_name = Path(canon_item).name
+        rel_spec = fetch_release_spec(ctx, canon_item)
     elif comp_type == "installer":
         emoji = "🚀"
+        canon_item = item
         disp_name = Path(resolve_installer_path(ctx, item)).parent.name
     elif comp_type == "command":
         emoji = "⚡"
+        canon_item = item
         disp_name = Path(resolve_command_path(ctx, item)).parent.name
     elif comp_type == "ssh-key":
         emoji = "🔑"
+        canon_item = item
         disp_name = item[:-4] if item.endswith(".pub") else item
     else:
         return
 
-    readme_rel = _resolve_component_readme_rel(ctx, comp_type, item)
-    readme_url = f"{REPO_WEB_BASE_URL}/{readme_rel}"
-    summary = _extract_readme_summary(ctx, readme_rel)
-    print(f"- [{emoji} {disp_name}]")
-    print(f"  - 설명 : {summary}")
-    print(f"  - 문서 : {readme_url}")
+    if rel_spec is not None:
+        summary = rel_spec.description or rel_spec.title or "설명이 제공되지 않습니다."
+        readme_url = rel_spec.docs_url or rel_spec.homepage or f"{GITHUB_WEB_BASE_URL}/{rel_spec.repo}"
+        print(f"- [{emoji} {disp_name}] (외부 릴리스: {rel_spec.repo})")
+        print(f"  - 설명 : {summary}")
+        print(f"  - 문서 : {readme_url}")
+        if rel_spec.repo:
+            print(f"  - 배포 : {GITHUB_WEB_BASE_URL}/{rel_spec.repo}/releases")
+    else:
+        readme_rel = _resolve_component_readme_rel(ctx, comp_type, canon_item)
+        readme_url = f"{REPO_WEB_BASE_URL}/{readme_rel}"
+        summary = _extract_readme_summary(ctx, readme_rel)
+        print(f"- [{emoji} {disp_name}]")
+        print(f"  - 설명 : {summary}")
+        print(f"  - 문서 : {readme_url}")
 
     if comp_type in ("tool", "ssh-key"):
         matches: List[str] = []
         for rec in manifest_list_installed(ctx, "all"):
             if comp_type == "tool" and rec.rec_type == "tool":
-                if rec.rec_id == item or rec.name == disp_name:
-                    matches.append(f"{rec.scope}, v{rec.version or 'unknown'}, {rec.primary_path}")
+                if rec.rec_id in (item, canon_item) or rec.name == disp_name:
+                    ver_raw = rec.version or "unknown"
+                    ver_disp = ver_raw if ver_raw.startswith(("v", "V")) else f"v{ver_raw}"
+                    matches.append(f"{rec.scope}, {ver_disp}, {rec.primary_path}")
             elif comp_type == "ssh-key" and rec.rec_type == "ssh-key":
                 if rec.rec_id == disp_name:
                     matches.append(f"{rec.scope}, {rec.primary_path}")
@@ -3376,7 +4500,7 @@ def cmd_info(ctx: AppContext, args: Sequence[str]) -> None:
             print("      - 없음")
         else:
             for t in plan.tools:
-                print(f"      - {t:<32s} (-> {REPO_WEB_BASE_URL}/{_resolve_component_readme_rel(ctx, 'tool', t)})")
+                print(f"      - {t:<32s} (-> {_resolve_tool_docs_url(ctx, t)})")
         print(f" ⚡ [사후 구성 명령어 ({len(plan.commands)})]      :")
         if not plan.commands:
             print("      - 없음")
@@ -4272,7 +5396,7 @@ def cmd_refresh(ctx: AppContext, args: Sequence[str]) -> None:
                 cat_n, tool_n, fn = parts
                 if cat_n.startswith(".") or (cat_n == "env" and tool_n in ("installers", "commands", "keys", "catalogs")):
                     continue
-                if fn == tool_n or fn == f"{tool_n}.sh":
+                if fn == tool_n or fn == f"{tool_n}.sh" or fn == f"{tool_n}.release":
                     c_tools.add(f"{cat_n}/{tool_n}")
             elif len(parts) == 4 and parts[0] == "env":
                 sub, nm, fn = parts[1], parts[2], parts[3]
@@ -4305,7 +5429,7 @@ def cmd_refresh(ctx: AppContext, args: Sequence[str]) -> None:
                     cat_n, tool_n, fn = parts
                     if cat_n.startswith(".") or (cat_n == "env" and tool_n in ("installers", "commands", "keys", "catalogs")):
                         continue
-                    if fn == tool_n or fn == f"{tool_n}.sh":
+                    if fn == tool_n or fn == f"{tool_n}.sh" or fn == f"{tool_n}.release":
                         c_tools.add(f"{cat_n}/{tool_n}")
                 elif len(parts) == 4 and parts[0] == "env":
                     sub, nm, fn = parts[1], parts[2], parts[3]
@@ -4403,6 +5527,12 @@ def rebuild_local_bash_completion(ctx: AppContext, dry_run: bool = False) -> int
                         rec.primary_path,
                         str(target_local_comp),
                         fields.get("MAN_PATHS", ""),
+                        extra_files=fields.get("EXTRA_FILES", ""),
+                        extra_dirs=fields.get("EXTRA_DIRS", ""),
+                        shell_blocks=fields.get("SHELL_BLOCKS", ""),
+                        source_type=fields.get("SOURCE_TYPE", ""),
+                        source_repo=fields.get("SOURCE_REPO", ""),
+                        bin_sha256=fields.get("BIN_SHA256", ""),
                     )
                     echo_i(f" - '{cmd_name}' 매니페스트 COMPLETION_PATH를 보정했습니다: {target_local_comp}")
                 changed_cnt += 1
@@ -4469,6 +5599,12 @@ def rebuild_local_bash_completion(ctx: AppContext, dry_run: bool = False) -> int
             rec.primary_path,
             str(target_local_comp),
             fields.get("MAN_PATHS", ""),
+            extra_files=fields.get("EXTRA_FILES", ""),
+            extra_dirs=fields.get("EXTRA_DIRS", ""),
+            shell_blocks=fields.get("SHELL_BLOCKS", ""),
+            source_type=fields.get("SOURCE_TYPE", ""),
+            source_repo=fields.get("SOURCE_REPO", ""),
+            bin_sha256=fields.get("BIN_SHA256", ""),
         )
         changed_cnt += 1
 
@@ -4491,6 +5627,9 @@ def rebuild_bash_completion_version(ctx: AppContext, dry_run: bool = False) -> i
     candidates: List[Tuple[InstalledRecord, Dict[str, str], str, str, str]] = []
     for rec in records:
         fields = parse_manifest_file(Path(rec.meta_file))
+        if (fields.get("SOURCE_TYPE") or rec.source_type) == "release":
+            # 외부 저장소 릴리스 도구는 .completion에 SCRIPT_FILE_VERSION을 사용하지 않으므로 제외
+            continue
         cmd_name = rec.name
         comp_path = fields.get("COMPLETION_PATH", "")
         if not comp_path or not Path(comp_path).is_file():
@@ -4555,6 +5694,12 @@ def rebuild_bash_completion_version(ctx: AppContext, dry_run: bool = False) -> i
                 rec.primary_path,
                 new_comp_path,
                 fields.get("MAN_PATHS", ""),
+                extra_files=fields.get("EXTRA_FILES", ""),
+                extra_dirs=fields.get("EXTRA_DIRS", ""),
+                shell_blocks=fields.get("SHELL_BLOCKS", ""),
+                source_type=fields.get("SOURCE_TYPE", ""),
+                source_repo=fields.get("SOURCE_REPO", ""),
+                bin_sha256=fields.get("BIN_SHA256", ""),
             )
             changed_cnt += 1
 
@@ -4637,6 +5782,12 @@ def rebuild_local_bin_dir(ctx: AppContext, dry_run: bool = False) -> int:
             str(dest_bin),
             fields.get("COMPLETION_PATH", ""),
             fields.get("MAN_PATHS", ""),
+            extra_files=fields.get("EXTRA_FILES", ""),
+            extra_dirs=fields.get("EXTRA_DIRS", ""),
+            shell_blocks=fields.get("SHELL_BLOCKS", ""),
+            source_type=fields.get("SOURCE_TYPE", ""),
+            source_repo=fields.get("SOURCE_REPO", ""),
+            bin_sha256=fields.get("BIN_SHA256", ""),
         )
         changed_cnt += 1
 

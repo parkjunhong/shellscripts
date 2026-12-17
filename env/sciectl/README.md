@@ -28,6 +28,88 @@
   - (기존 Bash 버전 `sciectl`에서 Python 3 버전으로 최초 전환 시에는 `sciectl install --tool env/sciectl --no-update` 실행으로 교체할 수 있습니다.)
   - 로컬 Git 개발 작업 트리 내부 실행 시 소스 코드 유실 방지를 위해 자동 비활성화되며, `--no-update` 옵션 및 `SCIECTL_AUTO_UPDATE=false` 환경변수로 세밀하게 제어할 수 있습니다.
   - 본체 스크립트 교체 시 자동완성(`.completion`) 파일도 함께 동반 현행화됩니다.
+- **외부 저장소 릴리스(`.release`) 도구 통합 관리**:
+  - Go/Rust 등 컴파일 언어로 고도화되어 외부 GitHub 저장소로 이관된 도구도 기존 `<category>/<tool>` 식별자 그대로 설치·조회·업데이트·제거할 수 있습니다.
+  - 호스트 OS·CPU 아키텍처에 맞는 단일 번들(`.tar.gz`)만 선택 다운로드하고 `SHA256SUMS` 무결성 검증 및 안전 추출을 거쳐 바이너리·`.completion`·`man/`·`.post-install`을 일괄 설치합니다.
+
+---
+
+## 🌐 외부 저장소 릴리스(`.release`) 도구 연동 아키텍처
+
+`sciectl`은 `<category>/<tool>` 경로에 실행 본체(`<tool>`) 파일이 없고 **`<tool>.release`** 매니페스트 파일이 존재하면 자동으로 외부 릴리스 파이프라인으로 분기합니다. 카탈로그(`*.catalog`)의 `TOOLS=` 식별자는 기존과 100% 동일하게 유지됩니다.
+
+### 1. 외부 저장소 GitHub Releases 표준 규격
+- **배포 에셋 명명 규칙**: `<tool>-<platform>-<architecture>.tar.gz` + `SHA256SUMS`
+  - 지원 플랫폼/아키텍처: `linux`/`darwin` × `amd64`/`arm64` (실행 호스트 환경을 자동 감지하여 해당 플랫폼 번들 1개만 선택 다운로드)
+- **아카이브 내부 Canonical 구조**:
+  ```text
+  ./
+  ├── <tool>                  # 실행 바이너리 (0755)
+  ├── <tool>.completion       # Bash 자동완성 스크립트 (SCRIPT_FILE_VERSION 표기 불필요)
+  ├── <tool>.post-install     # sciectl 후처리 훅 (선택)
+  └── man/
+      ├── man1/<tool>.1
+      └── man5/<tool>.conf.5  # man1~man8 섹션 자동 재귀 설치
+  ```
+
+### 2. `<tool>.release` 매니페스트 스키마 (`KEY=VALUE`)
+```ini
+# [1] 도구 메타 정보 (README.md 대체 — sciectl info / list 출력용)
+TOOL_NAME=dockmon
+TITLE=Docker 컨테이너·이미지·브릿지 네트워크 실시간 TUI 모니터링·제어 도구 (Go)
+DESCRIPTION=...
+HOMEPAGE=https://github.com/parkjunhong/dockmon
+DOCS_URL=https://github.com/parkjunhong/dockmon#readme
+DEPENDS=
+
+# [2] 외부 릴리스 소스 정의
+PROVIDER=github-release
+REPO=parkjunhong/dockmon
+RELEASE_TAG=latest
+INCLUDE_PRERELEASE=false
+
+# [3] 배포 에셋 및 무결성 검증 ({tool}, {os}, {arch}, {tag}, {version} 치환 지원)
+ASSET_FORMAT=archive                # archive (권장) 또는 raw
+ARCHIVE_TYPE=tar.gz
+ASSET_PATTERN={tool}-{os}-{arch}.tar.gz
+CHECKSUM_ASSET=SHA256SUMS
+CHECKSUM_ALGO=sha256
+
+# [4] 아카이브 내부 리소스 매핑
+BINARY_PATH=dockmon
+COMPLETION_PATH=dockmon.completion
+MAN_DIR=man
+POST_INSTALL_PATH=dockmon.post-install
+
+# [5] 설치된 바이너리 버전 확인 (레거시 매니페스트 복구용)
+VERSION_CMD={bin} --version
+VERSION_REGEX=v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)
+```
+
+### 3. 핵심 기술 구현 메커니즘
+
+1. **GitHub API Rate-Limit(시간당 60회) 무제한 우회 및 중복 요청 차단**
+   - `RELEASE_TAG=latest` 조회 시 1순위로 `HEAD https://github.com/<REPO>/releases/latest` (리다이렉트 미추적) 요청의 `Location` 헤더(`.../releases/tag/v#.#.#`)를 파싱하여 **GitHub REST API Rate-Limit 없이** 최신 태그를 즉시 획득합니다.
+   - `INCLUDE_PRERELEASE=true`이거나 웹 리다이렉트 실패 시에만 GitHub REST API(`/repos/<REPO>/releases/latest`)로 폴백하며, `GITHUB_TOKEN` 또는 `GH_TOKEN` 환경변수가 설정된 경우 `Authorization: Bearer` 헤더를 자동 첨부합니다(도메인 변경 리다이렉트 시 인증 헤더 자동 제거).
+   - 실행 세션 단위의 스레드-세이프 메모리 캐시로 동일 릴리스 매니페스트·태그의 중복 조회를 차단하며, 외부 바이너리 다운로드 시에는 `?v=` 캐시버스팅 쿼리를 배제하고 60초 타임아웃·최대 3회 재시도·TTY `StepSpinner` 진행 시각화를 적용합니다.
+
+2. **버전 체계 전환 정책 (`SCRIPT_FILE_VERSION` → `v#.#.#` 무조건 마이그레이션)**
+   - 기존 Bash/Python 스크립트 방식으로 설치된 도구(`SOURCE_TYPE != release`, `SCRIPT_FILE_VERSION` 보유 또는 `#!` 텍스트 스크립트)가 존재하는 상태에서 외부 릴리스 도구를 설치·업데이트할 때는 날짜형 버전(`2026.12.15.3`)과 SemVer(`v2.0.3`) 간 숫자 역전(`2026 > 2`)을 방지하기 위해 **버전 비교를 수행하지 않고 무조건 외부 저장소 릴리스(`v#.#.#`)로 전환 설치**합니다.
+   - 이미 외부 릴리스(`SOURCE_TYPE=release`)로 설치된 이후에는 SemVer 비교(`v` 접두사 정규화, 정식 릴리스 > `-rc.1` 프리릴리스)를 적용합니다.
+   - **잦은 재설치·업데이트 시 트래픽 최적화(멱등성)**: 이미 동일 태그가 설치되어 있고 현재 바이너리의 SHA-256이 매니페스트(`BIN_SHA256`)와 일치하며 동반 파일(`.completion`, `man`)이 모두 정상 존재하는 경우(`--force` 미지정 시), 대용량 `.tar.gz` 다운로드 자체를 생략하고 즉시 최신 상태로 판정합니다.
+
+3. **보안 무결성 검증 (`SHA256SUMS`) 및 안전 `tar.gz` 추출 (Zip Slip 방어)**
+   - 모든 배포 에셋은 `SHA256SUMS` 기대 해시와 실제 SHA-256을 대조하며, 해시 누락 또는 불일치 시 즉시 설치를 중단합니다.
+   - `tar.gz` 추출 시 절대 경로(`/`), 상위 경로 탐색(`..`, Zip Slip), 심볼릭 링크·하드 링크·특수 디바이스 노드를 원천 차단하고, `./` 접두사 및 단일 최상위 디렉토리 레이아웃을 안전하게 정규화한 뒤 일반 파일·디렉토리만 임시 작업 디렉토리에 추출합니다.
+
+4. **동반 자원 동기화 및 후처리 훅 역추적 규격**
+   - 외부 저장소의 `.completion` 파일에는 `SCRIPT_FILE_VERSION` 표기를 두지 않으므로, 외부 릴리스 본체 설치/전환/업데이트 시 동반 `.completion` 및 `man/` 파일은 버전 비교를 우회하여 본체와 원자적으로 함께 동기화됩니다.
+   - 후처리 훅(`<tool>.post-install`)은 `BASH_ENV`를 통해 `sciectl_track_file`, `sciectl_track_dir`, `sciectl_track_shell_block`(호환 별칭 `sciectl_track_block`), `sciectl_apply_shell_block` 함수를 제공받으며, 등록된 산출물과 설정 블록은 `sciectl remove` 실행 시 자동으로 역추적·정리됩니다.
+
+5. **전체 서브커맨드 통합 및 환경변수 오버라이드**
+   - **매니페스트(`*.meta`)**: `SOURCE_TYPE=release`, `SOURCE_REPO`, `VERSION=v#.#.#`, `BIN_SHA256` 필드를 기록하여 `list --installed`, `update`, `remove`, `--rebuild` 전 구간에서 일관되게 추적합니다.
+   - **서브커맨드 연동**: `list --type tools` 및 `refresh`·`sciectl.completion`은 `<tool>.release`를 정식 Canonical 도구로 인식하며, `info`는 `README.md`가 없어도 `<tool>.release`의 `DESCRIPTION`·`DOCS_URL`·`REPO` 릴리스 주소를 출력합니다. `--rebuild`의 completion 버전 보정 단계에서는 `SOURCE_TYPE=release` 도구를 자동 제외하고 확장 메타 필드를 보존합니다.
+   - **지원 환경변수**: `SCIECTL_GITHUB_WEB_URL`, `SCIECTL_GITHUB_API_URL`, `SCIECTL_FORCE_OS`, `SCIECTL_FORCE_ARCH`, `GITHUB_TOKEN` / `GH_TOKEN`.
 
 ---
 
