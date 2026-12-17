@@ -1,4 +1,4 @@
-.TH SSHCTL 1 "2026-12-17" "sshctl 2026.12.17.1" "User Commands"
+.TH SSHCTL 1 "2026-12-17" "sshctl 2026.12.17.2" "User Commands"
 .SH NAME
 sshctl \- manage SSH connections via encrypted JSON configuration (Pure Python 3)
 
@@ -57,7 +57,7 @@ JSON 기반 설정 파일(\fIconfiguration.conf\fR)에 다중 서버의 SSH 연�
 .BR \-\-tui
 인터랙티브 \fBcurses\fR TUI 선택기를 명시적으로 활성화한다.
 접속·수정·삭제·그룹이동·비밀번호 일괄변경에서는 기본값이 TUI이며, \fB\-\-list\-all \-\-tui\fR 조합 시 읽기 전용 탐색 모드로 동작한다.
-방향키(\fB↑/↓\fR), 가로 스크롤(\fB←/→\fR), 숫자 즉시 점프(\fB0-9\fR), 실시간 검색(\fB/\fR), 그룹 순환(\fBTab\fR), 다중 선택(\fBSpace\fR/\fBa\fR)을 지원하며, Name 및 Host 컬럼이 잘리지 않도록 우선 배분한다.
+방향키(\fB↑/↓\fR), 가로 스크롤(\fB←/→\fR), 신규 추가(\fBA/a\fR), 기존 수정(\fBM/m\fR), 기존 삭제(\fBD/d\fR), 숫자 즉시 점프(\fB0-9\fR), 실시간 검색(\fB/\fR), 그룹 순환(\fBTab\fR), 다중 선택(\fBSpace\fR/\fBa\fR)을 지원하며, Name 및 Host 컬럼이 잘리지 않도록 우선 배분한다.
 
 .TP
 .BR \-\-no\-color
