@@ -1,4 +1,4 @@
-.TH SSHCTL-SECURITY 7 "2026-12-17" "sshctl 2026.12.17.3" "Security Architecture"
+.TH SSHCTL-SECURITY 7 "2026-12-17" "sshctl 2026.12.17.4" "Security Architecture"
 .SH NAME
 sshctl-security \- security design and policies for sshctl
 
@@ -8,7 +8,7 @@ sshctl-security \- security design and policies for sshctl
 .BR sshctl (1)
 및
 .BR sshctl.conf (5)
-에서 사용하는 보안 아키텍처, 암복호화 메커니즘, masterkey 무결성 검증 및 CLI 출력 마스킹 정책을 기술한 문서이다.
+에서 사용하는 보안 아키텍처, 암복호화 메커니즘, masterkey 무결성 검증 및 TUI 출력 마스킹 정책을 기술한 문서이다.
 
 .SH THREAT MODEL
 .B sshctl
@@ -34,15 +34,15 @@ masterkey의 SHA-256 해시로부터 OpenSSL \fBEVP_BytesToKey\fR(SHA-256 기본
 .IP \(bu 2
 비밀번호 인증 접속 시 \fBsshpass\fR에도 명령행 인자(\fB-p\fR) 대신 익명 파이프 파일 디스크립터(\fB-d <fd>\fR)를 통해 비밀번호를 전달한다.
 .IP \(bu 2
-실행 시마다 masterkey 파일의 MD5 해시를 설정 파일의 \fBmasterkey_md5\fR와 대조하여 키 정합성을 검증한다.
+실행 시 및 \fBF2\fR 설정 변경 시마다 masterkey 파일의 MD5 해시를 설정 파일의 \fBmasterkey_md5\fR와 대조하여 키 정합성을 검증한다.
 
-.SH CLI OUTPUT POLICY
+.SH TUI DISPLAY POLICY
 .IP \(bu 2
-\fB\-\-list\-all\fR, \fB\-\-add\-connection\fR, \fB\-\-modify\-connection\fR에서는 기본적으로 자격증명을 마스킹(\fB****************\fR)하여 표시하며, \fB\-\-show\-credential\fR 지정 시에만 평문을 표시한다.
+TUI 목록 화면에서는 기본적으로 자격증명을 마스킹(\fB****************\fR)하여 표시한다.
 .IP \(bu 2
-\fB\-\-modify\-credential\fR 모드에서는 다중 변경 대상 확인을 위해 평문을 표시한다.
+평문 표시가 필요한 경우 기동 옵션 \fB\-\-show\-credential\fR 또는 TUI 내부 \fBF2\fR 설정 모달의 "비밀번호/키 표시" 토글을 통해 명시적으로 전환할 수 있다.
 .IP \(bu 2
-기본 접속(connect), \fB\-\-delete\-connection\fR, \fB\-\-move\-group\fR에서는 어떠한 경우에도 평문을 노출하지 않는다.
+신규 추가/수정 대화창 모달(\fBA/a\fR, \fBM/m\fR)에서 비밀번호 입력 필드는 기본적으로 \fB●\fR 마스킹 처리되며 \fBF3\fR 키로만 일시 미리보기를 지원한다.
 
 .SH FILE PERMISSIONS
 .TP
@@ -54,6 +54,9 @@ masterkey의 SHA-256 해시로부터 OpenSSL \fBEVP_BytesToKey\fR(SHA-256 기본
 .TP
 .B $HOME/.sshctl/masterkey.pem
 권장 퍼미션: \fB0600\fR
+.TP
+.B $HOME/.sshctl/settings.json
+권장 퍼미션: \fB0600\fR (원자적 임시파일 교체 저장)
 
 .SH SEE ALSO
 .BR sshctl (1),
