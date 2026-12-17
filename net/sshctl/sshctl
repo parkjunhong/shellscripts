@@ -42,7 +42,7 @@ except ImportError:
     readline = None  # type: ignore[assignment]
 
 
-SCRIPT_FILE_VERSION = "2026.12.17.1"
+SCRIPT_FILE_VERSION = "2026.12.17.2"
 CONFIG_SCHEMA_VERSION = "1.0"
 MASKED_CREDENTIAL = "****************"
 FILENAME = os.path.basename(sys.argv[0]) or "sshctl"
@@ -2153,8 +2153,20 @@ def _draw_segments_windowed(
                 pass
 
 
+@dataclass
+class TUIResult:
+    """ConnectionPickerTUI 종료 액션과 보존할 UI 상태를 표현합니다."""
+
+    action: str  # "select" | "cancel" | "add" | "modify"
+    items: List[IndexedConnection] = field(default_factory=list)
+    filter_text: str = ""
+    group_name: str = "ALL"
+    show_credential: bool = False
+    focus_orig_idx: Optional[int] = None
+
+
 class ConnectionPickerTUI:
-    """--tui 옵션 지정 시 활성화되는 인터랙티브 curses 연결 선택기."""
+    """기본 대화형 실행 및 --tui 옵션 시 활성화되는 인터랙티브 curses 연결 선택기."""
 
     def __init__(
         self,
@@ -2165,6 +2177,13 @@ class ConnectionPickerTUI:
         multi_select: bool = False,
         browse_only: bool = False,
         initial_query: str = "",
+        enable_crud_hotkeys: bool = False,
+        repo: Optional[ConfigRepository] = None,
+        config: Optional[ConfigData] = None,
+        base_query: str = "",
+        initial_group: str = "ALL",
+        initial_status: str = "",
+        focus_orig_idx: Optional[int] = None,
     ) -> None:
         self.all_items = items
         self.crypto = crypto
@@ -2173,6 +2192,10 @@ class ConnectionPickerTUI:
         self.multi_select = multi_select
         self.browse_only = browse_only
         self.can_toggle_cred = exec_cmd in ("list", "modify")
+        self.enable_crud_hotkeys = enable_crud_hotkeys and (not multi_select) and (repo is not None) and (config is not None)
+        self.repo = repo
+        self.config = config
+        self.base_query = base_query
         self.filter_text = initial_query
         self.filter_mode = False
         self.jump_digits = ""
@@ -2182,37 +2205,47 @@ class ConnectionPickerTUI:
         self.horiz_offset = 0
         self._max_horiz = 0
         self._last_size: Tuple[int, int] = (0, 0)
+        self.status_msg = initial_status
 
-        # 그룹 목록 (ALL 포함) 및 순차 그룹 컬러 매핑 (인접 그룹 색상 충돌 방지)
+        self.group_choices: List[str] = ["ALL"]
+        self.group_filter_idx = 0
+        self._group_color_index: Dict[str, int] = {}
+        self.filtered_items: List[IndexedConnection] = []
+
+        self._rebuild_group_metadata(preferred_group=initial_group)
+        self._prepare_plain_fields()
+        self._apply_filter(focus_orig_idx=focus_orig_idx)
+
+    def _rebuild_group_metadata(self, preferred_group: str = "ALL") -> None:
         seen_groups: List[str] = []
-        for item in items:
+        for item in self.all_items:
             if item.conn.group not in seen_groups:
                 seen_groups.append(item.conn.group)
         self.group_choices = ["ALL"] + seen_groups
-        self.group_filter_idx = 0
-        self._group_color_index: Dict[str, int] = {}
+        if preferred_group in self.group_choices:
+            self.group_filter_idx = self.group_choices.index(preferred_group)
+        else:
+            self.group_filter_idx = 0
+        self._group_color_index = {}
         color_slot = 0
         for g in seen_groups:
             if g != "default":
                 self._group_color_index[g] = color_slot
                 color_slot += 1
 
-        # 표시용 username 사전 복호화 (캐시 활용으로 고속 처리)
+    def _prepare_plain_fields(self) -> None:
         for item in self.all_items:
             if item.username_plain is None:
                 item.username_plain = self.crypto.decrypt_if_needed(item.conn.username)
         if should_show_plaintext_credential(self.exec_cmd, self.show_credential):
             self._ensure_credentials_decrypted()
 
-        self.filtered_items: List[IndexedConnection] = []
-        self._apply_filter()
-
     def _ensure_credentials_decrypted(self) -> None:
         for item in self.all_items:
             if item.credential_plain is None:
                 item.credential_plain = self.crypto.decrypt_if_needed(item.conn.credential)
 
-    def _apply_filter(self) -> None:
+    def _apply_filter(self, focus_orig_idx: Optional[int] = None) -> None:
         pred = compile_search_expression(self.filter_text)
         active_grp = self.group_choices[self.group_filter_idx]
         matched = [
@@ -2220,11 +2253,16 @@ class ConnectionPickerTUI:
             if (active_grp == "ALL" or it.conn.group == active_grp) and pred(it.conn)
         ]
         self.filtered_items = matched
+        if focus_orig_idx is not None:
+            for idx_pos, it in enumerate(self.filtered_items):
+                if it.orig_idx == focus_orig_idx:
+                    self.cursor = idx_pos
+                    break
         if self.cursor >= len(self.filtered_items):
             self.cursor = max(0, len(self.filtered_items) - 1)
-        self.scroll_top = min(self.scroll_top, self.cursor)
+        self.scroll_top = 0
 
-    def run(self) -> Optional[List[IndexedConnection]]:
+    def run(self) -> TUIResult:
         try:
             locale.setlocale(locale.LC_ALL, "")
         except locale.Error:
@@ -2285,6 +2323,101 @@ class ConnectionPickerTUI:
         curses.init_pair(6, curses.COLOR_MAGENTA, -1)                  # Plaintext credential / group
         curses.init_pair(7, curses.COLOR_BLUE, -1)                     # Host (bold bright blue)
         curses.init_pair(8, curses.COLOR_WHITE, -1)                    # default group (bold)
+        curses.init_pair(9, curses.COLOR_RED, -1)                      # Delete warning / error
+
+    def _make_result(
+        self,
+        action: str,
+        items: Optional[List[IndexedConnection]] = None,
+        focus_orig_idx: Optional[int] = None,
+    ) -> TUIResult:
+        return TUIResult(
+            action=action,
+            items=items or [],
+            filter_text=self.filter_text,
+            group_name=self.group_choices[self.group_filter_idx],
+            show_credential=self.show_credential,
+            focus_orig_idx=focus_orig_idx,
+        )
+
+    def _confirm_delete_modal(self, stdscr: Any, item: IndexedConnection) -> bool:
+        """TUI 내부 중앙 확인 모달을 표시하고 사용자 확인(y/Y) 여부를 반환합니다."""
+        h, w = stdscr.getmaxyx()
+        c = item.conn
+        auth_txt = "KEY" if c.auth_type == "key" else "PWD"
+        line1 = f"[{sanitize_display_text(c.group)}] {sanitize_display_text(c.name)}"
+        line2 = f"{sanitize_display_text(item.username_plain or '')}@{sanitize_display_text(c.host)}:{c.port} ({auth_txt})"
+        prompt_line = "정말 삭제하시겠습니까?  [y] 삭제   [N/Esc] 취소"
+
+        mh = 7
+        mw = min(max(46, w - 4), max(54, disp_width(line1) + 6, disp_width(line2) + 6, disp_width(prompt_line) + 6))
+        if h < mh + 2 or w < 48:
+            return False
+
+        top = max(0, (h - mh) // 2)
+        left = max(0, (w - mw) // 2)
+        win = curses.newwin(mh, mw, top, left)
+        win.keypad(True)
+        win.erase()
+        border_attr = (curses.color_pair(9) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
+        try:
+            win.attron(border_attr)
+            win.box()
+            win.attroff(border_attr)
+        except curses.error:
+            pass
+
+        title = " 연결 삭제 확인 "
+        _safe_addstr(win, 0, 2, title, border_attr)
+        _safe_addstr(win, 2, 2, truncate_to_width(line1, mw - 4), curses.A_BOLD)
+        _safe_addstr(
+            win,
+            3,
+            2,
+            truncate_to_width(line2, mw - 4),
+            curses.color_pair(5) if curses.has_colors() else 0,
+        )
+        _safe_addstr(
+            win,
+            5,
+            2,
+            truncate_to_width(prompt_line, mw - 4),
+            (curses.color_pair(4) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD,
+        )
+        win.refresh()
+
+        while True:
+            try:
+                key = win.get_wch()
+            except KeyboardInterrupt:
+                return False
+            except curses.error:
+                continue
+            if key in ("y", "Y"):
+                return True
+            if key in ("n", "N", "\x1b", "q", "Q", "\n", "\r", curses.KEY_ENTER, curses.KEY_RESIZE):
+                return False
+
+    def _delete_current_in_tui(self, stdscr: Any) -> bool:
+        """현재 선택된 항목을 모달 확인 후 즉시 삭제·저장하고 인메모리 목록을 갱신합니다."""
+        if not self.enable_crud_hotkeys or not self.filtered_items or self.repo is None or self.config is None:
+            return False
+        target = self.filtered_items[self.cursor]
+        if not self._confirm_delete_modal(stdscr, target):
+            self.status_msg = "ℹ️ 삭제가 취소되었습니다."
+            return False
+
+        deleted_label = f"[{target.conn.group}] {target.conn.name}"
+        del self.config.connections[target.orig_idx]
+        self.repo.save(self.config)
+
+        active_group = self.group_choices[self.group_filter_idx]
+        self.all_items = filter_and_sort_connections(self.config, self.base_query)
+        self._rebuild_group_metadata(preferred_group=active_group)
+        self._prepare_plain_fields()
+        self._apply_filter()
+        self.status_msg = f"✅ 삭제 완료: {deleted_label}"
+        return True
 
     def _group_attr(self, group_name: str) -> int:
         if not curses.has_colors():
@@ -2314,7 +2447,7 @@ class ConnectionPickerTUI:
             display_rows.append(("item", abs_i, item))
         return display_rows, item_to_disp
 
-    def _loop(self, stdscr: Any) -> Optional[List[IndexedConnection]]:
+    def _loop(self, stdscr: Any) -> TUIResult:
         self._init_colors()
         try:
             curses.curs_set(0)
@@ -2340,7 +2473,7 @@ class ConnectionPickerTUI:
             try:
                 ch = stdscr.get_wch()
             except KeyboardInterrupt:
-                return None
+                return self._make_result("cancel")
             except curses.error:
                 # 타임아웃 만료: 다음 루프에서 리사이즈만 점검하고 유휴 재그리기는 생략
                 continue
@@ -2358,6 +2491,7 @@ class ConnectionPickerTUI:
                 continue
 
             needs_redraw = True
+            self.status_msg = ""
 
             if self.filter_mode:
                 if ch in ("\n", "\r", curses.KEY_ENTER):
@@ -2394,7 +2528,7 @@ class ConnectionPickerTUI:
                     self.filter_text = ""
                     self._apply_filter()
                     continue
-                return None
+                return self._make_result("cancel")
 
             if ch == "/":
                 self.filter_mode = True
@@ -2409,6 +2543,27 @@ class ConnectionPickerTUI:
                 self.group_filter_idx = (self.group_filter_idx + 1) % len(self.group_choices)
                 self.jump_digits = ""
                 self._apply_filter()
+                continue
+
+            if self.enable_crud_hotkeys and ch in ("a", "A"):
+                self.jump_digits = ""
+                return self._make_result("add")
+
+            if self.enable_crud_hotkeys and ch in ("m", "M"):
+                self.jump_digits = ""
+                if self.filtered_items:
+                    cur_item = self.filtered_items[self.cursor]
+                    return self._make_result("modify", [cur_item], focus_orig_idx=cur_item.orig_idx)
+                self.status_msg = "ℹ️ 수정할 연결 정보가 없습니다."
+                continue
+
+            if self.enable_crud_hotkeys and ch in ("d", "D"):
+                self.jump_digits = ""
+                if self.filtered_items:
+                    self._delete_current_in_tui(stdscr)
+                    force_full_clear = True
+                else:
+                    self.status_msg = "ℹ️ 삭제할 연결 정보가 없습니다."
                 continue
 
             if ch in (curses.KEY_UP, "k"):
@@ -2507,12 +2662,12 @@ class ConnectionPickerTUI:
                     continue
                 if self.multi_select:
                     if self.selected_orig_idxs:
-                        return [
-                            it for it in self.all_items
-                            if it.orig_idx in self.selected_orig_idxs
-                        ]
-                    return [self.filtered_items[self.cursor]]
-                return [self.filtered_items[self.cursor]]
+                        return self._make_result(
+                            "select",
+                            [it for it in self.all_items if it.orig_idx in self.selected_orig_idxs],
+                        )
+                    return self._make_result("select", [self.filtered_items[self.cursor]])
+                return self._make_result("select", [self.filtered_items[self.cursor]])
 
     def _compute_col_widths(
         self,
@@ -2638,10 +2793,17 @@ class ConnectionPickerTUI:
         _fill_row_bg(stdscr, 0, hdr_attr)
         _safe_addstr(stdscr, 0, 0, header_txt, hdr_attr)
 
-        # Row 1: Filter / Quick-Jump bar
+        # Row 1: Filter / Quick-Jump / Status Toast bar
         if self.filter_mode:
             flt_line = f" 🔍 검색식 입력> {self.filter_text}"
             _safe_addstr(stdscr, 1, 0, flt_line, curses.color_pair(4) | curses.A_BOLD)
+        elif self.status_msg:
+            toast_attr = (
+                (curses.color_pair(3) | curses.A_BOLD)
+                if self.status_msg.startswith("✅")
+                else (curses.color_pair(4) | curses.A_BOLD)
+            )
+            _safe_addstr(stdscr, 1, 0, f" {self.status_msg}", toast_attr)
         else:
             flt_disp = self.filter_text if self.filter_text else "(없음 — '/' 실시간 검색, 'Tab' 그룹순환)"
             jump_disp = f"   [번호 점프: #{self.jump_digits}]" if self.jump_digits else ""
@@ -2688,7 +2850,11 @@ class ConnectionPickerTUI:
 
         visible_item_indices: List[int] = []
         if not self.filtered_items:
-            _safe_addstr(stdscr, 4, 2, "검색 조건에 일치하는 연결 정보가 없습니다.", curses.color_pair(4))
+            if self.enable_crud_hotkeys and not self.filter_text and not self.all_items:
+                empty_msg = "저장된 연결 정보가 없습니다. [a] 키를 눌러 신규 연결을 추가하세요."
+            else:
+                empty_msg = "검색 조건에 일치하는 연결 정보가 없습니다."
+            _safe_addstr(stdscr, 4, 2, empty_msg, curses.color_pair(4))
         else:
             cursor_disp = item_to_disp.get(self.cursor, 0)
             if cursor_disp < self.scroll_top:
@@ -2816,14 +2982,16 @@ class ConnectionPickerTUI:
         hints: List[str] = ["[↑/↓] 이동"]
         if self._max_horiz > 0:
             hints.append("[←/→] 가로스크롤")
-        hints.extend(["[0-9] 번호점프", "[/] 검색", "[Tab] 그룹"])
+        if self.enable_crud_hotkeys:
+            hints.extend(["[a] 추가", "[m] 수정", "[d] 삭제"])
+        hints.extend(["[/] 검색", "[Tab] 그룹", "[0-9] 점프"])
         if self.multi_select:
             hints.append("[Space] 토글")
             hints.append("[a] 전체선택")
         if self.can_toggle_cred:
             hints.append("[s] 평문토글")
         if not self.browse_only:
-            hints.append("[Enter] 확정")
+            hints.append("[Enter] 접속" if self.exec_cmd == "connect" else "[Enter] 확정")
         hints.append("[q/Esc] 종료")
         _safe_addstr(stdscr, h - 1, 0, " " + "  ".join(hints), curses.A_DIM)
 
@@ -2936,11 +3104,11 @@ def select_single_connection(
             multi_select=False,
             initial_query="",
         )
-        chosen = picker.run()
-        if not chosen:
+        res = picker.run()
+        if res.action != "select" or not res.items:
             print("❗  작업을 취소하였습니다.", file=sys.stderr)
             return None
-        return chosen[0]
+        return res.items[0]
 
     elapsed = time.monotonic() - t0
     TableRenderer.render_connections(
@@ -2997,11 +3165,11 @@ def select_multiple_connections(
             multi_select=True,
             initial_query="",
         )
-        chosen = picker.run()
-        if not chosen:
+        res = picker.run()
+        if res.action != "select" or not res.items:
             print("❗  작업을 취소하였습니다.", file=sys.stderr)
             return None
-        return chosen
+        return res.items
 
     elapsed = time.monotonic() - t0
     TableRenderer.render_connections(
@@ -3078,7 +3246,90 @@ def cmd_list(
     return 0
 
 
+def _run_connect_tui_session(
+    repo: ConfigRepository,
+    config: ConfigData,
+    crypto: CryptoEngine,
+    args: ParsedArgs,
+) -> Optional[IndexedConnection]:
+    """connect TUI 세션에서 A/a(추가), M/m(수정), D/d(삭제)를 처리하고 최종 접속 대상을 반환합니다."""
+    filter_text = ""
+    group_name = "ALL"
+    show_cred = args.show_credential
+    status_msg = ""
+    focus_orig_idx: Optional[int] = None
+
+    while True:
+        candidates = filter_and_sort_connections(config, args.expr)
+        if not candidates and args.expr:
+            print("검색 결과가 없습니다.", file=sys.stderr)
+            return None
+
+        picker = ConnectionPickerTUI(
+            items=candidates,
+            crypto=crypto,
+            exec_cmd="connect",
+            show_credential=show_cred,
+            multi_select=False,
+            initial_query=filter_text,
+            enable_crud_hotkeys=True,
+            repo=repo,
+            config=config,
+            base_query=args.expr,
+            initial_group=group_name,
+            initial_status=status_msg,
+            focus_orig_idx=focus_orig_idx,
+        )
+        res = picker.run()
+        filter_text = res.filter_text
+        group_name = res.group_name
+        show_cred = res.show_credential
+        focus_orig_idx = None
+
+        if res.action == "select" and res.items:
+            return res.items[0]
+
+        if res.action == "add":
+            prev_sig = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                created = _run_add_connection_form(repo, config, crypto, args, show_preview=False)
+                if created is not None:
+                    focus_orig_idx = created.orig_idx
+                    status_msg = f"✅ 신규 연결 추가: [{created.conn.group}] {created.conn.name}"
+                else:
+                    status_msg = "ℹ️ 작업이 취소되었습니다."
+            except KeyboardInterrupt:
+                print(file=sys.stderr)
+                status_msg = "ℹ️ 신규 등록이 취소되었습니다."
+            finally:
+                signal.signal(signal.SIGINT, prev_sig)
+            continue
+
+        if res.action == "modify" and res.items:
+            target = res.items[0]
+            prev_sig = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            try:
+                updated = _run_modify_connection_form(repo, config, crypto, args, target, show_preview=False)
+                if updated is not None:
+                    focus_orig_idx = updated.orig_idx
+                    status_msg = f"✅ 연결 수정 완료: [{updated.conn.group}] {updated.conn.name}"
+                else:
+                    status_msg = "ℹ️ 작업이 취소되었습니다."
+            except KeyboardInterrupt:
+                print(file=sys.stderr)
+                status_msg = "ℹ️ 수정이 취소되었습니다."
+            finally:
+                signal.signal(signal.SIGINT, prev_sig)
+            continue
+
+        print("❗  작업을 취소하였습니다.", file=sys.stderr)
+        return None
+
+
 def cmd_connect(
+    repo: ConfigRepository,
     config: ConfigData,
     crypto: CryptoEngine,
     args: ParsedArgs,
@@ -3087,6 +3338,8 @@ def cmd_connect(
         selected = select_connection_by_number(
             config, crypto, args.expr, args.connect_number, no_color=args.no_color
         )
+    elif _can_use_tui(args):
+        selected = _run_connect_tui_session(repo, config, crypto, args)
     else:
         selected = select_single_connection(config, crypto, args, "connect", args.expr)
 
@@ -3149,13 +3402,15 @@ def cmd_connect(
         return 0  # unreachable
 
 
-def cmd_add_connection(
+def _run_add_connection_form(
     repo: ConfigRepository,
     config: ConfigData,
     crypto: CryptoEngine,
     args: ParsedArgs,
-) -> int:
-    log_msg("INFO", "새 connection 정보를 입력합니다.", args.no_color)
+    show_preview: bool = True,
+) -> Optional[IndexedConnection]:
+    """8단계 대화형 신규 연결 등록 폼을 실행하고 저장 결과를 반환합니다."""
+    log_msg("INFO", "새 connection 정보를 입력합니다. (Ctrl+C=취소)", args.no_color)
     clr = Colors(should_use_color(sys.stderr, args.no_color))
     print(f"{clr.gray}{'─' * 62}{clr.reset}", file=sys.stderr)
 
@@ -3241,38 +3496,49 @@ def cmd_add_connection(
         username_plain=username,
         credential_plain=credential,
     )
-    TableRenderer.render_connections(
-        [preview],
-        crypto=crypto,
-        exec_cmd="add",
-        show_credential=args.show_credential,
-        with_index=False,
-        title="✨ 생성된 connection:",
-        stream=sys.stdout,
-        no_color=args.no_color,
-    )
+    if show_preview:
+        TableRenderer.render_connections(
+            [preview],
+            crypto=crypto,
+            exec_cmd="add",
+            show_credential=args.show_credential,
+            with_index=False,
+            title="✨ 생성된 connection:",
+            stream=sys.stdout,
+            no_color=args.no_color,
+        )
 
     if auth_type == "password" and not shutil.which("sshpass"):
         log_msg("INFO", "auth_type=password 이므로 sshpass 설치를 시도합니다.", args.no_color)
         if not install_sshpass_if_missing(no_color=args.no_color):
             log_msg("WARN", "sshpass 설치에 실패했습니다. 이후 password 기반 접속 시 sshpass가 필요합니다.", args.no_color)
-    return 0
+    return preview
 
 
-def cmd_modify_connection(
+def cmd_add_connection(
     repo: ConfigRepository,
     config: ConfigData,
     crypto: CryptoEngine,
     args: ParsedArgs,
 ) -> int:
-    selected = select_single_connection(config, crypto, args, "modify", args.expr)
-    if selected is None:
-        return 1
+    _run_add_connection_form(repo, config, crypto, args, show_preview=True)
+    return 0
 
+
+def _run_modify_connection_form(
+    repo: ConfigRepository,
+    config: ConfigData,
+    crypto: CryptoEngine,
+    args: ParsedArgs,
+    selected: IndexedConnection,
+    show_preview: bool = True,
+) -> Optional[IndexedConnection]:
+    """선택된 connection에 대해 8단계 대화형 수정 폼을 실행하고 저장 결과를 반환합니다."""
     clr = Colors(should_use_color(sys.stderr, args.no_color))
+    c = selected.conn
+    log_msg("INFO", f"connection 정보를 수정합니다: [{c.group}] {c.name} (Ctrl+C=취소)", args.no_color)
     print(f"{clr.gray}{'─' * 62}{clr.reset}", file=sys.stderr)
 
-    c = selected.conn
     cur_username = selected.username_plain if selected.username_plain is not None else crypto.decrypt_if_needed(c.username)
     cur_credential = selected.credential_plain if selected.credential_plain is not None else crypto.decrypt_if_needed(c.credential)
     cur_host = c.host
@@ -3377,16 +3643,30 @@ def cmd_modify_connection(
         username_plain=new_username,
         credential_plain=new_credential,
     )
-    TableRenderer.render_connections(
-        [preview],
-        crypto=crypto,
-        exec_cmd="modify",
-        show_credential=args.show_credential,
-        with_index=False,
-        title="✨ 수정 후 connection:",
-        stream=sys.stdout,
-        no_color=args.no_color,
-    )
+    if show_preview:
+        TableRenderer.render_connections(
+            [preview],
+            crypto=crypto,
+            exec_cmd="modify",
+            show_credential=args.show_credential,
+            with_index=False,
+            title="✨ 수정 후 connection:",
+            stream=sys.stdout,
+            no_color=args.no_color,
+        )
+    return preview
+
+
+def cmd_modify_connection(
+    repo: ConfigRepository,
+    config: ConfigData,
+    crypto: CryptoEngine,
+    args: ParsedArgs,
+) -> int:
+    selected = select_single_connection(config, crypto, args, "modify", args.expr)
+    if selected is None:
+        return 1
+    _run_modify_connection_form(repo, config, crypto, args, selected, show_preview=True)
     return 0
 
 
@@ -3587,8 +3867,8 @@ Global options (Long Option 전용):
     - 인터랙티브 curses TUI 선택기를 명시적으로 활성화합니다.
     - 접속/수정/삭제/그룹이동/비밀번호 일괄변경에서는 기본값이 TUI이며,
       --list-all --tui 조합 시 읽기 전용 TUI 탐색 모드로 동작합니다.
-    - 방향키(↑/↓), 가로 스크롤(←/→), 실시간 검색(/), 그룹 순환(Tab),
-      숫자 즉시 점프(0-9), 다중 선택 체크박스(Space/a)를 지원합니다.
+    - 방향키(↑/↓), 가로 스크롤(←/→), 신규 추가(A/a), 수정(M/m), 삭제(D/d),
+      실시간 검색(/), 그룹 순환(Tab), 숫자 즉시 점프(0-9), 다중 선택 체크박스(Space/a)를 지원합니다.
 
   --no-color
     - ANSI 컬러 및 Unicode 박스 스타일을 비활성화하고 평문 테이블로 출력합니다.
@@ -3823,7 +4103,7 @@ def main(argv: Sequence[str]) -> int:
             return cmd_move_group_connection(repo, config, crypto, args)
         if args.mode == "modify-credential":
             return cmd_modify_credential(repo, config, crypto, args)
-        return cmd_connect(config, crypto, args)
+        return cmd_connect(repo, config, crypto, args)
     except KeyboardInterrupt:
         ACTIVE_SPINNER.stop_line(clear_only=True)
         print("\n❗  사용자에 의해 작업이 중단되었습니다.", file=sys.stderr)
