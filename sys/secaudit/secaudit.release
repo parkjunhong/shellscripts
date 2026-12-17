@@ -1,0 +1,34 @@
+# ==============================================================================
+# External Release Tool Manifest (sciectl)
+# ==============================================================================
+# [1] 도구 메타 정보 (README.md 대체 — sciectl info / list 출력용)
+TOOL_NAME=secaudit
+TITLE=OS 패키지·보안 권고(CVE/USN/DSA/RHSA/RLSA) 패치 감사 및 서버 보안 진단 Hybrid CLI+TUI 도구 (Go)
+DESCRIPTION=다중 OS(Ubuntu/Debian/RHEL/Rocky/Alma/SUSE/Arch/Alpine/macOS) 패키지·보안 권고 정밀 패치 감사, 능동 스캔, KISA/CIS 기반 OS 설정 점검, 5탭 Interactive TUI, 증적 관리 및 6종 보고서 Export를 제공하는 Go 단일 바이너리 보안 진단 도구
+HOMEPAGE=https://github.com/parkjunhong/secaudit
+DOCS_URL=https://github.com/parkjunhong/secaudit#readme
+DEPENDS=
+
+# [2] 외부 릴리스 소스 정의
+PROVIDER=github-release
+REPO=parkjunhong/secaudit
+RELEASE_TAG=latest
+INCLUDE_PRERELEASE=false
+
+# [3] 배포 에셋 및 무결성 검증
+# 치환 변수 지원: {tool}, {os} (linux|darwin), {arch} (amd64|arm64), {tag} (v#.#.#), {version} (#.#.#)
+ASSET_FORMAT=archive
+ARCHIVE_TYPE=tar.gz
+ASSET_PATTERN={tool}-{os}-{arch}.tar.gz
+CHECKSUM_ASSET=SHA256SUMS
+CHECKSUM_ALGO=sha256
+
+# [4] 아카이브 내부 리소스 매핑 (Canonical 구조 기준 상대 경로)
+BINARY_PATH=secaudit
+COMPLETION_PATH=secaudit.completion
+MAN_DIR=man
+POST_INSTALL_PATH=
+
+# [5] 설치된 바이너리 버전 확인 (레거시 동기화 및 로컬 검증용)
+VERSION_CMD={bin} --version
+VERSION_REGEX=v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)
