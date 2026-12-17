@@ -38,7 +38,7 @@ import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.17.7"
+SCRIPT_FILE_VERSION = "2026.12.17.8"
 DISPLAY_VERSION = "v1.0"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -1025,6 +1025,10 @@ class BaseBackendAdapter:
         self.cmd_runner = cmd_runner
         self.verbose = verbose
 
+    def get_configured_mode(self, nic: str) -> Optional[str]:
+        """백엔드에 저장된 대상 NIC의 IPv4 할당 모드('static'|'dhcp')를 조회합니다."""
+        return None
+
     def build_set_plan(self, spec: IpConfigSpec) -> ApplyPlan:
         raise NotImplementedError
 
@@ -1063,7 +1067,7 @@ class BaseBackendAdapter:
             res = self.cmd_runner(exec_cmd, timeout=30, verbose=self.verbose)
             if res.returncode != 0:
                 err_detail = (res.stderr or res.stdout).strip() or f"종료 코드 {res.returncode}"
-                return False, f"명령 실패 ({' '.join(exec_cmd)}): {err_detail}"
+                return False, f"적용 실패: {err_detail} ({' '.join(exec_cmd)})"
         return True, f"[{self.info.name}] {plan.summary} 완료"
 
     def _write_via_sudo(self, target_path: Path, content: str) -> CommandResult:
@@ -1132,9 +1136,42 @@ class NetworkManagerAdapter(BaseBackendAdapter):
         ref = self._find_connection_ref(nic)
         return ref[1] if ref is not None else None
 
+    def _get_connection_ipv4_props(self, conn_uuid: str) -> Dict[str, str]:
+        """지정한 NetworkManager 연결 UUID의 ipv4.method, ipv4.gateway 속성을 조회합니다."""
+        props: Dict[str, str] = {}
+        res = self.cmd_runner(
+            ["nmcli", "-t", "-f", "ipv4.method,ipv4.gateway", "connection", "show", "uuid", conn_uuid],
+            timeout=5,
+            verbose=self.verbose,
+        )
+        if res.returncode != 0:
+            return props
+        for line in res.stdout.splitlines():
+            parts = _split_nmcli_terse_line(line)
+            if len(parts) >= 2:
+                k = parts[0].strip()
+                v = parts[1].strip()
+                if k:
+                    props[k] = "" if v == "--" else v
+        return props
+
+    def get_configured_mode(self, nic: str) -> Optional[str]:
+        ref = self._find_connection_ref(nic)
+        if ref is None:
+            return None
+        method = self._get_connection_ipv4_props(ref[0]).get("ipv4.method", "")
+        if method == "auto":
+            return "dhcp"
+        if method == "manual":
+            return "static"
+        return None
+
     def build_set_plan(self, spec: IpConfigSpec) -> ApplyPlan:
         ref = self._find_connection_ref(spec.nic)
         commands: List[List[str]] = []
+        dns_csv = ",".join(spec.dns_servers) if spec.dns_servers else ""
+        ignore_auto_dns = "yes" if spec.dns_servers else "no"
+
         if ref is None:
             conn_label = f"nicctl-{spec.nic}"
             if spec.mode == "static":
@@ -1145,35 +1182,45 @@ class NetworkManagerAdapter(BaseBackendAdapter):
                 ]
                 if spec.gateway:
                     cmd.extend(["ipv4.gateway", spec.gateway])
-                if spec.dns_servers:
-                    cmd.extend(["ipv4.dns", ",".join(spec.dns_servers)])
+                if dns_csv:
+                    cmd.extend(["ipv4.dns", dns_csv, "ipv4.ignore-auto-dns", "yes"])
                 commands.append(cmd)
             else:
-                commands.append([
+                cmd = [
                     "nmcli", "connection", "add", "type", "ethernet",
                     "ifname", spec.nic, "con-name", conn_label, "ipv4.method", "auto",
-                ])
+                ]
+                if dns_csv:
+                    cmd.extend(["ipv4.dns", dns_csv, "ipv4.ignore-auto-dns", "yes"])
+                commands.append(cmd)
             commands.append(["nmcli", "connection", "up", conn_label])
         else:
             conn_uuid, conn_label = ref
+            cur_props = self._get_connection_ipv4_props(conn_uuid)
+            has_existing_gw = bool(cur_props.get("ipv4.gateway", ""))
             if spec.mode == "static":
                 cmd = [
                     "nmcli", "connection", "modify", "uuid", conn_uuid,
                     "connection.interface-name", spec.nic,
                     "ipv4.method", "manual", "ipv4.addresses", spec.ip_cidr,
-                    "ipv4.gateway", spec.gateway or "",
-                    "ipv4.dns", ",".join(spec.dns_servers) if spec.dns_servers else "",
                 ]
+                if spec.gateway:
+                    cmd.extend(["ipv4.gateway", spec.gateway])
+                elif has_existing_gw:
+                    cmd.extend(["ipv4.gateway", ""])
+                cmd.extend(["ipv4.dns", dns_csv, "ipv4.ignore-auto-dns", ignore_auto_dns])
                 commands.append(cmd)
             else:
-                commands.append([
+                cmd = [
                     "nmcli", "connection", "modify", "uuid", conn_uuid,
                     "connection.interface-name", spec.nic,
                     "ipv4.method", "auto",
                     "ipv4.addresses", "",
-                    "ipv4.gateway", "",
-                    "ipv4.dns", "",
-                ])
+                ]
+                if has_existing_gw:
+                    cmd.extend(["ipv4.gateway", ""])
+                cmd.extend(["ipv4.dns", dns_csv, "ipv4.ignore-auto-dns", ignore_auto_dns])
+                commands.append(cmd)
             commands.append(["nmcli", "connection", "up", "uuid", conn_uuid])
         return ApplyPlan(
             backend_name=self.info.name,
@@ -1232,6 +1279,11 @@ class NetplanAdapter(BaseBackendAdapter):
         ]
         if spec.mode == "dhcp":
             lines.append("      dhcp4: true")
+            if spec.dns_servers:
+                lines.append("      dhcp4-overrides:")
+                lines.append("        use-dns: false")
+                lines.append("      nameservers:")
+                lines.append(f"        addresses: [{', '.join(spec.dns_servers)}]")
         else:
             lines.append("      dhcp4: false")
             lines.append("      addresses:")
@@ -3485,14 +3537,15 @@ class NicDashboardTUI:
 
     def _open_set_modal(self, stdscr: "curses._CursesWindow", nic: NicInfo) -> None:
         h, w = stdscr.getmaxyx()
-        mh, mw = 13, min(68, w - 4)
-        if h < mh + 2 or w < 44:
+        mh, mw = min(14, h - 2), min(74, w - 4)
+        if h < 12 or w < 44:
             self._set_status("터미널 창이 너무 작아 설정 팝업을 열 수 없습니다.", is_err=True)
             return
 
         win = curses.newwin(mh, mw, (h - mh) // 2, (w - mw) // 2)
         win.keypad(True)
-        mode = "static" if nic.ipv4_addrs else "dhcp"
+        detected_mode = self.adapter.get_configured_mode(nic.name)
+        mode = detected_mode if detected_mode in ("static", "dhcp") else ("static" if nic.ipv4_addrs else "dhcp")
         ip_val = nic.primary_ipv4() if nic.primary_ipv4() != "-" else ""
         gw_val = nic.gateway if nic.gateway != "-" else ""
         dns_val = ",".join(nic.dns_servers)
@@ -3509,21 +3562,32 @@ class NicDashboardTUI:
             win.erase()
             win.box()
             _safe_addstr(win, 0, 2, f" IP/DNS 설정: {nic.name} [{self.adapter.info.name}] ", curses.color_pair(1) | curses.A_BOLD)
+            is_dhcp = fields[0][1] == "dhcp"
+            field_w = max(10, mw - 23)
             for idx, (label, val) in enumerate(fields):
                 y = 2 + idx * 2
                 attr = curses.color_pair(6) | curses.A_BOLD if idx == focus_idx else 0
                 if idx == 0:
                     display_val = f"[{val.upper()}]  (Space로 전환)"
+                elif is_dhcp and idx in (1, 2):
+                    display_val = "(DHCP 자동 할당)"
+                    if idx != focus_idx:
+                        attr = curses.A_DIM
                 else:
                     display_val = val if val else ""
                 _safe_addstr(win, y, 2, f"{label}: ", curses.A_BOLD)
-                _safe_addstr(win, y, 20, display_val.ljust(mw - 23), attr)
+                _safe_addstr(win, y, 20, _pad_display(_truncate_display(display_val, field_w), field_w), attr)
             if error_hint:
-                _safe_addstr(win, mh - 3, 2, error_hint, curses.color_pair(3))
+                err_lines = _wrap_display_text(error_hint, max(16, mw - 4))[:2]
+                for e_idx, e_line in enumerate(err_lines):
+                    err_y = mh - 3 - (len(err_lines) - 1 - e_idx)
+                    if err_y > 8:
+                        _safe_addstr(win, err_y, 2, e_line, curses.color_pair(3))
             _safe_addstr(win, mh - 2, 2, "[↑/↓] 이동  [Enter] 다음/적용  [Esc] 취소", curses.A_DIM)
             win.refresh()
 
-            _safe_curs_set(1 if focus_idx > 0 else 0)
+            editable_text = focus_idx == 3 or (focus_idx in (1, 2) and not is_dhcp)
+            _safe_curs_set(1 if editable_text else 0)
             key = _read_key(win)
             if key is None:
                 continue
@@ -3536,6 +3600,7 @@ class NicDashboardTUI:
             elif focus_idx == 0 and (key in (" ", "\u3000", curses.KEY_LEFT, curses.KEY_RIGHT)):
                 cur_m = fields[0][1]
                 fields[0] = (fields[0][0], "dhcp" if cur_m == "static" else "static")
+                error_hint = ""
             elif _is_enter_key(key):
                 if focus_idx < len(fields) - 1:
                     focus_idx += 1
@@ -3560,11 +3625,15 @@ class NicDashboardTUI:
                     plan = self.adapter.build_set_plan(spec)
                     with protect_ssh_session():
                         ok, msg = self.adapter.execute_plan(plan)
-                    self._set_status(msg, is_err=not ok)
+                    if not ok:
+                        error_hint = msg
+                        continue
+                    self._set_status(msg, is_err=False)
                 except RuntimeError as exc:
-                    self._set_status(str(exc), is_err=True)
+                    error_hint = str(exc)
+                    continue
                 break
-            elif focus_idx > 0:
+            elif editable_text:
                 label, val = fields[focus_idx]
                 if _is_backspace_key(key):
                     fields[focus_idx] = (label, val[:-1])
