@@ -36,7 +36,7 @@ import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.17.2"
+SCRIPT_FILE_VERSION = "2026.12.17.3"
 DISPLAY_VERSION = "v1.0"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -2469,7 +2469,7 @@ class NicDashboardTUI:
                 self._toggle_link(stdscr, self.nics[self.selected_idx], bring_up=False)
                 self.refresh_data()
                 last_refresh = time.monotonic()
-            elif ch in (ord("e"), ord("E"), 10, 13, curses.KEY_ENTER) and self.nics:
+            elif ch in (ord("e"), ord("E")) and self.nics:
                 self._open_set_modal(stdscr, self.nics[self.selected_idx])
                 self.refresh_data()
                 last_refresh = time.monotonic()
