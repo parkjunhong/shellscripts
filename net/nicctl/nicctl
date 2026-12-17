@@ -29,14 +29,15 @@ import re
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.17.3"
+SCRIPT_FILE_VERSION = "2026.12.17.4"
 DISPLAY_VERSION = "v1.0"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -1446,6 +1447,7 @@ def cmd_mon(args: argparse.Namespace) -> int:
         cur_nics: List[NicInfo] = list(nics)
         rates: Dict[str, NicRate] = {}
         issues_span: Tuple[int, int] = (-1, -1)
+        hostname = _detect_hostname()
         mon_hints = (
             " [?] Issues  [q/Esc] 종료",
             " [?] 이슈  [q] 종료",
@@ -1466,8 +1468,13 @@ def cmd_mon(args: argparse.Namespace) -> int:
                 )
                 stdscr.refresh()
                 return
-            meta = f" | Backend: {backend.info.name} | mon | Refresh: {args.interval:g}s | Unit: {args.unit}"
-            issues_span = _draw_top_header(stdscr, w, f"nicctl {SCRIPT_FILE_VERSION}", meta)
+            meta_tiers = _build_header_meta_tiers(
+                hostname,
+                backend.info,
+                mon_interval=args.interval,
+                mon_unit=args.unit,
+            )
+            issues_span = _draw_top_header(stdscr, w, f"nicctl {SCRIPT_FILE_VERSION}", meta_tiers)
             row = 2
             for nic in cur_nics:
                 if row + 3 >= h - 1:
@@ -1975,14 +1982,103 @@ def _copy_to_clipboard(text: str) -> Tuple[bool, str]:
         return False, "클립보드 도구를 찾지 못해 복사에 실패했습니다."
 
 
+def _detect_hostname() -> str:
+    """현재 서버의 호스트명을 반환합니다 (커널 uname 우선, socket 폴백)."""
+    host = (platform.node() or "").strip()
+    if not host:
+        try:
+            host = (socket.gethostname() or "").strip()
+        except OSError:
+            host = ""
+    return host or "unknown"
+
+
+def _short_backend_name(backend_info: BackendInfo) -> str:
+    """좁은 터미널 상단 바용 축약 백엔드 명칭을 반환합니다."""
+    short_map = {
+        "nm": "NM",
+        "netplan": "Netplan",
+        "networkd": "networkd",
+        "ifcfg": "ifcfg",
+        "none": "RO",
+    }
+    return short_map.get(backend_info.kind, backend_info.name)
+
+
+def _build_header_meta_tiers(
+    hostname: str,
+    backend_info: BackendInfo,
+    focus_monitor: bool = False,
+    mon_interval: Optional[float] = None,
+    mon_unit: Optional[str] = None,
+) -> Tuple[str, ...]:
+    """@<hostname> 가독성을 최우선으로 유지하는 상단 타이틀 메타 티어 목록을 생성합니다."""
+    host_token = f"@{hostname}" if hostname else ""
+    host_seg = f" | {host_token}" if host_token else ""
+    short_be = _short_backend_name(backend_info)
+
+    if mon_interval is not None and mon_unit is not None:
+        return (
+            f"{host_seg} | Backend: {backend_info.name} | mon | Refresh: {mon_interval:g}s | Unit: {mon_unit}",
+            f"{host_seg} | {short_be} | mon ({mon_interval:g}s, {mon_unit})",
+            f"{host_seg} | mon",
+            host_seg,
+        )
+    if focus_monitor:
+        return (
+            f"{host_seg} | Backend: {backend_info.name} | Focus Monitor",
+            f"{host_seg} | {short_be} | Focus",
+            f"{host_seg} | Focus",
+            host_seg,
+        )
+    return (
+        f"{host_seg} | Backend: {backend_info.name}",
+        f"{host_seg} | {short_be}",
+        host_seg,
+    )
+
+
+def _select_top_header_layout(
+    w: int,
+    title_text: str,
+    meta_tiers: Union[str, Sequence[str]],
+    ts_str: str,
+) -> Tuple[str, bool, bool]:
+    """터미널 너비(w)에 맞춰 (left_render, show_issues, show_ts)를 결정합니다."""
+    tiers = (meta_tiers,) if isinstance(meta_tiers, str) else (tuple(meta_tiers) or ("",))
+    issues_right = " Issues  | " + ts_str
+    issues_right_w = _display_width(issues_right)
+    ts_w = _display_width(ts_str)
+    min_left_w = _display_width(" " + title_text)
+
+    # 1순위: 우측 Issues + 시각을 유지하며 가장 풍부하게 들어가는 티어 선택
+    for meta in tiers:
+        candidate = " " + title_text + meta
+        if _display_width(candidate) + 1 + issues_right_w <= w:
+            return candidate, True, True
+
+    # 2순위: 가장 간결한 티어(@<hostname> 포함)를 말줄임하되 Issues + 시각 유지
+    compact_left = " " + title_text + tiers[-1]
+    if min_left_w + 1 + issues_right_w <= w:
+        left_budget = max(min_left_w, w - 1 - issues_right_w)
+        return _truncate_display(compact_left, left_budget), True, True
+
+    # 3순위: 아주 좁은 화면에서는 Issues 배지를 생략하고 시각만 유지
+    if min_left_w + 1 + ts_w <= w:
+        left_budget = max(min_left_w, w - 1 - ts_w)
+        return _truncate_display(compact_left, left_budget), False, True
+
+    return _truncate_display(compact_left, w), False, False
+
+
 def _draw_top_header(
     win: "curses._CursesWindow",
     w: int,
     title_text: str,
-    meta_text: str,
+    meta_tiers: Union[str, Sequence[str]],
     now_str: Optional[str] = None,
 ) -> Tuple[int, int]:
-    """dockmon 스타일 상단 타이틀 바(좌측 버전+백엔드, 우측 Issues 배지 + 실시간 시각)를 그립니다."""
+    """dockmon 스타일 상단 타이틀 바(좌측 버전+@hostname+백엔드, 우측 Issues 배지 + 실시간 시각)를 그립니다."""
     if w <= 0:
         return (-1, -1)
 
@@ -1991,28 +2087,7 @@ def _draw_top_header(
     issues_sep = " | "
     issues_right = issues_lbl + issues_sep + ts_str
 
-    left_full = " " + title_text + meta_text
-    min_left_w = _display_width(" " + title_text)
-
-    show_issues = False
-    show_ts = False
-    left_render = left_full
-
-    if _display_width(left_full) + 1 + _display_width(issues_right) <= w:
-        show_issues = True
-        show_ts = True
-    elif min_left_w + 1 + _display_width(issues_right) <= w:
-        show_issues = True
-        show_ts = True
-        left_budget = max(min_left_w, w - 1 - _display_width(issues_right))
-        left_render = _truncate_display(left_full, left_budget)
-    elif min_left_w + 1 + _display_width(ts_str) <= w:
-        show_ts = True
-        left_budget = max(min_left_w, w - 1 - _display_width(ts_str))
-        left_render = _truncate_display(left_full, left_budget)
-    else:
-        left_render = _truncate_display(left_full, w)
-
+    left_render, show_issues, show_ts = _select_top_header_layout(w, title_text, meta_tiers, ts_str)
     right_render = issues_right if show_issues else (ts_str if show_ts else "")
     gap = max(0, w - _display_width(left_render) - _display_width(right_render))
     full_line = _pad_display(left_render + (" " * gap) + right_render, w)
@@ -2362,6 +2437,7 @@ class NicDashboardTUI:
         self.status_is_err = False
         self.status_expire_at = 0.0
         self.issues_span: Tuple[int, int] = (-1, -1)
+        self.hostname = _detect_hostname()
         self.nics: List[NicInfo] = []
         self.prev_counters: Dict[str, NicCounters] = {}
         self.rates: Dict[str, NicRate] = {}
@@ -2684,11 +2760,13 @@ class NicDashboardTUI:
             stdscr.refresh()
             return
 
-        # 상단 타이틀 바 (dockmon 스타일)
-        header_meta = f" | Backend: {self.adapter.info.name}"
-        if self.focus_monitor and self.nics:
-            header_meta += " | Focus Monitor"
-        self.issues_span = _draw_top_header(stdscr, w, f"nicctl {SCRIPT_FILE_VERSION}", header_meta)
+        # 상단 타이틀 바 (dockmon 스타일: @<hostname> 우선 반응형 축약)
+        meta_tiers = _build_header_meta_tiers(
+            self.hostname,
+            self.adapter.info,
+            focus_monitor=bool(self.focus_monitor and self.nics),
+        )
+        self.issues_span = _draw_top_header(stdscr, w, f"nicctl {SCRIPT_FILE_VERSION}", meta_tiers)
 
         if self.focus_monitor and self.nics:
             self._draw_focus_monitor(stdscr, h, w)
