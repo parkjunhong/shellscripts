@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 import base64
-import curses
 from dataclasses import dataclass, field
 import hashlib
 import json
@@ -23,6 +22,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import shutil
 import signal
 import struct
@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import unicodedata
 
 
-SCRIPT_FILE_VERSION = "2026.12.17.5"
+SCRIPT_FILE_VERSION = "2026.12.17.6"
 CONFIG_SCHEMA_VERSION = "1.0"
 MASKED_CREDENTIAL = "****************"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -55,11 +55,10 @@ _DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]+$")
 _VAR_BARE_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _VAR_BRACED_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
-# curses 종료 직후 VTE/xterm 스크롤 영역(DECSTBM), 마우스 추적, 커서·속성 완전 복구 시퀀스
+# Direct ANSI TUI 종료 직후 마우스 추적·Synchronized Update 해제, Auto-Wrap/커서/속성 및 Alt-Screen 완전 복구 시퀀스
 _TERMINAL_RESTORE_SEQ = (
     "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2004l"
-    "\x1b7\x1b[r\x1b8"
-    "\x1b[0m\x1b[?25h"
+    "\x1b[?7h\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l"
 )
 
 _NON_ASCII_SHORTCUT_TO_ASCII: Dict[str, str] = {
@@ -299,8 +298,11 @@ def sanitize_display_text(text: str) -> str:
 
 
 def char_display_width(ch: str) -> int:
-    """단일 문자의 터미널 표시 폭(0, 1, 2)을 반환합니다."""
-    if unicodedata.combining(ch):
+    """단일 문자의 터미널 표시 폭(0, 1, 2)을 반환합니다 (결합문자·Variation Selector 0폭 보정)."""
+    if not ch:
+        return 0
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Me", "Cf") or unicodedata.combining(ch):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
 
@@ -401,7 +403,7 @@ def normalize_shortcut_key(ch: Any) -> Tuple[Any, Optional[str]]:
     if cp == 0x3000:
         return " ", None
     if 0xAC00 <= cp <= 0xD7A3:
-        return None, f"ℹ️ 한글 조합 입력('{ch}')은 단축키로 실행되지 않습니다 (단일 자모 또는 한/영 전환 권장)"
+        return None, f"[i] 한글 조합 입력('{ch}')은 단축키로 실행되지 않습니다 (단일 자모 또는 한/영 전환 권장)"
     return ch, None
 
 
@@ -1308,9 +1310,9 @@ def ensure_masterkey_md5(repo: ConfigRepository, masterkey_path: Path) -> Path:
     current_md5 = file_md5
     while True:
         print("\n" + "=" * 76, file=sys.stderr)
-        print(f"⚙️  masterkey_file              : {current_path}", file=sys.stderr)
-        print(f"⚙️  masterkey_file.md5          : {current_md5}", file=sys.stderr)
-        print(f"⚙️  configuration.masterkey_md5 : {config_md5}", file=sys.stderr)
+        print(f" - masterkey_file              : {current_path}", file=sys.stderr)
+        print(f" - masterkey_file.md5          : {current_md5}", file=sys.stderr)
+        print(f" - configuration.masterkey_md5 : {config_md5}", file=sys.stderr)
         print("=" * 76, file=sys.stderr)
         print("❗ MASTERKEY_FILE 과 configuration.masterkey_md5 값이 일치하지 않습니다.", file=sys.stderr)
         print("   일치하는 masterkey 파일 경로를 입력해 주세요. (Enter=취소)\n", file=sys.stderr)
@@ -1350,7 +1352,7 @@ def print_connect_card(conn: Connection, username: str, expanded_key_path: str =
             f"키   : {expanded_key_path}",
         ]
     else:
-        title = " ⚠️  경고: sshpass + Password 방식 접속 "
+        title = " [!] 경고: sshpass + Password 방식 접속 "
         border_clr = "\033[33m" if is_tty else ""
         detail_lines = [
             f"대상 : [{conn.group}] {conn.name}  ->  {username}@{conn.host}:{conn.port}",
@@ -1424,95 +1426,61 @@ def execute_ssh_connection(selected: IndexedConnection, crypto: CryptoEngine) ->
 
 
 # ==============================================================================
-# [Curses Low-Level Drawing Helpers]
+# [Pure Python Direct ANSI Cell-Grid TUI Engine (Zero ncurses / macOS & Linux)]
 # ==============================================================================
 
+KEY_UP = -101
+KEY_DOWN = -102
+KEY_LEFT = -103
+KEY_RIGHT = -104
+KEY_PPAGE = -105
+KEY_NPAGE = -106
+KEY_HOME = -107
+KEY_END = -108
+KEY_ENTER = -109
+KEY_BACKSPACE = -110
+KEY_BTAB = -111
+KEY_DC = -112
+KEY_F1 = -121
+KEY_F2 = -122
+KEY_F3 = -123
+KEY_F4 = -124
+KEY_RESIZE = -130
+KEY_MOUSE = -131
 
-def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
-    try:
-        max_y, max_x = win.getmaxyx()
-        if y < 0 or y >= max_y or x < 0 or x >= max_x:
-            return
-        avail = max_x - x - 1
-        if avail <= 0:
-            return
-        clipped = truncate_to_width(text, avail)
-        win.addstr(y, x, clipped, attr)
-    except curses.error:
-        pass
+# ANSI SGR 스타일 상수 (macOS iTerm2/Terminal.app · Linux VTE/tmux 공통)
+S_RESET = ""
+S_BOLD = "1"
+S_DIM = "2"
+S_REV = "7"
+S_BAR = "1;37;44"           # 상/하단 파란 상태바 (흰색 굵게 on 파랑)
+S_SEL = "1;37;44"           # 선택 행 하이라이트 (흰색 굵게 on 파랑)
+S_GREEN = "32"              # 일반 초록
+S_GREEN_B = "1;32"          # KEY 배지 / 성공 / 그룹
+S_GREEN_D = "2;32"          # 그룹 구분선 (초록 흐리게)
+S_YELLOW = "33"             # 일반 노랑
+S_YELLOW_B = "1;33"         # PWD 배지 / 비표준 포트 / 경고 / 그룹
+S_YELLOW_D = "2;33"         # 그룹 구분선 (노랑 흐리게)
+S_CYAN = "36"               # 필터 힌트
+S_CYAN_B = "1;36"           # # 인덱스 / 상세줄 / 테두리 / 그룹
+S_CYAN_D = "2;36"           # 그룹 구분선 (시안 흐리게)
+S_CYAN_BU = "1;4;36"        # 컬럼 헤더 (시안 굵게 밑줄)
+S_MAGENTA = "35"            # 평문 credential
+S_MAGENTA_B = "1;35"        # 그룹 (마젠타)
+S_MAGENTA_D = "2;35"        # 그룹 구분선 (마젠타 흐리게)
+S_BLUE_B = "1;34"           # Host (밝은 파랑 굵게) / 그룹
+S_BLUE_D = "2;34"           # 그룹 구분선 (파랑 흐리게)
+S_WHITE_B = "1;37"          # default 그룹
+S_WHITE_D = "2;37"          # default 그룹 구분선
+S_RED_B = "1;31"            # 오류 / 삭제 경고 테두리
+S_ISSUES = "1;37;41"        # 상단 빨간 Issues 배지 (흰색 굵게 on 빨강)
+S_AUTHOR = "1;30;43"        # 하단 노란 제작자 배지 (검정 굵게 on 노랑)
+S_ARROW = "33;44"           # 하단 Powerline 전환 화살표 (노랑 on 파랑)
+S_BADGE_GREEN = "1;30;42"   # 모달 초록 타이틀 배지 (dockmon 스타일)
+S_BADGE_CYAN = "1;30;46"    # 모달 포커스 입력칸 / 시안 배지
 
-
-def _safe_addstr_exact(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
-    """우측 끝열까지 정확히 그려야 하는 배지 등에 사용합니다 (하단 끝셀은 insstr 안전 처리)."""
-    max_y, max_x = win.getmaxyx()
-    if y < 0 or y >= max_y or x < 0 or x >= max_x:
-        return
-    avail = max_x - x
-    clipped = truncate_to_width(text, avail)
-    if not clipped:
-        return
-    try:
-        if y == max_y - 1 and x + disp_width(clipped) >= max_x:
-            win.insstr(y, x, clipped, attr)
-        else:
-            win.addstr(y, x, clipped, attr)
-    except curses.error:
-        pass
-
-
-def _fill_row_bg(win: Any, y: int, attr: int) -> None:
-    max_y, max_x = win.getmaxyx()
-    if y < 0 or y >= max_y or max_x <= 0:
-        return
-    try:
-        if max_x > 1:
-            win.addstr(y, 0, " " * (max_x - 1), attr)
-    except curses.error:
-        pass
-    try:
-        win.chgat(y, 0, -1, attr)
-    except curses.error:
-        pass
-
-
-def _draw_segments_windowed(
-    win: Any,
-    y: int,
-    segments: Sequence[Tuple[str, int]],
-    horiz_offset: int,
-    max_w: int,
-) -> None:
-    if max_w <= 0:
-        return
-    src_col = 0
-    dst_col = 0
-    for seg_text, seg_attr in segments:
-        if dst_col >= max_w:
-            break
-        piece_chars: List[str] = []
-        piece_start_x = dst_col
-        for ch in seg_text:
-            cw = char_display_width(ch)
-            if src_col + cw <= horiz_offset:
-                src_col += cw
-                continue
-            if src_col < horiz_offset < src_col + cw:
-                if dst_col + 1 <= max_w:
-                    piece_chars.append(" ")
-                    dst_col += 1
-                src_col += cw
-                continue
-            if dst_col + cw > max_w:
-                dst_col = max_w
-                break
-            piece_chars.append(ch)
-            dst_col += cw
-            src_col += cw
-        if piece_chars:
-            try:
-                win.addstr(y, piece_start_x, "".join(piece_chars), seg_attr)
-            except curses.error:
-                pass
+_SGR_MOUSE_RE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+_CSI_SEQ_RE = re.compile(rb"^\x1b\[([0-9;?]*)([A-Za-z~])")
 
 
 def _format_file_size(size: int) -> str:
@@ -1523,13 +1491,575 @@ def _format_file_size(size: int) -> str:
     return f"{size / (1024 * 1024):.1f}M"
 
 
+class AnsiCanvas:
+    """ncurses를 전혀 사용하지 않는 h x w 2차원 셀 그리드 프레임 버퍼입니다.
+
+    한글 등 전각 문자(표시 폭 2)를 (ch, style) + ("", style) 연속 셀 쌍으로 관리하여
+    macOS iTerm2/Terminal.app 및 Linux VTE/tmux에서 줄바꿈·잔상·모달 테두리 깨짐을 원천 차단합니다.
+    """
+
+    def __init__(self, h: int, w: int) -> None:
+        self.h = max(1, h)
+        self.w = max(1, w)
+        self.chars: List[List[str]] = [[" "] * self.w for _ in range(self.h)]
+        self.styles: List[List[str]] = [[""] * self.w for _ in range(self.h)]
+
+    def clear(self, style: str = "") -> None:
+        for y in range(self.h):
+            self.chars[y] = [" "] * self.w
+            self.styles[y] = [style] * self.w
+
+    def _break_wide_at(self, y: int, x: int) -> None:
+        """(y, x) 위치가 기존 전각 문자의 1번째 또는 2번째 셀이면 짝 셀을 공백으로 정리합니다."""
+        row_c = self.chars[y]
+        if row_c[x] == "":
+            if x > 0:
+                row_c[x - 1] = " "
+            row_c[x] = " "
+        elif x + 1 < self.w and row_c[x + 1] == "":
+            row_c[x + 1] = " "
+
+    def set_cell(self, y: int, x: int, ch: str, style: str = "") -> int:
+        """(y, x)에 단일 문자 ch를 배치하고 소비한 표시 폭(0, 1, 2)을 반환합니다."""
+        if y < 0 or y >= self.h or x < 0 or x >= self.w:
+            return 0
+        cw = char_display_width(ch)
+        if cw == 0:
+            return 0
+        row_c = self.chars[y]
+        row_s = self.styles[y]
+        if cw == 2:
+            if x + 1 >= self.w:
+                self._break_wide_at(y, x)
+                row_c[x] = " "
+                row_s[x] = style
+                return 1
+            self._break_wide_at(y, x)
+            self._break_wide_at(y, x + 1)
+            row_c[x] = ch
+            row_s[x] = style
+            row_c[x + 1] = ""
+            row_s[x + 1] = style
+            return 2
+        self._break_wide_at(y, x)
+        row_c[x] = ch
+        row_s[x] = style
+        return 1
+
+    def fill_row(self, y: int, style: str = "") -> None:
+        if 0 <= y < self.h:
+            self.chars[y] = [" "] * self.w
+            self.styles[y] = [style] * self.w
+
+    def fill_rect(self, top: int, left: int, mh: int, mw: int, style: str = "") -> None:
+        y0 = max(0, top)
+        y1 = min(self.h, top + mh)
+        x0 = max(0, left)
+        x1 = min(self.w, left + mw)
+        if y0 >= y1 or x0 >= x1:
+            return
+        for y in range(y0, y1):
+            self._break_wide_at(y, x0)
+            self._break_wide_at(y, x1 - 1)
+            row_c = self.chars[y]
+            row_s = self.styles[y]
+            for x in range(x0, x1):
+                row_c[x] = " "
+                row_s[x] = style
+
+    def put_str(
+        self,
+        y: int,
+        x: int,
+        text: str,
+        style: str = "",
+        max_w: Optional[int] = None,
+        exact_right: bool = False,
+    ) -> int:
+        """(y, x)부터 문자열을 표시 폭 제한 내에서 기록하고 최종 x 좌표를 반환합니다."""
+        if y < 0 or y >= self.h or x >= self.w:
+            return x
+        avail = (self.w - x) if exact_right else max(0, self.w - x)
+        if max_w is not None:
+            avail = min(avail, max_w)
+        if avail <= 0:
+            return x
+        clipped = truncate_to_width(text, avail) if disp_width(text) > avail else text
+        cur_x = x
+        limit_x = min(self.w, x + avail)
+        for ch in clipped:
+            cw = char_display_width(ch)
+            if cw == 0:
+                continue
+            if cur_x + cw > limit_x:
+                break
+            adv = self.set_cell(y, cur_x, ch, style)
+            cur_x += adv
+        return cur_x
+
+    def put_segments_windowed(
+        self,
+        y: int,
+        segments: Sequence[Tuple[str, str]],
+        horiz_offset: int,
+        max_w: int,
+    ) -> None:
+        if y < 0 or y >= self.h or max_w <= 0:
+            return
+        limit = min(self.w, max_w)
+        src_col = 0
+        dst_col = 0
+        for seg_text, seg_style in segments:
+            if dst_col >= limit:
+                break
+            for ch in seg_text:
+                cw = char_display_width(ch)
+                if cw == 0:
+                    continue
+                if src_col + cw <= horiz_offset:
+                    src_col += cw
+                    continue
+                if src_col < horiz_offset < src_col + cw:
+                    if dst_col + 1 <= limit:
+                        self.set_cell(y, dst_col, " ", seg_style)
+                        dst_col += 1
+                    src_col += cw
+                    continue
+                if dst_col + cw > limit:
+                    dst_col = limit
+                    break
+                self.set_cell(y, dst_col, ch, seg_style)
+                dst_col += cw
+                src_col += cw
+
+    def draw_box(self, top: int, left: int, mh: int, mw: int, style: str = S_CYAN_B) -> None:
+        if mh < 2 or mw < 2:
+            return
+        right = left + mw - 1
+        bottom = top + mh - 1
+        self.set_cell(top, left, "┌", style)
+        self.set_cell(top, right, "┐", style)
+        self.set_cell(bottom, left, "└", style)
+        self.set_cell(bottom, right, "┘", style)
+        for x in range(left + 1, right):
+            self.set_cell(top, x, "─", style)
+            self.set_cell(bottom, x, "─", style)
+        for y in range(top + 1, bottom):
+            self.set_cell(y, left, "│", style)
+            self.set_cell(y, right, "│", style)
+
+    def render_rows(self) -> List[str]:
+        """각 행을 인접 동일 스타일이 병합된 최소 ANSI 문자열 리스트로 직렬화합니다."""
+        out_rows: List[str] = []
+        for y in range(self.h):
+            row_c = self.chars[y]
+            row_s = self.styles[y]
+            parts: List[str] = []
+            cur_style = ""
+            for x in range(self.w):
+                ch = row_c[x]
+                if ch == "":
+                    continue
+                st = row_s[x]
+                if st != cur_style:
+                    parts.append(f"\x1b[0;{st}m" if st else "\x1b[0m")
+                    cur_style = st
+                parts.append(ch)
+            if cur_style:
+                parts.append("\x1b[0m")
+            out_rows.append("".join(parts))
+        return out_rows
+
+
+class CanvasView:
+    """모달 대화창이 전체 AnsiCanvas의 지정 사각 영역에 상대 좌표로 그릴 수 있게 하는 뷰입니다."""
+
+    def __init__(self, canvas: AnsiCanvas, top: int, left: int, mh: int, mw: int) -> None:
+        self.canvas = canvas
+        self.top = top
+        self.left = left
+        self.mh = mh
+        self.mw = mw
+
+    def clear(self, style: str = "") -> None:
+        self.canvas.fill_rect(self.top, self.left, self.mh, self.mw, style)
+
+    def box(self, style: str = S_CYAN_B) -> None:
+        self.canvas.draw_box(self.top, self.left, self.mh, self.mw, style)
+
+    def put(self, ry: int, rx: int, text: str, style: str = "", max_w: Optional[int] = None) -> int:
+        if ry < 0 or ry >= self.mh or rx < 0 or rx >= self.mw:
+            return rx
+        # 테두리 안쪽(mw - 1) 보호: rx가 0행 타이틀이 아닌 본문이면 우측 테두리 직전까지 클리핑
+        inner_limit = max(0, self.mw - rx - 1) if ry > 0 and ry < self.mh - 1 else max(0, self.mw - rx)
+        avail = inner_limit if max_w is None else min(inner_limit, max_w)
+        if avail <= 0:
+            return rx
+        end_x = self.canvas.put_str(self.top + ry, self.left + rx, text, style, max_w=avail, exact_right=True)
+        return end_x - self.left
+
+    def to_global(self, ry: int, rx: int) -> Tuple[int, int]:
+        gy = max(0, min(self.canvas.h - 1, self.top + ry))
+        gx = max(0, min(self.canvas.w - 1, self.left + rx))
+        return gy, gx
+
+
+class AnsiTerminal:
+    """termios + Alt-Screen + Synchronized Output + UTF-8/CSI/SS3/SGR Mouse 입력을 담당하는 순수 표준 라이브러리 터미널 제어기."""
+
+    def __init__(self) -> None:
+        self.stdin_fd = sys.stdin.fileno()
+        self.stdout_fd = sys.stdout.fileno()
+        self._orig_termios: Optional[List[Any]] = None
+        self._orig_sigwinch: Any = None
+        self._resized = False
+        self._rx_buf = bytearray()
+        self._prev_rows: List[str] = []
+        self._prev_size: Tuple[int, int] = (0, 0)
+        self.last_mouse: Tuple[int, int, int] = (-1, -1, 0)
+
+    def _on_sigwinch(self, _signum: int, _frame: Any) -> None:
+        self._resized = True
+
+    def get_size(self) -> Tuple[int, int]:
+        for fd in (self.stdout_fd, sys.stderr.fileno(), self.stdin_fd):
+            try:
+                sz = os.get_terminal_size(fd)
+                if sz.lines > 0 and sz.columns > 0:
+                    return sz.lines, sz.columns
+            except OSError:
+                continue
+        return 24, 80
+
+    def _write_all(self, data: bytes) -> None:
+        view = memoryview(data)
+        total = 0
+        while total < len(data):
+            try:
+                written = os.write(self.stdout_fd, view[total:])
+                if written <= 0:
+                    break
+                total += written
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+
+    def enter(self) -> None:
+        try:
+            locale.setlocale(locale.LC_ALL, "")
+        except locale.Error:
+            pass
+        self._orig_termios = termios.tcgetattr(self.stdin_fd)
+        raw = termios.tcgetattr(self.stdin_fd)
+        # cbreak 유사 Raw 설정: ICANON/ECHO/IXON/IXOFF/IEXTEN 해제 (Ctrl+S, Ctrl+O 통과), ISIG 유지 (Ctrl+C 처리)
+        raw[0] &= ~(termios.IXON | termios.IXOFF | termios.ICRNL | termios.INLCR | termios.IGNCR)
+        raw[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)
+        raw[3] |= termios.ISIG
+        raw[6][termios.VMIN] = 1
+        raw[6][termios.VTIME] = 0
+        termios.tcsetattr(self.stdin_fd, termios.TCSANOW, raw)
+
+        try:
+            self._orig_sigwinch = signal.getsignal(signal.SIGWINCH)
+            signal.signal(signal.SIGWINCH, self._on_sigwinch)
+        except Exception:
+            self._orig_sigwinch = None
+
+        self._prev_rows = []
+        self._prev_size = self.get_size()
+        # Alt-Screen 진입 + 커서 숨김 + SGR 마우스 클릭/휠 활성화
+        self._write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[0m\x1b[2J\x1b[H")
+
+    def exit(self) -> None:
+        if self._orig_sigwinch is not None:
+            try:
+                signal.signal(signal.SIGWINCH, self._orig_sigwinch)
+            except Exception:
+                pass
+            self._orig_sigwinch = None
+        try:
+            self._write_all(_TERMINAL_RESTORE_SEQ.encode("ascii"))
+        except Exception:
+            pass
+        if self._orig_termios is not None:
+            try:
+                termios.tcsetattr(self.stdin_fd, termios.TCSADRAIN, self._orig_termios)
+            except Exception:
+                pass
+            self._orig_termios = None
+
+    def present(
+        self,
+        canvas: AnsiCanvas,
+        full_redraw: bool = False,
+        cursor_pos: Optional[Tuple[int, int]] = None,
+    ) -> None:
+        """Synchronized Update(\x1b[?2026h..l)로 변경된 행만 단일 os.write()로 원자적 출력합니다."""
+        cur_rows = canvas.render_rows()
+        size = (canvas.h, canvas.w)
+        force = full_redraw or (size != self._prev_size) or (len(self._prev_rows) != canvas.h)
+
+        chunks: List[str] = ["\x1b[?2026h\x1b[?25l\x1b[?7l"]
+        if force:
+            chunks.append("\x1b[0m\x1b[2J")
+            for y, row_str in enumerate(cur_rows):
+                chunks.append(f"\x1b[{y + 1};1H{row_str}\x1b[0m\x1b[K")
+        else:
+            for y, row_str in enumerate(cur_rows):
+                if row_str != self._prev_rows[y]:
+                    chunks.append(f"\x1b[{y + 1};1H{row_str}\x1b[0m\x1b[K")
+
+        if cursor_pos is not None:
+            cy, cx = cursor_pos
+            cy = max(0, min(canvas.h - 1, cy))
+            cx = max(0, min(canvas.w - 1, cx))
+            chunks.append(f"\x1b[{cy + 1};{cx + 1}H\x1b[?25h")
+
+        chunks.append("\x1b[?7h\x1b[?2026l")
+        self._write_all("".join(chunks).encode("utf-8", errors="replace"))
+        self._prev_rows = cur_rows
+        self._prev_size = size
+
+    def poll_resized(self) -> bool:
+        live = self.get_size()
+        if self._resized or live != self._prev_size:
+            self._resized = False
+            return True
+        return False
+
+    def _read_more(self, timeout_sec: float) -> bool:
+        try:
+            r, _, _ = select.select([self.stdin_fd], [], [], max(0.0, timeout_sec))
+        except InterruptedError:
+            return False
+        except OSError:
+            return False
+        if not r:
+            return False
+        try:
+            chunk = os.read(self.stdin_fd, 4096)
+        except InterruptedError:
+            return False
+        except OSError:
+            return False
+        if chunk:
+            self._rx_buf.extend(chunk)
+            return True
+        return False
+
+    def _decode_escape(self) -> Any:
+        # 단독 ESC인지 제어 시퀀스인지 25ms 판별 (macOS/SSH 지연 대응)
+        if len(self._rx_buf) == 1:
+            self._read_more(0.025)
+        if len(self._rx_buf) == 1:
+            del self._rx_buf[0]
+            return "\x1b"
+
+        b1 = self._rx_buf[1]
+        # SS3 시퀀스: \x1bO + 1바이트 (iTerm2 / xterm / Terminal.app F1~F4, 방향키)
+        if b1 == ord("O"):
+            if len(self._rx_buf) < 3:
+                self._read_more(0.02)
+            if len(self._rx_buf) >= 3:
+                b2 = self._rx_buf[2]
+                del self._rx_buf[:3]
+                ss3_map = {
+                    ord("A"): KEY_UP,
+                    ord("B"): KEY_DOWN,
+                    ord("C"): KEY_RIGHT,
+                    ord("D"): KEY_LEFT,
+                    ord("H"): KEY_HOME,
+                    ord("F"): KEY_END,
+                    ord("P"): KEY_F1,
+                    ord("Q"): KEY_F2,
+                    ord("R"): KEY_F3,
+                    ord("S"): KEY_F4,
+                }
+                return ss3_map.get(b2, None)
+            del self._rx_buf[:2]
+            return None
+
+        # CSI 시퀀스: \x1b[...
+        if b1 == ord("["):
+            if len(self._rx_buf) < 3:
+                self._read_more(0.02)
+            # SGR 마우스 (\x1b[<btn;x;yM 또는 m)
+            if len(self._rx_buf) >= 3 and self._rx_buf[2] == ord("<"):
+                for _ in range(3):
+                    m = _SGR_MOUSE_RE.match(bytes(self._rx_buf))
+                    if m:
+                        del self._rx_buf[: m.end()]
+                        btn = int(m.group(1))
+                        col = int(m.group(2)) - 1
+                        row = int(m.group(3)) - 1
+                        is_press = m.group(4) == b"M"
+                        if is_press:
+                            if btn == 64:
+                                return KEY_UP
+                            if btn == 65:
+                                return KEY_DOWN
+                            if btn == 0:
+                                self.last_mouse = (col, row, btn)
+                                return KEY_MOUSE
+                        return None
+                    if not self._read_more(0.015):
+                        break
+                # 미완성 시퀀스 소비
+                del self._rx_buf[:3]
+                return None
+
+            # X10 레거시 마우스 (\x1b[M + 3바이트)
+            if len(self._rx_buf) >= 3 and self._rx_buf[2] == ord("M"):
+                if len(self._rx_buf) < 6:
+                    self._read_more(0.02)
+                if len(self._rx_buf) >= 6:
+                    btn = self._rx_buf[3] - 32
+                    col = self._rx_buf[4] - 33
+                    row = self._rx_buf[5] - 33
+                    del self._rx_buf[:6]
+                    if btn == 64:
+                        return KEY_UP
+                    if btn == 65:
+                        return KEY_DOWN
+                    if btn == 0:
+                        self.last_mouse = (col, row, btn)
+                        return KEY_MOUSE
+                    return None
+                del self._rx_buf[:3]
+                return None
+
+            # Linux 콘솔 F1~F4 (\x1b[[A ~ \x1b[[D)
+            if len(self._rx_buf) >= 3 and self._rx_buf[2] == ord("["):
+                if len(self._rx_buf) < 4:
+                    self._read_more(0.02)
+                if len(self._rx_buf) >= 4:
+                    b3 = self._rx_buf[3]
+                    del self._rx_buf[:4]
+                    return {ord("A"): KEY_F1, ord("B"): KEY_F2, ord("C"): KEY_F3, ord("D"): KEY_F4}.get(b3, None)
+                del self._rx_buf[:3]
+                return None
+
+            # 일반 CSI 시퀀스 (\x1b[params + final)
+            for _ in range(3):
+                m = _CSI_SEQ_RE.match(bytes(self._rx_buf))
+                if m:
+                    params = m.group(1).decode("ascii", errors="ignore")
+                    final = m.group(2).decode("ascii", errors="ignore")
+                    del self._rx_buf[: m.end()]
+                    if final == "A":
+                        return KEY_UP
+                    if final == "B":
+                        return KEY_DOWN
+                    if final == "C":
+                        return KEY_RIGHT
+                    if final == "D":
+                        return KEY_LEFT
+                    if final == "H":
+                        return KEY_HOME
+                    if final == "F":
+                        return KEY_END
+                    if final == "Z":
+                        return KEY_BTAB
+                    if final == "P":
+                        return KEY_F1
+                    if final == "Q":
+                        return KEY_F2
+                    if final == "R":
+                        return KEY_F3
+                    if final == "S":
+                        return KEY_F4
+                    if final == "~":
+                        first_p = params.split(";")[0] if params else ""
+                        tilde_map = {
+                            "1": KEY_HOME,
+                            "3": KEY_DC,
+                            "4": KEY_END,
+                            "5": KEY_PPAGE,
+                            "6": KEY_NPAGE,
+                            "7": KEY_HOME,
+                            "8": KEY_END,
+                            "11": KEY_F1,
+                            "12": KEY_F2,
+                            "13": KEY_F3,
+                            "14": KEY_F4,
+                        }
+                        return tilde_map.get(first_p, None)
+                    return None
+                if not self._read_more(0.015):
+                    break
+            del self._rx_buf[:2]
+            return None
+
+        # 기타 ESC + 단일 문자(Alt 조합 등)는 ESC만 소비
+        del self._rx_buf[0]
+        return "\x1b"
+
+    def read_key(self, timeout_ms: int = 80) -> Any:
+        """키 이벤트 또는 KEY_RESIZE / KEY_MOUSE / None(타임아웃)을 반환합니다."""
+        if self.poll_resized():
+            return KEY_RESIZE
+
+        if not self._rx_buf:
+            got = self._read_more(timeout_ms / 1000.0)
+            if self.poll_resized():
+                return KEY_RESIZE
+            if not got:
+                return None
+
+        while self._rx_buf:
+            b0 = self._rx_buf[0]
+            if b0 == 0x1B:
+                res = self._decode_escape()
+                if res is not None:
+                    return res
+                continue
+            if b0 == 0x03:  # Ctrl+C
+                del self._rx_buf[0]
+                raise KeyboardInterrupt()
+            if b0 in (0x0D, 0x0A):  # Enter (\r / \n)
+                del self._rx_buf[0]
+                return KEY_ENTER
+            if b0 in (0x7F, 0x08):  # Backspace
+                del self._rx_buf[0]
+                return KEY_BACKSPACE
+            if b0 < 0x80:
+                del self._rx_buf[0]
+                return chr(b0)
+
+            # UTF-8 다바이트 문자 (한글 완성형·자모 3바이트 등)
+            if (b0 & 0xE0) == 0xC0:
+                need = 2
+            elif (b0 & 0xF0) == 0xE0:
+                need = 3
+            elif (b0 & 0xF8) == 0xF0:
+                need = 4
+            else:
+                del self._rx_buf[0]
+                continue
+
+            while len(self._rx_buf) < need:
+                if not self._read_more(0.02):
+                    break
+            if len(self._rx_buf) < need:
+                del self._rx_buf[0]
+                continue
+            raw_ch = bytes(self._rx_buf[:need])
+            del self._rx_buf[:need]
+            try:
+                return raw_ch.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        return None
+
+
 # ==============================================================================
-# [Pure TUI Application (SshctlTUI)]
+# [Pure TUI Application (SshctlTUI — Direct ANSI Cell-Grid)]
 # ==============================================================================
 
 
 class SshctlTUI:
-    """sshctl Pure TUI 애플리케이션 (추가/수정/삭제/접속확인/F2설정/파일탐색기/Issues/실시간시계)."""
+    """sshctl Pure TUI 애플리케이션 (Direct ANSI 셀 그리드 — macOS/Linux ncurses 비의존)."""
 
     def __init__(
         self,
@@ -1552,7 +2082,6 @@ class SshctlTUI:
         self.scroll_top = 0
         self.horiz_offset = 0
         self._max_horiz = 0
-        self._last_size: Tuple[int, int] = (0, 0)
         self._last_clock_sec: int = -1
         self.status_msg = ""
         self._issues_x_range: Tuple[int, int] = (-1, -1)
@@ -1618,102 +2147,27 @@ class SshctlTUI:
         self.scroll_top = 0
 
     def run(self) -> Optional[IndexedConnection]:
-        """TUI를 실행하고 접속 확정된 연결(또는 종료 시 None)을 반환합니다.
-
-        종료 시 원본 termios 및 DECSTBM 스크롤 영역·마우스 모드를 완전히 복원합니다.
-        """
+        """Direct ANSI TUI를 실행하고 접속 확정된 연결(또는 종료 시 None)을 반환합니다."""
+        term = AnsiTerminal()
+        term.enter()
         try:
-            locale.setlocale(locale.LC_ALL, "")
-        except locale.Error:
-            pass
-        if hasattr(curses, "use_env"):
-            try:
-                curses.use_env(False)
-            except curses.error:
-                pass
-        if hasattr(curses, "set_escdelay"):
-            try:
-                curses.set_escdelay(25)
-            except curses.error:
-                pass
-
-        orig_termios = None
-        stdin_fd = sys.stdin.fileno()
-        try:
-            orig_termios = termios.tcgetattr(stdin_fd)
-        except Exception:
-            orig_termios = None
-
-        try:
-            return curses.wrapper(self._loop)
+            return self._loop(term)
         finally:
-            if orig_termios is not None:
-                try:
-                    termios.tcsetattr(stdin_fd, termios.TCSADRAIN, orig_termios)
-                except Exception:
-                    pass
-            try:
-                sys.stdout.write(_TERMINAL_RESTORE_SEQ)
-                sys.stdout.flush()
-            except Exception:
-                pass
+            term.exit()
 
-    def _init_colors(self) -> None:
-        if not curses.has_colors():
-            return
-        curses.start_color()
-        curses.use_default_colors()
-        curses.init_pair(1, curses.COLOR_WHITE, curses.COLOR_BLUE)     # Top/Bottom bar (dockmon 스타일)
-        curses.init_pair(2, curses.COLOR_WHITE, curses.COLOR_BLUE)     # Selected row
-        curses.init_pair(3, curses.COLOR_GREEN, -1)                    # KEY badge / success / group
-        curses.init_pair(4, curses.COLOR_YELLOW, -1)                   # PWD badge / custom port / warn / group
-        curses.init_pair(5, curses.COLOR_CYAN, -1)                     # # index / filter / detail / group
-        curses.init_pair(6, curses.COLOR_MAGENTA, -1)                  # Plaintext credential / group
-        curses.init_pair(7, curses.COLOR_BLUE, -1)                     # Host (bold bright blue)
-        curses.init_pair(8, curses.COLOR_WHITE, -1)                    # default group (bold)
-        curses.init_pair(9, curses.COLOR_RED, -1)                      # Error / delete border
-        curses.init_pair(10, curses.COLOR_WHITE, curses.COLOR_RED)     # Issues badge (상단 빨강 배지)
-        curses.init_pair(11, curses.COLOR_BLACK, curses.COLOR_YELLOW)  # Author badge (하단 노랑 배지)
-        curses.init_pair(12, curses.COLOR_YELLOW, curses.COLOR_BLUE)   # Powerline arrow transition (노랑 on 파랑)
-        curses.init_pair(13, curses.COLOR_BLACK, curses.COLOR_GREEN)   # Modal green title badge (dockmon 스타일)
-        curses.init_pair(14, curses.COLOR_BLACK, curses.COLOR_CYAN)    # Modal focused input / cyan badge
-
-    @staticmethod
-    def _get_live_terminal_size(stdscr: Any) -> Tuple[int, int]:
-        for stream in (sys.stdout, sys.stderr, sys.stdin):
-            try:
-                sz = os.get_terminal_size(stream.fileno())
-                if sz.lines > 0 and sz.columns > 0:
-                    return sz.lines, sz.columns
-            except OSError:
-                continue
-        return stdscr.getmaxyx()
-
-    def _sync_resize(self, stdscr: Any, force: bool = False) -> bool:
-        live_h, live_w = self._get_live_terminal_size(stdscr)
-        cur_h, cur_w = stdscr.getmaxyx()
-        changed = (live_h, live_w) != (cur_h, cur_w) or (live_h, live_w) != self._last_size
-        if not changed and not force:
-            return False
-        if (live_h, live_w) != (cur_h, cur_w):
-            try:
-                if hasattr(curses, "resizeterm"):
-                    curses.resizeterm(live_h, live_w)
-                elif hasattr(curses, "update_lines_cols"):
-                    curses.update_lines_cols()
-            except curses.error:
-                pass
-        self._last_size = stdscr.getmaxyx()
-        return True
-
-    def _group_attr(self, group_name: str) -> int:
-        if not curses.has_colors():
-            return curses.A_BOLD
+    def _group_styles(self, group_name: str) -> Tuple[str, str]:
+        """(그룹명 굵은 스타일, 구분선 흐린 스타일) 쌍을 반환합니다."""
         if group_name == "default":
-            return curses.color_pair(8) | curses.A_BOLD
-        palette = (5, 3, 6, 4, 7)
+            return S_WHITE_B, S_WHITE_D
+        palette = (
+            (S_CYAN_B, S_CYAN_D),
+            (S_GREEN_B, S_GREEN_D),
+            (S_MAGENTA_B, S_MAGENTA_D),
+            (S_YELLOW_B, S_YELLOW_D),
+            (S_BLUE_B, S_BLUE_D),
+        )
         slot = self._group_color_index.get(group_name, sum(ord(ch) for ch in group_name))
-        return curses.color_pair(palette[slot % len(palette)]) | curses.A_BOLD
+        return palette[slot % len(palette)]
 
     def _build_display_rows(self) -> Tuple[List[Tuple[str, Any, Any]], Dict[int, int]]:
         group_counts: Dict[str, int] = {}
@@ -1733,10 +2187,15 @@ class SshctlTUI:
         return display_rows, item_to_disp
 
     # ------------------------------------------------------------------
-    # [Modals: File Browser, Connection Add/Modify, Delete, Connect, Settings, Issues]
+    # [Modals: File Browser, Connection Add/Edit, Delete, Connect, Settings, Issues]
     # ------------------------------------------------------------------
 
-    def _open_file_browser_modal(self, stdscr: Any, start_path: str, title: str = " 파일 선택 ") -> Optional[Path]:
+    def _open_file_browser_modal(
+        self,
+        term: AnsiTerminal,
+        start_path: str,
+        title: str = " 파일 선택 ",
+    ) -> Optional[Path]:
         """디렉토리·숨김 파일을 탐색하여 파일을 선택하는 TUI 내부 파일 탐색기 모달."""
         p = resolve_path_abs(start_path) if start_path.strip() else Path.home()
         cur_dir = p if p.is_dir() else (p.parent if p.parent.is_dir() else Path.home())
@@ -1766,9 +2225,9 @@ class SshctlTUI:
                         is_d = False
                         sz_txt = "-"
                     if is_d:
-                        dirs.append((f"📁 {entry.name}/", entry, True, sz_txt))
+                        dirs.append((f"[DIR] {entry.name}/", entry, True, sz_txt))
                     else:
-                        files.append((f"📄 {entry.name}", entry, False, sz_txt))
+                        files.append((f"      {entry.name}", entry, False, sz_txt))
             except OSError as exc:
                 nonlocal err_msg
                 err_msg = f"디렉토리 읽기 실패: {exc}"
@@ -1777,41 +2236,29 @@ class SshctlTUI:
             return entries
 
         entries = load_entries(cur_dir)
-
-        try:
-            curses.curs_set(0)
-        except curses.error:
-            pass
+        force_full = True
 
         while True:
-            self._sync_resize(stdscr)
-            h, w = stdscr.getmaxyx()
+            h, w = term.get_size()
             mh = min(max(14, h - 4), 24)
             mw = min(max(54, w - 6), 92)
             if h < 12 or w < 50:
                 return None
 
+            canvas = self._render_main_canvas(h, w)
             top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
-            win = curses.newwin(mh, mw, top, left)
-            win.keypad(True)
-            win.erase()
-            b_attr = (curses.color_pair(5) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
-            try:
-                win.attron(b_attr)
-                win.box()
-                win.attroff(b_attr)
-            except curses.error:
-                pass
+            view = CanvasView(canvas, top, left, mh, mw)
+            view.clear()
+            view.box(S_CYAN_B)
+            view.put(0, 2, title, S_BADGE_CYAN)
 
-            badge_attr = (curses.color_pair(14) | curses.A_BOLD) if curses.has_colors() else curses.A_REVERSE
-            _safe_addstr(win, 0, 2, title, badge_attr)
             dir_disp = truncate_left_to_width(str(cur_dir), mw - 12)
-            _safe_addstr(win, 1, 2, f"경로: {dir_disp}", curses.color_pair(5) | curses.A_BOLD)
+            view.put(1, 2, f"경로: {dir_disp}", S_CYAN_B)
             if flt_mode:
-                _safe_addstr(win, 2, 2, f"필터> {flt}_", curses.color_pair(4) | curses.A_BOLD)
+                view.put(2, 2, f"필터> {flt}_", S_YELLOW_B)
             else:
                 h_tag = "표시" if show_hidden else "숨김"
-                _safe_addstr(win, 2, 2, f"항목 {len(entries)}개 | 숨김파일: {h_tag} ([.] 토글, [/] 필터)", curses.A_DIM)
+                view.put(2, 2, f"항목 {len(entries)}개 | 숨김파일: {h_tag} ([.] 토글, [/] 필터)", S_DIM)
 
             list_h = max(1, mh - 6)
             if sel >= len(entries):
@@ -1827,37 +2274,40 @@ class SshctlTUI:
                 name_max = max(10, mw - 14)
                 line = f"{pad_right_width(truncate_to_width(label, name_max), name_max)}  {sz_txt:>6}"
                 if abs_idx == sel:
-                    _safe_addstr(win, ry, 2, pad_right_width(line, mw - 4), curses.color_pair(2) | curses.A_BOLD)
+                    view.put(ry, 2, pad_right_width(line, mw - 4), S_SEL)
                 else:
-                    attr = (curses.color_pair(4) | curses.A_BOLD) if is_d else 0
-                    _safe_addstr(win, ry, 2, line, attr)
+                    view.put(ry, 2, line, S_YELLOW_B if is_d else S_RESET)
 
             if err_msg:
-                _safe_addstr(win, mh - 3, 2, err_msg, curses.color_pair(9) | curses.A_BOLD)
-            _safe_addstr(win, mh - 2, 2, "[↑/↓] 이동  [Enter] 열기/선택  [Backspace] 상위  [.] 숨김토글  [Esc] 취소", curses.A_DIM)
-            win.refresh()
+                view.put(mh - 3, 2, err_msg, S_RED_B)
+            view.put(mh - 2, 2, "[↑/↓] 이동  [Enter] 열기/선택  [Backspace] 상위  [.] 숨김토글  [Esc] 취소", S_DIM)
+
+            term.present(canvas, full_redraw=force_full)
+            force_full = False
 
             try:
-                key = win.get_wch()
+                key = term.read_key(100)
             except KeyboardInterrupt:
                 return None
-            except curses.error:
+            if key is None:
                 continue
 
             err_msg = ""
-            if key == curses.KEY_RESIZE:
-                self._sync_resize(stdscr, force=True)
+            if key == KEY_RESIZE:
+                force_full = True
+                continue
+            if key == KEY_MOUSE:
                 continue
 
             if flt_mode:
-                if key in ("\n", "\r", curses.KEY_ENTER):
+                if key == KEY_ENTER:
                     flt_mode = False
                 elif key == "\x1b":
                     flt_mode = False
                     flt = ""
                     entries = load_entries(cur_dir)
                     sel = scroll = 0
-                elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+                elif key == KEY_BACKSPACE:
                     flt = flt[:-1]
                     entries = load_entries(cur_dir)
                     sel = scroll = 0
@@ -1878,28 +2328,28 @@ class SshctlTUI:
                 entries = load_entries(cur_dir)
                 sel = scroll = 0
                 continue
-            if norm_k in (curses.KEY_UP, "k"):
+            if norm_k in (KEY_UP, "k"):
                 if sel > 0:
                     sel -= 1
                 continue
-            if norm_k in (curses.KEY_DOWN, "j"):
+            if norm_k in (KEY_DOWN, "j"):
                 if sel < len(entries) - 1:
                     sel += 1
                 continue
-            if key == curses.KEY_PPAGE:
+            if key == KEY_PPAGE:
                 sel = max(0, sel - list_h)
                 continue
-            if key == curses.KEY_NPAGE:
+            if key == KEY_NPAGE:
                 sel = min(max(0, len(entries) - 1), sel + list_h)
                 continue
-            if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            if key == KEY_BACKSPACE:
                 if cur_dir.parent != cur_dir:
                     cur_dir = cur_dir.parent
                     flt = ""
                     entries = load_entries(cur_dir)
                     sel = scroll = 0
                 continue
-            if key in ("\n", "\r", curses.KEY_ENTER):
+            if key == KEY_ENTER:
                 if not entries:
                     continue
                 _lbl, chosen_path, is_d, _sz = entries[sel]
@@ -1913,7 +2363,7 @@ class SshctlTUI:
 
     def _open_connection_form_modal(
         self,
-        stdscr: Any,
+        term: AnsiTerminal,
         existing: Optional[IndexedConnection] = None,
     ) -> bool:
         """신규 추가(existing=None) 또는 기존 수정(existing!=None)을 TUI 내부 대화창 모달로 수행합니다."""
@@ -1927,20 +2377,21 @@ class SshctlTUI:
             values = ["default", "", "ipv4", "", "22", "", "password", ""]
 
         labels = [
-            "📁 group",
-            "📛 name",
-            "🌐 host_type",
-            "🌍 host",
-            "🔌 port",
-            "👤 username",
-            "🔐 auth_type",
-            "🔑 credential",
+            "group",
+            "name",
+            "host_type",
+            "host",
+            "port",
+            "username",
+            "auth_type",
+            "credential",
         ]
         host_types = ("ipv4", "ipv6", "domain")
         auth_types = ("password", "key")
         focus = 0
         reveal_pw = False
         err_msg = ""
+        force_full = True
 
         def try_split_host_port() -> None:
             if values[2] != "ipv6":
@@ -1981,246 +2432,217 @@ class SshctlTUI:
             if existing is not None:
                 self.config.connections[existing.orig_idx] = new_conn
                 target_idx = existing.orig_idx
-                toast = f"✅ 연결 수정 완료: [{grp}] {nm}"
+                toast = f"✓ 연결 수정 완료: [{grp}] {nm}"
             else:
                 self.config.connections.append(new_conn)
                 target_idx = len(self.config.connections) - 1
-                toast = f"✅ 신규 연결 추가: [{grp}] {nm}"
+                toast = f"✓ 신규 연결 추가: [{grp}] {nm}"
                 if at == "password" and not shutil.which("sshpass"):
                     toast += " (참고: password 접속 시 sshpass 필요)"
 
             self.repo.save(self.config)
-            # 새 그룹이 현재 필터 그룹과 다르면 ALL로 전환해 즉시 보이도록 처리
             next_grp = active_grp if (active_grp == "ALL" or active_grp == grp) else "ALL"
             self._reload_items_from_config(preferred_group=next_grp, focus_orig_idx=target_idx)
             self.status_msg = toast
             return True
 
-        try:
-            while True:
-                self._sync_resize(stdscr)
-                h, w = stdscr.getmaxyx()
-                mh = 18
-                mw = min(max(62, w - 6), 86)
-                if h < mh + 2 or w < 58:
-                    self.status_msg = "ℹ️ 창이 너무 작아 대화창을 열 수 없습니다 (최소 58x20)."
-                    return False
+        while True:
+            h, w = term.get_size()
+            mh = 18
+            mw = min(max(62, w - 6), 86)
+            if h < mh + 2 or w < 58:
+                self.status_msg = "[i] 창이 너무 작아 대화창을 열 수 없습니다 (최소 58x20)."
+                return False
 
-                top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
-                win = curses.newwin(mh, mw, top, left)
-                win.keypad(True)
-                win.erase()
-                b_attr = (curses.color_pair(5) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
-                try:
-                    win.attron(b_attr)
-                    win.box()
-                    win.attroff(b_attr)
-                except curses.error:
-                    pass
+            canvas = self._render_main_canvas(h, w)
+            top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
+            view = CanvasView(canvas, top, left, mh, mw)
+            view.clear()
+            view.box(S_CYAN_B)
 
-                title_txt = " ✏️  연결 정보 수정 " if is_edit else " ➕ 신규 연결 추가 "
-                title_attr = (curses.color_pair(13) | curses.A_BOLD) if curses.has_colors() else curses.A_REVERSE
-                _safe_addstr(win, 0, 2, title_txt, title_attr)
+            title_txt = " 연결 정보 수정 " if is_edit else " 신규 연결 추가 "
+            view.put(0, 2, title_txt, S_BADGE_GREEN)
 
-                label_col_w = 18
-                input_x = 2 + label_col_w
-                input_w = max(16, mw - input_x - 3)
-                cursor_pos: Optional[Tuple[int, int]] = None
+            label_col_w = 15
+            input_x = 2 + label_col_w
+            input_w = max(16, mw - input_x - 3)
+            cursor_pos: Optional[Tuple[int, int]] = None
 
-                for idx in range(8):
-                    ry = 2 + idx
-                    lbl = labels[idx]
-                    if idx == 7:
-                        lbl = "🔑 password" if values[6] == "password" else "🔑 key path"
-                    is_f = idx == focus
-                    lbl_attr = (curses.color_pair(5) | curses.A_BOLD) if is_f else curses.A_BOLD
-                    _safe_addstr(win, ry, 2, pad_right_width(lbl, label_col_w - 2) + ":", lbl_attr)
+            for idx in range(8):
+                ry = 2 + idx
+                lbl = labels[idx]
+                if idx == 7:
+                    lbl = "password" if values[6] == "password" else "key path"
+                is_f = idx == focus
+                prefix = "▸ " if is_f else "  "
+                lbl_style = S_CYAN_B if is_f else S_BOLD
+                view.put(ry, 2, pad_right_width(prefix + lbl, label_col_w - 2) + ":", lbl_style)
 
-                    if idx == 2:
-                        # host_type selector
-                        opts_str = "  ".join(
-                            f"[{opt.upper()}]" if opt == values[2] else f" {opt} "
-                            for opt in host_types
-                        )
-                        val_attr = (curses.color_pair(14) | curses.A_BOLD) if is_f else curses.color_pair(3)
-                        _safe_addstr(win, ry, input_x, pad_right_width(opts_str, input_w), val_attr)
-                    elif idx == 6:
-                        # auth_type selector
-                        opts_str = "  ".join(
-                            f"[{opt.upper()}]" if opt == values[6] else f" {opt} "
-                            for opt in auth_types
-                        )
-                        val_attr = (curses.color_pair(14) | curses.A_BOLD) if is_f else curses.color_pair(4)
-                        _safe_addstr(win, ry, input_x, pad_right_width(opts_str, input_w), val_attr)
+                if idx == 2:
+                    opts_str = "  ".join(
+                        f"[{opt.upper()}]" if opt == values[2] else f" {opt} "
+                        for opt in host_types
+                    )
+                    val_style = S_BADGE_CYAN if is_f else S_GREEN
+                    view.put(ry, input_x, pad_right_width(opts_str, input_w), val_style, max_w=input_w)
+                elif idx == 6:
+                    opts_str = "  ".join(
+                        f"[{opt.upper()}]" if opt == values[6] else f" {opt} "
+                        for opt in auth_types
+                    )
+                    val_style = S_BADGE_CYAN if is_f else S_YELLOW
+                    view.put(ry, input_x, pad_right_width(opts_str, input_w), val_style, max_w=input_w)
+                else:
+                    raw_val = values[idx]
+                    if idx == 7 and values[6] == "password" and not reveal_pw:
+                        shown = "*" * len(raw_val)
                     else:
-                        raw_val = values[idx]
-                        if idx == 7 and values[6] == "password" and not reveal_pw:
-                            shown = "●" * len(raw_val)
-                        else:
-                            shown = sanitize_display_text(raw_val)
-                        clipped = truncate_left_to_width(shown, input_w - 1)
-                        val_attr = (curses.color_pair(14) | curses.A_BOLD) if is_f else 0
-                        _safe_addstr(win, ry, input_x, pad_right_width(clipped, input_w), val_attr)
-                        if is_f:
-                            cursor_pos = (ry, min(mw - 2, input_x + disp_width(clipped)))
+                        shown = sanitize_display_text(raw_val)
+                    clipped = truncate_left_to_width(shown, input_w - 1)
+                    val_style = S_BADGE_CYAN if is_f else S_RESET
+                    view.put(ry, input_x, pad_right_width(clipped, input_w), val_style, max_w=input_w)
+                    if is_f:
+                        cursor_pos = view.to_global(ry, min(mw - 2, input_x + disp_width(clipped)))
 
-                # Dynamic contextual helper line
-                if focus in (2, 6):
-                    ctx_hint = "Space 또는 ←/→ 키로 옵션을 전환하세요."
-                elif focus == 7 and values[6] == "key":
-                    ctx_hint = "[F4] 또는 [Ctrl+O]로 키 파일 탐색기를 열 수 있습니다. (~는 $HOME으로 자동 저장)"
-                elif focus == 7 and values[6] == "password":
-                    ctx_hint = f"[F3] 비밀번호 미리보기 토글 (현재: {'표시' if reveal_pw else '마스킹'})"
+            if focus in (2, 6):
+                ctx_hint = "Space 또는 ←/→ 키로 옵션을 전환하세요."
+            elif focus == 7 and values[6] == "key":
+                ctx_hint = "[F4] 또는 [Ctrl+O]로 키 파일 탐색기를 열 수 있습니다. (~는 $HOME으로 자동 저장)"
+            elif focus == 7 and values[6] == "password":
+                ctx_hint = f"[F3] 비밀번호 미리보기 토글 (현재: {'표시' if reveal_pw else '마스킹'})"
+            else:
+                ctx_hint = "한글/영문 자유 입력 | Ctrl+U: 현재 칸 지우기"
+            view.put(11, 2, ctx_hint, S_CYAN)
+
+            if err_msg:
+                view.put(13, 2, f"[!] {err_msg}", S_RED_B)
+
+            view.put(mh - 3, 2, "─" * max(0, mw - 4), S_DIM)
+            view.put(
+                mh - 2,
+                2,
+                "[↑/↓/Tab] 이동  [Ctrl+S / 끝칸 Enter] 저장  [F4] 파일찾기  [Esc] 취소",
+                S_DIM,
+            )
+
+            term.present(canvas, full_redraw=force_full, cursor_pos=cursor_pos)
+            force_full = False
+
+            try:
+                key = term.read_key(100)
+            except KeyboardInterrupt:
+                return False
+            if key is None:
+                continue
+
+            err_msg = ""
+            if key == KEY_RESIZE:
+                force_full = True
+                continue
+            if key == KEY_MOUSE:
+                continue
+            if key == "\x1b":
+                return False
+            if key == "\x13":  # Ctrl+S: 즉시 저장
+                if try_save():
+                    return True
+                continue
+            if key in (KEY_UP, KEY_BTAB):
+                if focus == 3:
+                    try_split_host_port()
+                focus = (focus - 1) % 8
+                continue
+            if key in (KEY_DOWN, "\t"):
+                if focus == 3:
+                    try_split_host_port()
+                focus = (focus + 1) % 8
+                continue
+            if key == KEY_F3 and focus == 7 and values[6] == "password":
+                reveal_pw = not reveal_pw
+                continue
+            if key in (KEY_F4, "\x0f") and focus == 7 and values[6] == "key":
+                start_p = expand_key_path_runtime(values[7]) if values[7].strip() else str(Path.home() / ".ssh")
+                chosen_file = self._open_file_browser_modal(term, start_p, title=" SSH 키 파일 선택 ")
+                force_full = True
+                if chosen_file is not None:
+                    values[7] = normalize_key_path_for_save(str(chosen_file))
+                continue
+
+            if focus == 2 and key in (" ", KEY_LEFT, KEY_RIGHT):
+                cur_i = host_types.index(values[2]) if values[2] in host_types else 0
+                step = -1 if key == KEY_LEFT else 1
+                values[2] = host_types[(cur_i + step) % len(host_types)]
+                continue
+            if focus == 6 and key in (" ", KEY_LEFT, KEY_RIGHT):
+                cur_i = auth_types.index(values[6]) if values[6] in auth_types else 0
+                step = -1 if key == KEY_LEFT else 1
+                values[6] = auth_types[(cur_i + step) % len(auth_types)]
+                continue
+
+            if key == KEY_ENTER:
+                if focus == 3:
+                    try_split_host_port()
+                if focus < 7:
+                    focus += 1
                 else:
-                    ctx_hint = "한글/영문 자유 입력 | Ctrl+U: 현재 칸 지우기"
-                _safe_addstr(win, 11, 2, ctx_hint, curses.color_pair(5))
-
-                if err_msg:
-                    _safe_addstr(win, 13, 2, f"❗ {err_msg}", curses.color_pair(9) | curses.A_BOLD)
-
-                _safe_addstr(win, mh - 3, 2, "─" * max(0, mw - 4), curses.A_DIM)
-                _safe_addstr(
-                    win,
-                    mh - 2,
-                    2,
-                    "[↑/↓/Tab] 이동  [Ctrl+S / 끝칸 Enter] 저장  [F4] 파일찾기  [Esc] 취소",
-                    curses.A_DIM,
-                )
-
-                if cursor_pos is not None:
-                    try:
-                        curses.curs_set(1)
-                        win.move(cursor_pos[0], cursor_pos[1])
-                    except curses.error:
-                        pass
-                else:
-                    try:
-                        curses.curs_set(0)
-                    except curses.error:
-                        pass
-
-                win.refresh()
-
-                try:
-                    key = win.get_wch()
-                except KeyboardInterrupt:
-                    return False
-                except curses.error:
-                    continue
-
-                err_msg = ""
-                if key == curses.KEY_RESIZE:
-                    self._sync_resize(stdscr, force=True)
-                    self._draw(stdscr, full_clear=True)
-                    continue
-                if key == "\x1b":
-                    return False
-                if key == "\x13":  # Ctrl+S: 즉시 저장
                     if try_save():
                         return True
-                    continue
-                if key == curses.KEY_UP or key == curses.KEY_BTAB:
-                    if focus == 3:
-                        try_split_host_port()
-                    focus = (focus - 1) % 8
-                    continue
-                if key in (curses.KEY_DOWN, "\t"):
-                    if focus == 3:
-                        try_split_host_port()
-                    focus = (focus + 1) % 8
-                    continue
-                if key == curses.KEY_F3 and focus == 7 and values[6] == "password":
-                    reveal_pw = not reveal_pw
-                    continue
-                if key in (curses.KEY_F4, "\x0f") and focus == 7 and values[6] == "key":
-                    start_p = expand_key_path_runtime(values[7]) if values[7].strip() else str(Path.home() / ".ssh")
-                    chosen_file = self._open_file_browser_modal(stdscr, start_p, title=" 🔑 SSH 키 파일 선택 ")
-                    self._draw(stdscr, full_clear=True)
-                    if chosen_file is not None:
-                        values[7] = normalize_key_path_for_save(str(chosen_file))
-                    continue
+                continue
 
-                if focus == 2 and key in (" ", curses.KEY_LEFT, curses.KEY_RIGHT):
-                    cur_i = host_types.index(values[2]) if values[2] in host_types else 0
-                    step = -1 if key == curses.KEY_LEFT else 1
-                    values[2] = host_types[(cur_i + step) % len(host_types)]
-                    continue
-                if focus == 6 and key in (" ", curses.KEY_LEFT, curses.KEY_RIGHT):
-                    cur_i = auth_types.index(values[6]) if values[6] in auth_types else 0
-                    step = -1 if key == curses.KEY_LEFT else 1
-                    values[6] = auth_types[(cur_i + step) % len(auth_types)]
-                    continue
+            if focus not in (2, 6):
+                if key == KEY_BACKSPACE:
+                    values[focus] = values[focus][:-1]
+                elif key == "\x15":  # Ctrl+U
+                    values[focus] = ""
+                elif isinstance(key, str) and key.isprintable():
+                    values[focus] += key
 
-                if key in ("\n", "\r", curses.KEY_ENTER):
-                    if focus == 3:
-                        try_split_host_port()
-                    if focus < 7:
-                        focus += 1
-                    else:
-                        if try_save():
-                            return True
-                    continue
-
-                if focus not in (2, 6):
-                    if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-                        values[focus] = values[focus][:-1]
-                    elif key == "\x15":  # Ctrl+U
-                        values[focus] = ""
-                    elif isinstance(key, str) and key.isprintable():
-                        values[focus] += key
-        finally:
-            try:
-                curses.curs_set(0)
-            except curses.error:
-                pass
-
-    def _confirm_delete_modal(self, stdscr: Any, item: IndexedConnection) -> bool:
-        h, w = stdscr.getmaxyx()
+    def _confirm_delete_modal(self, term: AnsiTerminal, item: IndexedConnection) -> bool:
         c = item.conn
         auth_txt = "KEY" if c.auth_type == "key" else "PWD"
         line1 = f"[{sanitize_display_text(c.group)}] {sanitize_display_text(c.name)}"
         line2 = f"{sanitize_display_text(item.username_plain or '')}@{sanitize_display_text(c.host)}:{c.port} ({auth_txt})"
         prompt_line = "정말 삭제하시겠습니까?  [y] 삭제   [n/Esc] 취소"
-
-        mh = 7
-        mw = min(max(46, w - 4), max(54, disp_width(line1) + 6, disp_width(line2) + 6, disp_width(prompt_line) + 6))
-        if h < mh + 2 or w < 48:
-            return False
-
-        top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
-        win = curses.newwin(mh, mw, top, left)
-        win.keypad(True)
-        win.erase()
-        border_attr = (curses.color_pair(9) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
-        try:
-            win.attron(border_attr)
-            win.box()
-            win.attroff(border_attr)
-        except curses.error:
-            pass
-
-        _safe_addstr(win, 0, 2, " 연결 삭제 확인 ", border_attr)
-        _safe_addstr(win, 2, 2, truncate_to_width(line1, mw - 4), curses.A_BOLD)
-        _safe_addstr(win, 3, 2, truncate_to_width(line2, mw - 4), curses.color_pair(5) if curses.has_colors() else 0)
-        _safe_addstr(win, 5, 2, truncate_to_width(prompt_line, mw - 4), (curses.color_pair(4) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD)
-        win.refresh()
+        force_full = True
 
         while True:
+            h, w = term.get_size()
+            mh = 7
+            mw = min(max(46, w - 4), max(54, disp_width(line1) + 6, disp_width(line2) + 6, disp_width(prompt_line) + 6))
+            if h < mh + 2 or w < 48:
+                return False
+
+            canvas = self._render_main_canvas(h, w)
+            top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
+            view = CanvasView(canvas, top, left, mh, mw)
+            view.clear()
+            view.box(S_RED_B)
+            view.put(0, 2, " 연결 삭제 확인 ", S_RED_B)
+            view.put(2, 2, line1, S_BOLD)
+            view.put(3, 2, line2, S_CYAN)
+            view.put(5, 2, prompt_line, S_YELLOW_B)
+            term.present(canvas, full_redraw=force_full)
+            force_full = False
+
             try:
-                key = win.get_wch()
+                key = term.read_key(100)
             except KeyboardInterrupt:
                 return False
-            except curses.error:
+            if key is None:
+                continue
+            if key == KEY_RESIZE:
+                force_full = True
+                continue
+            if key == KEY_MOUSE:
                 continue
             norm_key, _ = normalize_shortcut_key(key)
             if norm_key in ("y", "Y"):
                 return True
-            if norm_key in ("n", "N", "\x1b", "q", "Q", "\n", "\r", curses.KEY_ENTER, curses.KEY_RESIZE):
+            if norm_key in ("n", "N", "\x1b", "q", "Q", KEY_ENTER):
                 return False
 
-    def _confirm_connect_modal(self, stdscr: Any, item: IndexedConnection) -> bool:
+    def _confirm_connect_modal(self, term: AnsiTerminal, item: IndexedConnection) -> bool:
         """[Enter] 입력 시 실제 SSH 접속 전 한 번 더 확인하는 모달입니다."""
-        h, w = stdscr.getmaxyx()
         c = item.conn
         is_key = c.auth_type == "key"
         line1 = f"[{sanitize_display_text(c.group)}] {sanitize_display_text(c.name)}"
@@ -2233,79 +2655,90 @@ class SshctlTUI:
         else:
             line3 = "인증: Password (sshpass FD 파이프 전달)"
         prompt_line = "이 서버에 SSH 접속하시겠습니까?  [y] 접속   [n/Esc] 취소"
-
-        mh = 8
-        mw = min(
-            max(50, w - 4),
-            max(60, disp_width(line1) + 6, disp_width(line2) + 6, disp_width(line3) + 6, disp_width(prompt_line) + 6),
-        )
-        if h < mh + 2 or w < 50:
-            return False
-
-        top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
-        win = curses.newwin(mh, mw, top, left)
-        win.keypad(True)
-        win.erase()
-        border_attr = ((curses.color_pair(3) if is_key else curses.color_pair(4)) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
-        try:
-            win.attron(border_attr)
-            win.box()
-            win.attroff(border_attr)
-        except curses.error:
-            pass
-
-        title = " 🔐 SSH 접속 확인 " if is_key else " ⚠️  SSH 접속 확인 (Password) "
-        _safe_addstr(win, 0, 2, title, border_attr)
-        _safe_addstr(win, 2, 2, truncate_to_width(line1, mw - 4), curses.A_BOLD)
-        _safe_addstr(win, 3, 2, truncate_to_width(line2, mw - 4), curses.color_pair(5) | curses.A_BOLD)
-        _safe_addstr(win, 4, 2, truncate_to_width(line3, mw - 4), curses.color_pair(3) if is_key else curses.color_pair(4))
-        _safe_addstr(win, 6, 2, truncate_to_width(prompt_line, mw - 4), curses.color_pair(4) | curses.A_BOLD)
-        win.refresh()
+        force_full = True
 
         while True:
+            h, w = term.get_size()
+            mh = 8
+            mw = min(
+                max(50, w - 4),
+                max(60, disp_width(line1) + 6, disp_width(line2) + 6, disp_width(line3) + 6, disp_width(prompt_line) + 6),
+            )
+            if h < mh + 2 or w < 50:
+                return False
+
+            canvas = self._render_main_canvas(h, w)
+            top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
+            view = CanvasView(canvas, top, left, mh, mw)
+            view.clear()
+            border_style = S_GREEN_B if is_key else S_YELLOW_B
+            view.box(border_style)
+            title = " SSH 접속 확인 " if is_key else " SSH 접속 확인 (Password) "
+            view.put(0, 2, title, S_BADGE_GREEN if is_key else S_AUTHOR)
+            view.put(2, 2, line1, S_BOLD)
+            view.put(3, 2, line2, S_CYAN_B)
+            view.put(4, 2, line3, S_GREEN if is_key else S_YELLOW)
+            view.put(6, 2, prompt_line, S_YELLOW_B)
+            term.present(canvas, full_redraw=force_full)
+            force_full = False
+
             try:
-                key = win.get_wch()
+                key = term.read_key(100)
             except KeyboardInterrupt:
                 return False
-            except curses.error:
+            if key is None:
+                continue
+            if key == KEY_RESIZE:
+                force_full = True
+                continue
+            if key == KEY_MOUSE:
                 continue
             norm_key, _ = normalize_shortcut_key(key)
             if norm_key in ("y", "Y"):
                 return True
-            if norm_key in ("n", "N", "\x1b", "q", "Q", curses.KEY_RESIZE):
+            if norm_key in ("n", "N", "\x1b", "q", "Q"):
                 return False
 
-    def _open_settings_modal(self, stdscr: Any) -> None:
+    def _open_settings_modal(self, term: AnsiTerminal) -> None:
         """[F2] 설정 모달: 설정 파일, RSA/Masterkey 경로(파일 탐색기 포함), 비밀번호/키 표시 토글."""
         cfg_val = str(self.repo.config_path)
         mk_val = str(self.crypto.masterkey_path)
         show_cred = self.show_credential
         focus = 0
         err_msg = ""
+        force_full = True
 
-        def inspect_md5_status(cfg_s: str, mk_s: str) -> Tuple[str, int]:
+        def inspect_md5_status(cfg_s: str, mk_s: str) -> Tuple[str, str]:
             cp = resolve_path_abs(cfg_s) if cfg_s.strip() else Path("")
             mp = resolve_path_abs(mk_s) if mk_s.strip() else Path("")
             if not mp.is_file():
-                return "✗ 마스터키 파일이 존재하지 않습니다.", curses.color_pair(9) | curses.A_BOLD
+                return "✗ 마스터키 파일이 존재하지 않습니다.", S_RED_B
             if not cp.is_file():
-                return "ℹ️ 새 설정 파일 경로 (적용 시 자동 생성)", curses.color_pair(4)
+                return "[i] 새 설정 파일 경로 (적용 시 자동 생성)", S_YELLOW
             try:
                 tmp_cfg = ConfigRepository(cp).load()
                 c_md5 = (tmp_cfg.masterkey_md5 or "").strip()
                 f_md5 = calc_file_md5(mp)
                 if not c_md5 or c_md5 == "null":
-                    return f"✓ MD5 자동 등록 예정 ({f_md5[:12]}...)", curses.color_pair(3)
+                    return f"✓ MD5 자동 등록 예정 ({f_md5[:12]}...)", S_GREEN
                 if c_md5 == f_md5:
-                    return f"✓ MD5 일치 ({f_md5[:12]}...)", curses.color_pair(3) | curses.A_BOLD
-                return f"✗ MD5 불일치 (키:{f_md5[:8]}.. ≠ 설정:{c_md5[:8]}..)", curses.color_pair(9) | curses.A_BOLD
+                    return f"✓ MD5 일치 ({f_md5[:12]}...)", S_GREEN_B
+                return f"✗ MD5 불일치 (설정: {c_md5[:10]}.. != 키: {f_md5[:10]}..)", S_RED_B
             except Exception as exc:
-                return f"✗ 설정 파일 오류: {exc}", curses.color_pair(9) | curses.A_BOLD
+                return f"✗ 설정 파일 파싱 오류: {exc}", S_RED_B
 
         def try_apply() -> bool:
-            nonlocal err_msg, focus
-            new_cp = resolve_path_abs(cfg_val.strip()) if cfg_val.strip() else DEFAULT_CONFIG_FILE
-            new_mp = resolve_path_abs(mk_val.strip()) if mk_val.strip() else DEFAULT_MASTERKEY_FILE
+            nonlocal focus, err_msg
+            if not cfg_val.strip():
+                focus = 0
+                err_msg = "설정 파일 경로를 입력하세요."
+                return False
+            if not mk_val.strip():
+                focus = 1
+                err_msg = "RSA/Masterkey 파일 경로를 입력하세요."
+                return False
+            new_cp = resolve_path_abs(cfg_val.strip())
+            new_mp = resolve_path_abs(mk_val.strip())
             if not new_mp.is_file():
                 focus = 1
                 err_msg = f"마스터키(RSA/OpenSSH) 파일을 찾을 수 없습니다: {new_mp}"
@@ -2330,7 +2763,6 @@ class SshctlTUI:
                 err_msg = f"마스터키 MD5 불일치! 설정({c_md5[:10]}..)과 일치하는 키 파일을 선택하세요."
                 return False
 
-            # 테스트 복호화 검증
             new_crypto = CryptoEngine(new_mp)
             try:
                 for conn in new_cfg.connections:
@@ -2354,508 +2786,437 @@ class SshctlTUI:
             except Exception:
                 pass
             self._reload_items_from_config(preferred_group="ALL")
-            self.status_msg = f"✅ 설정 적용 완료 (Credential: {'평문 표시' if show_cred else '숨김'})"
+            self.status_msg = f"✓ 설정 적용 완료 (Credential: {'평문 표시' if show_cred else '숨김'})"
             return True
 
-        try:
-            while True:
-                self._sync_resize(stdscr)
-                h, w = stdscr.getmaxyx()
-                mh = 14
-                mw = min(max(64, w - 6), 92)
-                if h < mh + 2 or w < 58:
-                    self.status_msg = "ℹ️ 창이 너무 작아 설정 창을 열 수 없습니다."
-                    return
-
-                top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
-                win = curses.newwin(mh, mw, top, left)
-                win.keypad(True)
-                win.erase()
-                b_attr = (curses.color_pair(5) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
-                try:
-                    win.attron(b_attr)
-                    win.box()
-                    win.attroff(b_attr)
-                except curses.error:
-                    pass
-
-                badge_attr = (curses.color_pair(13) | curses.A_BOLD) if curses.has_colors() else curses.A_REVERSE
-                _safe_addstr(win, 0, 2, " ⚙️  설정 (F2) ", badge_attr)
-
-                lbl_w = 22
-                ix = 2 + lbl_w
-                iw = max(18, mw - ix - 3)
-                cursor_pos: Optional[Tuple[int, int]] = None
-
-                # Field 0: Config file
-                f0_attr = (curses.color_pair(14) | curses.A_BOLD) if focus == 0 else 0
-                _safe_addstr(win, 2, 2, pad_right_width("📄 설정 파일 (Config)", lbl_w - 2) + ":", curses.A_BOLD)
-                c0 = truncate_left_to_width(cfg_val, iw - 1)
-                _safe_addstr(win, 2, ix, pad_right_width(c0, iw), f0_attr)
-                if focus == 0:
-                    cursor_pos = (2, min(mw - 2, ix + disp_width(c0)))
-
-                # Field 1: Masterkey (RSA/OpenSSH private key)
-                f1_attr = (curses.color_pair(14) | curses.A_BOLD) if focus == 1 else 0
-                _safe_addstr(win, 4, 2, pad_right_width("🔑 RSA/Masterkey 파일", lbl_w - 2) + ":", curses.A_BOLD)
-                c1 = truncate_left_to_width(mk_val, iw - 1)
-                _safe_addstr(win, 4, ix, pad_right_width(c1, iw), f1_attr)
-                if focus == 1:
-                    cursor_pos = (4, min(mw - 2, ix + disp_width(c1)))
-
-                # Live MD5 status
-                md5_txt, md5_attr = inspect_md5_status(cfg_val, mk_val)
-                _safe_addstr(win, 5, ix, truncate_to_width(md5_txt, iw), md5_attr)
-
-                # Field 2: Credential display toggle
-                _safe_addstr(win, 7, 2, pad_right_width("👁️  비밀번호/키 표시", lbl_w - 2) + ":", curses.A_BOLD)
-                cred_opts = (
-                    " [숨김 (********)]    평문 표시  "
-                    if not show_cred
-                    else "  숨김 (********)    [평문 표시] "
-                )
-                f2_attr = (curses.color_pair(14) | curses.A_BOLD) if focus == 2 else (curses.color_pair(6) if show_cred else curses.color_pair(3))
-                _safe_addstr(win, 7, ix, pad_right_width(cred_opts, iw), f2_attr)
-
-                # Context hint
-                if focus in (0, 1):
-                    hint = "[F4] 또는 [Ctrl+O] 파일 탐색기로 직접 찾기 | Ctrl+U: 비우기"
-                else:
-                    hint = "[Space / ← / →] 비밀번호·키 경로 표시 여부 전환"
-                _safe_addstr(win, 9, 2, hint, curses.color_pair(5))
-
-                if err_msg:
-                    _safe_addstr(win, 10, 2, f"❗ {err_msg}", curses.color_pair(9) | curses.A_BOLD)
-
-                _safe_addstr(win, mh - 3, 2, "─" * max(0, mw - 4), curses.A_DIM)
-                _safe_addstr(win, mh - 2, 2, "[↑/↓/Tab] 이동  [F4] 파일찾기  [Ctrl+S / 적용 Enter] 저장  [Esc] 취소", curses.A_DIM)
-
-                if cursor_pos is not None:
-                    try:
-                        curses.curs_set(1)
-                        win.move(cursor_pos[0], cursor_pos[1])
-                    except curses.error:
-                        pass
-                else:
-                    try:
-                        curses.curs_set(0)
-                    except curses.error:
-                        pass
-
-                win.refresh()
-
-                try:
-                    key = win.get_wch()
-                except KeyboardInterrupt:
-                    return
-                except curses.error:
-                    continue
-
-                err_msg = ""
-                if key == curses.KEY_RESIZE:
-                    self._sync_resize(stdscr, force=True)
-                    self._draw(stdscr, full_clear=True)
-                    continue
-                if key == "\x1b":
-                    return
-                if key == "\x13":  # Ctrl+S
-                    if try_apply():
-                        return
-                    continue
-                if key in (curses.KEY_UP, curses.KEY_BTAB):
-                    focus = (focus - 1) % 3
-                    continue
-                if key in (curses.KEY_DOWN, "\t"):
-                    focus = (focus + 1) % 3
-                    continue
-                if key in (curses.KEY_F4, "\x0f") and focus in (0, 1):
-                    start_p = cfg_val if focus == 0 else mk_val
-                    b_title = " 📄 설정 파일 선택 " if focus == 0 else " 🔑 RSA/Masterkey 파일 선택 "
-                    picked = self._open_file_browser_modal(stdscr, start_p, title=b_title)
-                    self._draw(stdscr, full_clear=True)
-                    if picked is not None:
-                        if focus == 0:
-                            cfg_val = str(picked)
-                        else:
-                            mk_val = str(picked)
-                    continue
-
-                if focus == 2 and key in (" ", curses.KEY_LEFT, curses.KEY_RIGHT):
-                    show_cred = not show_cred
-                    continue
-
-                if key in ("\n", "\r", curses.KEY_ENTER):
-                    if focus < 2:
-                        focus += 1
-                    else:
-                        if try_apply():
-                            return
-                    continue
-
-                if focus in (0, 1):
-                    if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-                        if focus == 0:
-                            cfg_val = cfg_val[:-1]
-                        else:
-                            mk_val = mk_val[:-1]
-                    elif key == "\x15":
-                        if focus == 0:
-                            cfg_val = ""
-                        else:
-                            mk_val = ""
-                    elif isinstance(key, str) and key.isprintable():
-                        if focus == 0:
-                            cfg_val += key
-                        else:
-                            mk_val += key
-        finally:
-            try:
-                curses.curs_set(0)
-            except curses.error:
-                pass
-
-    def _open_issues_modal(self, stdscr: Any) -> None:
-        """상단 우측 Issues 배지 클릭 또는 [F1]/[?] 키로 여는 dockmon 스타일 이슈/버그 리포트 모달."""
-        h, w = stdscr.getmaxyx()
-        mh = min(max(19, h - 4), 22)
-        mw = min(max(64, w - 6), 92)
-        if h < 16 or w < 56:
-            self.status_msg = f"Issues: {ISSUES_URL}"
-            return
-
-        top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
-        win = curses.newwin(mh, mw, top, left)
-        win.keypad(True)
-        win.erase()
-        b_attr = (curses.color_pair(5) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
-        try:
-            win.attron(b_attr)
-            win.box()
-            win.attroff(b_attr)
-        except curses.error:
-            pass
-
-        badge_attr = (curses.color_pair(13) | curses.A_BOLD) if curses.has_colors() else curses.A_REVERSE
-        sec_attr = (curses.color_pair(4) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
-        _safe_addstr(win, 0, 2, " ISSUES / BUG REPORT ", badge_attr)
-
-        py_ver = f"Python {platform.python_version()}"
-        term_str = f"TERM={os.environ.get('TERM', 'unknown')} ({w}x{h})"
-        lines: List[Tuple[str, int]] = [
-            ("■ Issues URL", sec_attr),
-            (f"  {ISSUES_URL}", curses.A_BOLD),
-            ("", 0),
-            ("■ 이슈 / 버그 리포트 작성 안내", sec_attr),
-            ("  이슈/버그 리포트 또는 기능 제안 시 아래 정보를 함께 작성해 주시면 빠른 원인 파악에 큰 도움이 됩니다.", 0),
-            ("", 0),
-            ("  1. 현재 실행 환경 (복사 권장)", curses.A_BOLD),
-            (f"     - sshctl   : sshctl v{SCRIPT_FILE_VERSION}", 0),
-            (f"     - OS       : {_detect_os_pretty_name()}", 0),
-            (f"     - Runtime  : {py_ver}", 0),
-            (f"     - Config   : {_short_home_path(self.repo.config_path)}", 0),
-            (f"     - Terminal : {term_str}", 0),
-            ("  2. 재현 절차 (Steps to Reproduce)", curses.A_BOLD),
-            ("     - 문제가 발생한 단축키·모달·필터·터미널 크기 변경 순서", 0),
-            ("  3. 기대 동작 vs 실제 동작", curses.A_BOLD),
-            ("  4. 참고 자료 (민감 정보 제외)", curses.A_BOLD),
-            ("", 0),
-            ("■ 안내", sec_attr),
-            ("  웹 브라우저에서 위 URL을 열어 이슈를 등록해 주세요. [Esc/Enter/q] 키로 닫을 수 있습니다.", 0),
-        ]
-
-        for idx, (text, attr) in enumerate(lines):
-            ry = 1 + idx
-            if ry >= mh - 1:
-                break
-            _safe_addstr(win, ry, 2, text, attr)
-
-        win.refresh()
-
         while True:
+            h, w = term.get_size()
+            mh = 14
+            mw = min(max(64, w - 6), 92)
+            if h < mh + 2 or w < 58:
+                self.status_msg = "[i] 창이 너무 작아 설정 창을 열 수 없습니다."
+                return
+
+            canvas = self._render_main_canvas(h, w)
+            top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
+            view = CanvasView(canvas, top, left, mh, mw)
+            view.clear()
+            view.box(S_CYAN_B)
+            view.put(0, 2, " 설정 (F2) ", S_BADGE_GREEN)
+
+            lbl_w = 23
+            ix = 2 + lbl_w
+            iw = max(18, mw - ix - 3)
+            cursor_pos: Optional[Tuple[int, int]] = None
+
+            p0 = "▸ " if focus == 0 else "  "
+            view.put(2, 2, pad_right_width(p0 + "설정 파일 (Config)", lbl_w - 2) + ":", S_CYAN_B if focus == 0 else S_BOLD)
+            c0 = truncate_left_to_width(cfg_val, iw - 1)
+            view.put(2, ix, pad_right_width(c0, iw), S_BADGE_CYAN if focus == 0 else S_RESET, max_w=iw)
+            if focus == 0:
+                cursor_pos = view.to_global(2, min(mw - 2, ix + disp_width(c0)))
+
+            p1 = "▸ " if focus == 1 else "  "
+            view.put(4, 2, pad_right_width(p1 + "RSA/Masterkey 파일", lbl_w - 2) + ":", S_CYAN_B if focus == 1 else S_BOLD)
+            c1 = truncate_left_to_width(mk_val, iw - 1)
+            view.put(4, ix, pad_right_width(c1, iw), S_BADGE_CYAN if focus == 1 else S_RESET, max_w=iw)
+            if focus == 1:
+                cursor_pos = view.to_global(4, min(mw - 2, ix + disp_width(c1)))
+
+            md5_txt, md5_style = inspect_md5_status(cfg_val, mk_val)
+            view.put(5, ix, md5_txt, md5_style, max_w=iw)
+
+            p2 = "▸ " if focus == 2 else "  "
+            view.put(7, 2, pad_right_width(p2 + "비밀번호/키 표시", lbl_w - 2) + ":", S_CYAN_B if focus == 2 else S_BOLD)
+            cred_opts = (
+                " [숨김 (********)]    평문 표시  "
+                if not show_cred
+                else "  숨김 (********)    [평문 표시] "
+            )
+            f2_style = S_BADGE_CYAN if focus == 2 else (S_MAGENTA if show_cred else S_GREEN)
+            view.put(7, ix, pad_right_width(cred_opts, iw), f2_style, max_w=iw)
+
+            if focus in (0, 1):
+                hint = "[F4] 또는 [Ctrl+O] 파일 탐색기로 직접 찾기 | Ctrl+U: 비우기"
+            else:
+                hint = "[Space / ← / →] 비밀번호·키 경로 표시 여부 전환"
+            view.put(9, 2, hint, S_CYAN)
+
+            if err_msg:
+                view.put(10, 2, f"[!] {err_msg}", S_RED_B)
+
+            view.put(mh - 3, 2, "─" * max(0, mw - 4), S_DIM)
+            view.put(mh - 2, 2, "[↑/↓/Tab] 이동  [F4] 파일찾기  [Ctrl+S / 적용 Enter] 저장  [Esc] 취소", S_DIM)
+
+            term.present(canvas, full_redraw=force_full, cursor_pos=cursor_pos)
+            force_full = False
+
             try:
-                key = win.get_wch()
+                key = term.read_key(100)
             except KeyboardInterrupt:
                 return
-            except curses.error:
+            if key is None:
                 continue
-            if key == curses.KEY_RESIZE:
-                self._sync_resize(stdscr, force=True)
+
+            err_msg = ""
+            if key == KEY_RESIZE:
+                force_full = True
+                continue
+            if key == KEY_MOUSE:
+                continue
+            if key == "\x1b":
                 return
+            if key == "\x13":  # Ctrl+S
+                if try_apply():
+                    return
+                continue
+            if key in (KEY_UP, KEY_BTAB):
+                focus = (focus - 1) % 3
+                continue
+            if key in (KEY_DOWN, "\t"):
+                focus = (focus + 1) % 3
+                continue
+            if key in (KEY_F4, "\x0f") and focus in (0, 1):
+                start_p = cfg_val if focus == 0 else mk_val
+                b_title = " 설정 파일 선택 " if focus == 0 else " RSA/Masterkey 파일 선택 "
+                picked = self._open_file_browser_modal(term, start_p, title=b_title)
+                force_full = True
+                if picked is not None:
+                    if focus == 0:
+                        cfg_val = str(picked)
+                    else:
+                        mk_val = str(picked)
+                continue
+
+            if focus == 2 and key in (" ", KEY_LEFT, KEY_RIGHT):
+                show_cred = not show_cred
+                continue
+
+            if key == KEY_ENTER:
+                if focus < 2:
+                    focus += 1
+                else:
+                    if try_apply():
+                        return
+                continue
+
+            if focus in (0, 1):
+                if key == KEY_BACKSPACE:
+                    if focus == 0:
+                        cfg_val = cfg_val[:-1]
+                    else:
+                        mk_val = mk_val[:-1]
+                elif key == "\x15":
+                    if focus == 0:
+                        cfg_val = ""
+                    else:
+                        mk_val = ""
+                elif isinstance(key, str) and key.isprintable():
+                    if focus == 0:
+                        cfg_val += key
+                    else:
+                        mk_val += key
+
+    def _open_issues_modal(self, term: AnsiTerminal) -> None:
+        """상단 우측 Issues 배지 클릭 또는 [F1]/[?] 키로 여는 dockmon 스타일 이슈/버그 리포트 모달."""
+        force_full = True
+        while True:
+            h, w = term.get_size()
+            mh = min(max(19, h - 4), 22)
+            mw = min(max(64, w - 6), 92)
+            if h < 16 or w < 56:
+                self.status_msg = f"Issues: {ISSUES_URL}"
+                return
+
+            canvas = self._render_main_canvas(h, w)
+            top, left = max(0, (h - mh) // 2), max(0, (w - mw) // 2)
+            view = CanvasView(canvas, top, left, mh, mw)
+            view.clear()
+            view.box(S_CYAN_B)
+            view.put(0, 2, " ISSUES / BUG REPORT ", S_BADGE_GREEN)
+
+            py_ver = f"Python {platform.python_version()}"
+            term_str = f"TERM={os.environ.get('TERM', 'unknown')} ({w}x{h})"
+            lines: List[Tuple[str, str]] = [
+                ("■ Issues URL", S_YELLOW_B),
+                (f"  {ISSUES_URL}", S_BOLD),
+                ("", S_RESET),
+                ("■ 이슈 / 버그 리포트 작성 안내", S_YELLOW_B),
+                ("  이슈/버그 리포트 또는 기능 제안 시 아래 정보를 함께 작성해 주시면 빠른 원인 파악에 큰 도움이 됩니다.", S_RESET),
+                ("", S_RESET),
+                ("  1. 현재 실행 환경 (복사 권장)", S_BOLD),
+                (f"     - sshctl   : sshctl v{SCRIPT_FILE_VERSION}", S_RESET),
+                (f"     - OS       : {_detect_os_pretty_name()}", S_RESET),
+                (f"     - Runtime  : {py_ver}", S_RESET),
+                (f"     - Config   : {_short_home_path(self.repo.config_path)}", S_RESET),
+                (f"     - Terminal : {term_str}", S_RESET),
+                ("  2. 재현 절차 (Steps to Reproduce)", S_BOLD),
+                ("     - 문제가 발생한 단축키·모달·필터·터미널 크기 변경 순서", S_RESET),
+                ("  3. 기대 동작 vs 실제 동작", S_BOLD),
+                ("  4. 참고 자료 (민감 정보 제외)", S_BOLD),
+                ("", S_RESET),
+                ("■ 안내", S_YELLOW_B),
+                ("  웹 브라우저에서 위 URL을 열어 이슈를 등록해 주세요. [Esc/Enter/q] 키로 닫을 수 있습니다.", S_RESET),
+            ]
+
+            for idx, (text, style) in enumerate(lines):
+                ry = 1 + idx
+                if ry >= mh - 1:
+                    break
+                view.put(ry, 2, text, style)
+
+            term.present(canvas, full_redraw=force_full)
+            force_full = False
+
+            try:
+                key = term.read_key(100)
+            except KeyboardInterrupt:
+                return
+            if key is None:
+                continue
+            if key == KEY_RESIZE:
+                force_full = True
+                continue
+            if key == KEY_MOUSE:
+                continue
             norm_k, _ = normalize_shortcut_key(key)
-            if norm_k in ("\x1b", "\n", "\r", curses.KEY_ENTER, "q", "Q", curses.KEY_F1):
+            if norm_k in ("\x1b", KEY_ENTER, "q", "Q", KEY_F1):
                 return
 
     # ------------------------------------------------------------------
     # [Main Event Loop]
     # ------------------------------------------------------------------
 
-    def _loop(self, stdscr: Any) -> Optional[IndexedConnection]:
-        # Ctrl+S(XOFF), Ctrl+O(VDISCARD)가 커널 TTY 흐름 제어에 가로채이지 않도록 일시 비활성화
-        # (원본 termios는 run()의 finally에서 원복됨)
-        try:
-            stdin_fd = sys.stdin.fileno()
-            tattr = termios.tcgetattr(stdin_fd)
-            tattr[0] &= ~(termios.IXON | termios.IXOFF)
-            tattr[3] &= ~termios.IEXTEN
-            termios.tcsetattr(stdin_fd, termios.TCSANOW, tattr)
-        except Exception:
-            pass
-
-        self._init_colors()
-        try:
-            curses.curs_set(0)
-        except curses.error:
-            pass
-        stdscr.keypad(True)
-        stdscr.timeout(80)
-        try:
-            curses.mousemask(curses.BUTTON1_CLICKED | curses.BUTTON1_PRESSED)
-        except curses.error:
-            pass
-
-        self._last_size = stdscr.getmaxyx()
+    def _loop(self, term: AnsiTerminal) -> Optional[IndexedConnection]:
         self._last_clock_sec = int(time.time())
         needs_redraw = True
         force_full_clear = True
 
-        try:
-            while True:
-                if self._sync_resize(stdscr):
-                    needs_redraw = True
-                    force_full_clear = True
-
-                now_sec = int(time.time())
-                if now_sec != self._last_clock_sec:
-                    self._last_clock_sec = now_sec
-                    needs_redraw = True
-
-                if needs_redraw:
-                    self._draw(stdscr, full_clear=force_full_clear)
-                    needs_redraw = False
-                    force_full_clear = False
-
-                try:
-                    ch = stdscr.get_wch()
-                except KeyboardInterrupt:
-                    return None
-                except curses.error:
-                    continue
-
-                if ch == curses.KEY_RESIZE:
-                    self._sync_resize(stdscr, force=True)
-                    needs_redraw = True
-                    force_full_clear = True
-                    continue
-
-                if ch == curses.KEY_MOUSE:
-                    try:
-                        _, mx, my, _, _ = curses.getmouse()
-                    except curses.error:
-                        continue
-                    ix0, ix1 = self._issues_x_range
-                    if my == 0 and ix0 <= mx < ix1:
-                        self._open_issues_modal(stdscr)
-                        needs_redraw = True
-                        force_full_clear = True
-                    elif my in self._row_y_to_item_idx:
-                        self.cursor = self._row_y_to_item_idx[my]
-                        self.jump_digits = ""
-                        needs_redraw = True
-                    continue
-
-                if ch == "\x0c":  # Ctrl+L
-                    self._sync_resize(stdscr, force=True)
-                    needs_redraw = True
-                    force_full_clear = True
-                    continue
-
+        while True:
+            now_sec = int(time.time())
+            if now_sec != self._last_clock_sec:
+                self._last_clock_sec = now_sec
                 needs_redraw = True
-                self.status_msg = ""
 
-                # 검색 입력 모드 ('/') — 한글 원문 유지
-                if self.filter_mode:
-                    if ch in ("\n", "\r", curses.KEY_ENTER):
-                        self.filter_mode = False
-                        try:
-                            curses.curs_set(0)
-                        except curses.error:
-                            pass
-                    elif ch == "\x1b":
-                        self.filter_mode = False
-                        self.filter_text = ""
-                        self._apply_filter()
-                        try:
-                            curses.curs_set(0)
-                        except curses.error:
-                            pass
-                    elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-                        self.filter_text = self.filter_text[:-1]
-                        self._apply_filter()
-                    elif ch == "\x15":
-                        self.filter_text = ""
-                        self._apply_filter()
-                    elif isinstance(ch, str) and ch.isprintable():
-                        self.filter_text += ch
-                        self._apply_filter()
-                    continue
+            if needs_redraw:
+                h, w = term.get_size()
+                canvas = self._render_main_canvas(h, w)
+                cursor_pos: Optional[Tuple[int, int]] = None
+                if self.filter_mode and h >= 8 and w >= 50:
+                    cx = min(w - 1, disp_width(f" [/] 검색식 입력> {self.filter_text}"))
+                    cursor_pos = (1, cx)
+                term.present(canvas, full_redraw=force_full_clear, cursor_pos=cursor_pos)
+                needs_redraw = False
+                force_full_clear = False
 
-                # 일반 모드 — 한글 2벌식·전각·비영어 자판 단축키 정규화
-                ch, ime_notice = normalize_shortcut_key(ch)
-                if ime_notice:
-                    self.status_msg = ime_notice
-                    continue
-                if ch is None:
-                    continue
-
-                # [1] 종료는 Q/q (한글 ㅂ/ㅃ 등)만 허용! ESC는 절대 종료하지 않음.
-                if ch in ("q", "Q"):
-                    return None
-
-                if ch == "\x1b":
-                    if self.jump_digits:
-                        self.jump_digits = ""
-                    elif self.filter_text:
-                        self.filter_text = ""
-                        self._apply_filter()
-                    continue
-
-                # [7] Issues 모달 ([F1] / [?])
-                if ch in (curses.KEY_F1, "?"):
-                    self._open_issues_modal(stdscr)
-                    force_full_clear = True
-                    continue
-
-                # [5] 설정 모달 ([F2])
-                if ch == curses.KEY_F2:
-                    self._open_settings_modal(stdscr)
-                    force_full_clear = True
-                    continue
-
-                # 검색 모드 진입 ('/')
-                if ch == "/":
-                    self.filter_mode = True
-                    self.jump_digits = ""
-                    try:
-                        curses.curs_set(1)
-                    except curses.error:
-                        pass
-                    continue
-
-                # 그룹 순환 ('Tab')
-                if ch == "\t":
-                    self.group_filter_idx = (self.group_filter_idx + 1) % len(self.group_choices)
-                    self.jump_digits = ""
-                    self._apply_filter()
-                    continue
-
-                # [2] A/a: TUI 내부 신규 추가 대화창
-                if ch in ("a", "A"):
-                    self.jump_digits = ""
-                    self._open_connection_form_modal(stdscr, existing=None)
-                    force_full_clear = True
-                    continue
-
-                # [2] E/e: TUI 내부 기존 수정 대화창
-                if ch in ("e", "E"):
-                    self.jump_digits = ""
-                    if self.filtered_items:
-                        self._open_connection_form_modal(stdscr, existing=self.filtered_items[self.cursor])
-                        force_full_clear = True
-                    else:
-                        self.status_msg = "ℹ️ 수정할 연결 정보가 없습니다."
-                    continue
-
-                # D/d: TUI 내부 삭제 확인 모달
-                if ch in ("d", "D"):
-                    self.jump_digits = ""
-                    if self.filtered_items:
-                        target = self.filtered_items[self.cursor]
-                        if self._confirm_delete_modal(stdscr, target):
-                            deleted_label = f"[{target.conn.group}] {target.conn.name}"
-                            active_grp = self.group_choices[self.group_filter_idx]
-                            del self.config.connections[target.orig_idx]
-                            self.repo.save(self.config)
-                            self._reload_items_from_config(preferred_group=active_grp)
-                            self.status_msg = f"✅ 삭제 완료: {deleted_label}"
-                        else:
-                            self.status_msg = "ℹ️ 삭제가 취소되었습니다."
-                        force_full_clear = True
-                    else:
-                        self.status_msg = "ℹ️ 삭제할 연결 정보가 없습니다."
-                    continue
-
-                # 커서 이동 및 스크롤
-                if ch in (curses.KEY_UP, "k"):
-                    self.jump_digits = ""
-                    if self.cursor > 0:
-                        self.cursor -= 1
-                    continue
-                if ch in (curses.KEY_DOWN, "j"):
-                    self.jump_digits = ""
-                    if self.cursor < len(self.filtered_items) - 1:
-                        self.cursor += 1
-                    continue
-                if ch == curses.KEY_PPAGE:
-                    self.jump_digits = ""
-                    h, _ = stdscr.getmaxyx()
-                    self.cursor = max(0, self.cursor - max(1, h - 7))
-                    continue
-                if ch == curses.KEY_NPAGE:
-                    self.jump_digits = ""
-                    h, _ = stdscr.getmaxyx()
-                    self.cursor = min(max(0, len(self.filtered_items) - 1), self.cursor + max(1, h - 7))
-                    continue
-                if ch in (curses.KEY_HOME, "g"):
-                    self.jump_digits = ""
-                    self.cursor = 0
-                    continue
-                if ch in (curses.KEY_END, "G"):
-                    self.jump_digits = ""
-                    self.cursor = max(0, len(self.filtered_items) - 1)
-                    continue
-                if ch in (curses.KEY_RIGHT, "l"):
-                    if self._max_horiz > 0:
-                        self.horiz_offset = min(self._max_horiz, self.horiz_offset + 6)
-                    continue
-                if ch in (curses.KEY_LEFT, "h"):
-                    if self.horiz_offset > 0:
-                        self.horiz_offset = max(0, self.horiz_offset - 6)
-                    continue
-
-                # [3] 번호 입력: 버퍼에만 누적 (Enter 입력 시 이동 + 즉시 초기화)
-                if isinstance(ch, str) and ch.isdigit():
-                    if len(self.jump_digits) < 6:
-                        self.jump_digits += ch
-                    continue
-                if ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
-                    if self.jump_digits:
-                        self.jump_digits = self.jump_digits[:-1]
-                    continue
-
-                # [3] 번호 버퍼 존재 시 Enter = 해당 번호로 이동 & 버퍼 초기화
-                # [4] 번호 버퍼 비어 있을 시 Enter = 접속 재확인 모달 후 접속
-                if ch in ("\n", "\r", curses.KEY_ENTER):
-                    if self.jump_digits:
-                        num = int(self.jump_digits)
-                        self.jump_digits = ""
-                        if 1 <= num <= len(self.filtered_items):
-                            self.cursor = num - 1
-                        else:
-                            self.status_msg = f"ℹ️ 번호 범위 초과: #{num} (허용: 1 ~ {len(self.filtered_items)})"
-                        continue
-                    if not self.filtered_items:
-                        continue
-                    target = self.filtered_items[self.cursor]
-                    if self._confirm_connect_modal(stdscr, target):
-                        return target
-                    self.status_msg = "ℹ️ 접속이 취소되었습니다."
-                    force_full_clear = True
-                    continue
-        finally:
             try:
-                curses.mousemask(0)
-            except curses.error:
-                pass
+                ch = term.read_key(80)
+            except KeyboardInterrupt:
+                return None
+
+            if ch is None:
+                continue
+
+            if ch == KEY_RESIZE:
+                needs_redraw = True
+                force_full_clear = True
+                continue
+
+            if ch == KEY_MOUSE:
+                mx, my, _btn = term.last_mouse
+                ix0, ix1 = self._issues_x_range
+                if my == 0 and ix0 <= mx < ix1:
+                    self._open_issues_modal(term)
+                    needs_redraw = True
+                    force_full_clear = True
+                elif my in self._row_y_to_item_idx:
+                    self.cursor = self._row_y_to_item_idx[my]
+                    self.jump_digits = ""
+                    needs_redraw = True
+                continue
+
+            if ch == "\x0c":  # Ctrl+L
+                needs_redraw = True
+                force_full_clear = True
+                continue
+
+            needs_redraw = True
+            self.status_msg = ""
+
+            # 검색 입력 모드 ('/') — 한글 원문 유지
+            if self.filter_mode:
+                if ch == KEY_ENTER:
+                    self.filter_mode = False
+                elif ch == "\x1b":
+                    self.filter_mode = False
+                    self.filter_text = ""
+                    self._apply_filter()
+                elif ch == KEY_BACKSPACE:
+                    self.filter_text = self.filter_text[:-1]
+                    self._apply_filter()
+                elif ch == "\x15":
+                    self.filter_text = ""
+                    self._apply_filter()
+                elif isinstance(ch, str) and ch.isprintable():
+                    self.filter_text += ch
+                    self._apply_filter()
+                continue
+
+            # 일반 모드 — 한글 2벌식·전각·비영어 자판 단축키 정규화
+            ch, ime_notice = normalize_shortcut_key(ch)
+            if ime_notice:
+                self.status_msg = ime_notice
+                continue
+            if ch is None:
+                continue
+
+            # [1] 종료는 Q/q (한글 ㅂ/ㅃ 등)만 허용! ESC는 절대 종료하지 않음.
+            if ch in ("q", "Q"):
+                return None
+
+            # ESC: 번호 버퍼 / 검색어 / 그룹 필터만 초기화 (프로그램 종료 금지)
+            if ch == "\x1b":
+                if self.jump_digits:
+                    self.jump_digits = ""
+                    self.status_msg = "[i] 번호 입력이 취소되었습니다."
+                elif self.filter_text:
+                    self.filter_text = ""
+                    self._apply_filter()
+                    self.status_msg = "[i] 검색 필터가 초기화되었습니다."
+                elif self.group_filter_idx != 0:
+                    self.group_filter_idx = 0
+                    self._apply_filter()
+                    self.status_msg = "[i] 전체 그룹(ALL)으로 복귀했습니다."
+                continue
+
+            # [7] F1 / ?: Issues / Bug Report 모달
+            if ch in (KEY_F1, "?"):
+                self.jump_digits = ""
+                self._open_issues_modal(term)
+                force_full_clear = True
+                continue
+
+            # [5] F2: 설정 모달 (설정파일·RSA키 탐색 및 Credential 표시 관리)
+            if ch == KEY_F2:
+                self.jump_digits = ""
+                self._open_settings_modal(term)
+                force_full_clear = True
+                continue
+
+            # 검색 모드 진입 ('/')
+            if ch == "/":
+                self.jump_digits = ""
+                self.filter_mode = True
+                continue
+
+            # 그룹 순환 필터 (Tab)
+            if ch == "\t":
+                self.jump_digits = ""
+                if len(self.group_choices) > 1:
+                    self.group_filter_idx = (self.group_filter_idx + 1) % len(self.group_choices)
+                    self._apply_filter()
+                continue
+
+            # [2] A/a: TUI 내부 신규 추가 대화창
+            if ch in ("a", "A"):
+                self.jump_digits = ""
+                self._open_connection_form_modal(term, existing=None)
+                force_full_clear = True
+                continue
+
+            # [2] E/e: TUI 내부 기존 수정 대화창
+            if ch in ("e", "E"):
+                self.jump_digits = ""
+                if self.filtered_items:
+                    self._open_connection_form_modal(term, existing=self.filtered_items[self.cursor])
+                    force_full_clear = True
+                else:
+                    self.status_msg = "[i] 수정할 연결 정보가 없습니다."
+                continue
+
+            # D/d: TUI 내부 삭제 확인 모달
+            if ch in ("d", "D"):
+                self.jump_digits = ""
+                if self.filtered_items:
+                    target = self.filtered_items[self.cursor]
+                    if self._confirm_delete_modal(term, target):
+                        deleted_label = f"[{target.conn.group}] {target.conn.name}"
+                        active_grp = self.group_choices[self.group_filter_idx]
+                        del self.config.connections[target.orig_idx]
+                        self.repo.save(self.config)
+                        self._reload_items_from_config(preferred_group=active_grp)
+                        self.status_msg = f"✓ 삭제 완료: {deleted_label}"
+                    else:
+                        self.status_msg = "[i] 삭제가 취소되었습니다."
+                    force_full_clear = True
+                else:
+                    self.status_msg = "[i] 삭제할 연결 정보가 없습니다."
+                continue
+
+            # 커서 이동 및 스크롤
+            if ch in (KEY_UP, "k"):
+                self.jump_digits = ""
+                if self.cursor > 0:
+                    self.cursor -= 1
+                continue
+            if ch in (KEY_DOWN, "j"):
+                self.jump_digits = ""
+                if self.cursor < len(self.filtered_items) - 1:
+                    self.cursor += 1
+                continue
+            if ch == KEY_PPAGE:
+                self.jump_digits = ""
+                h, _ = term.get_size()
+                self.cursor = max(0, self.cursor - max(1, h - 7))
+                continue
+            if ch == KEY_NPAGE:
+                self.jump_digits = ""
+                h, _ = term.get_size()
+                self.cursor = min(max(0, len(self.filtered_items) - 1), self.cursor + max(1, h - 7))
+                continue
+            if ch in (KEY_HOME, "g"):
+                self.jump_digits = ""
+                self.cursor = 0
+                continue
+            if ch in (KEY_END, "G"):
+                self.jump_digits = ""
+                self.cursor = max(0, len(self.filtered_items) - 1)
+                continue
+            if ch in (KEY_LEFT, "h"):
+                self.horiz_offset = max(0, self.horiz_offset - 8)
+                continue
+            if ch in (KEY_RIGHT, "l"):
+                self.horiz_offset = min(self._max_horiz, self.horiz_offset + 8)
+                continue
+
+            # [3] 숫자 입력: 버퍼 누적만 수행 (Enter로 이동 확정 및 초기화)
+            if isinstance(ch, str) and ch.isdigit():
+                if len(self.jump_digits) < 6:
+                    self.jump_digits += ch
+                continue
+            if ch == KEY_BACKSPACE and self.jump_digits:
+                self.jump_digits = self.jump_digits[:-1]
+                continue
+
+            # [3] & [4] Enter 처리: 번호 버퍼 있으면 이동 후 초기화, 없으면 접속 확인 모달
+            if ch == KEY_ENTER:
+                if self.jump_digits:
+                    num_str = self.jump_digits
+                    self.jump_digits = ""
+                    target_num = int(num_str)
+                    if 1 <= target_num <= len(self.filtered_items):
+                        self.cursor = target_num - 1
+                        self.status_msg = f"✓ #{target_num} 항목으로 이동했습니다."
+                    else:
+                        self.status_msg = f"[!] 번호 범위 초과: #{target_num} (1~{len(self.filtered_items)})"
+                    continue
+                if self.filtered_items:
+                    target = self.filtered_items[self.cursor]
+                    if self._confirm_connect_modal(term, target):
+                        return target
+                    self.status_msg = "[i] 접속이 취소되었습니다."
+                    force_full_clear = True
+                continue
 
     # ------------------------------------------------------------------
     # [Column Width & Rendering]
@@ -2917,11 +3278,9 @@ class SshctlTUI:
 
         return num_w, grp_w, name_w, host_w, port_w, user_w, auth_w, cred_w, show_cred, total
 
-    def _draw_top_bar(self, stdscr: Any, w: int) -> None:
+    def _draw_top_bar(self, canvas: AnsiCanvas, w: int) -> None:
         """[7] 상단 바: 좌측 타이틀 + 우측 끝 실시간 시계 + 시계 좌측 빨간 Issues 배지."""
-        hdr_attr = (curses.color_pair(1) | curses.A_BOLD) if curses.has_colors() else (curses.A_REVERSE | curses.A_BOLD)
-        issues_attr = (curses.color_pair(10) | curses.A_BOLD) if curses.has_colors() else (curses.A_REVERSE | curses.A_BOLD)
-        _fill_row_bg(stdscr, 0, hdr_attr)
+        canvas.fill_row(0, S_BAR)
 
         now_str = time.strftime("%Y-%m-%d %H:%M:%S")
         clock_part = f" | {now_str} "
@@ -2937,22 +3296,19 @@ class SshctlTUI:
 
         if w > right_w + 14:
             left_max = w - right_w - 1
-            _safe_addstr(stdscr, 0, 0, truncate_to_width(left_txt, left_max), hdr_attr)
+            canvas.put_str(0, 0, left_txt, S_BAR, max_w=left_max, exact_right=True)
             issues_x = w - right_w
             clock_x = issues_x + disp_width(issues_badge)
-            _safe_addstr_exact(stdscr, 0, issues_x, issues_badge, issues_attr)
-            _safe_addstr_exact(stdscr, 0, clock_x, clock_part, hdr_attr)
+            canvas.put_str(0, issues_x, issues_badge, S_ISSUES, exact_right=True)
+            canvas.put_str(0, clock_x, clock_part, S_BAR, exact_right=True)
             self._issues_x_range = (issues_x, issues_x + disp_width(issues_badge))
         else:
-            _safe_addstr(stdscr, 0, 0, left_txt, hdr_attr)
+            canvas.put_str(0, 0, left_txt, S_BAR, exact_right=True)
             self._issues_x_range = (-1, -1)
 
-    def _draw_bottom_bar(self, stdscr: Any, h: int, w: int) -> None:
+    def _draw_bottom_bar(self, canvas: AnsiCanvas, h: int, w: int) -> None:
         """[6] 하단 상태표시줄: 좌측 파란 단축키 힌트([0-9] 제외, [q] 종료) + 우측 끝 노란 Powerline 제작자 배지."""
-        bar_attr = (curses.color_pair(1) | curses.A_BOLD) if curses.has_colors() else curses.A_REVERSE
-        arrow_attr = curses.color_pair(12) if curses.has_colors() else curses.A_REVERSE
-        author_attr = curses.color_pair(11) if curses.has_colors() else curses.A_REVERSE
-        _fill_row_bg(stdscr, h - 1, bar_attr)
+        canvas.fill_row(h - 1, S_BAR)
 
         hints: List[str] = ["[↑/↓] 이동"]
         if self._max_horiz > 0:
@@ -2966,55 +3322,45 @@ class SshctlTUI:
 
         if w > badge_total_w + 8:
             left_max = w - badge_total_w - 1
-            _safe_addstr(stdscr, h - 1, 0, truncate_to_width(left_hints, left_max), bar_attr)
+            canvas.put_str(h - 1, 0, left_hints, S_BAR, max_w=left_max, exact_right=True)
             arrow_x = w - badge_total_w
             badge_x = arrow_x + disp_width(arrow_ch)
-            _safe_addstr_exact(stdscr, h - 1, arrow_x, arrow_ch, arrow_attr)
-            _safe_addstr_exact(stdscr, h - 1, badge_x, author_badge, author_attr)
+            canvas.put_str(h - 1, arrow_x, arrow_ch, S_ARROW, exact_right=True)
+            canvas.put_str(h - 1, badge_x, author_badge, S_AUTHOR, exact_right=True)
         else:
-            _safe_addstr(stdscr, h - 1, 0, left_hints, bar_attr)
+            canvas.put_str(h - 1, 0, left_hints, S_BAR, exact_right=True)
 
-    def _draw(self, stdscr: Any, full_clear: bool = False) -> None:
-        if full_clear:
-            stdscr.clear()
-        else:
-            stdscr.erase()
-        h, w = stdscr.getmaxyx()
+    def _render_main_canvas(self, h: int, w: int) -> AnsiCanvas:
+        canvas = AnsiCanvas(h, w)
         self._row_y_to_item_idx = {}
 
         if h < 8 or w < 50:
             msg = f"터미널 크기가 너무 작습니다 ({w}x{h}, 최소 50x8). 창을 넓히거나 q로 종료하세요."
-            warn_attr = (curses.color_pair(4) | curses.A_BOLD) if curses.has_colors() else curses.A_BOLD
-            _safe_addstr(stdscr, 0, 0, msg, warn_attr)
-            stdscr.refresh()
-            return
+            canvas.put_str(0, 0, msg, S_YELLOW_B, exact_right=True)
+            return canvas
 
-        usable_w = max(1, w - 1)
+        usable_w = max(1, w)
 
         # Row 0: Top bar (Title + Issues badge + Live Clock)
-        self._draw_top_bar(stdscr, w)
+        self._draw_top_bar(canvas, w)
 
         # Row 1: Filter / Number-Jump / Status Toast bar
         if self.filter_mode:
-            _safe_addstr(stdscr, 1, 0, f" 🔍 검색식 입력> {self.filter_text}", curses.color_pair(4) | curses.A_BOLD)
+            canvas.put_str(1, 0, f" [/] 검색식 입력> {self.filter_text}", S_YELLOW_B, exact_right=True)
         elif self.jump_digits:
-            _safe_addstr(
-                stdscr,
+            canvas.put_str(
                 1,
                 0,
-                f" 🔢 번호 이동: #{self.jump_digits}  (Enter: 이동  |  Backspace: 지우기  |  Esc: 취소)",
-                curses.color_pair(4) | curses.A_BOLD,
+                f" [#] 번호 이동: #{self.jump_digits}  (Enter: 이동  |  Backspace: 지우기  |  Esc: 취소)",
+                S_YELLOW_B,
+                exact_right=True,
             )
         elif self.status_msg:
-            toast_attr = (
-                (curses.color_pair(3) | curses.A_BOLD)
-                if self.status_msg.startswith("✅")
-                else (curses.color_pair(4) | curses.A_BOLD)
-            )
-            _safe_addstr(stdscr, 1, 0, f" {self.status_msg}", toast_attr)
+            toast_style = S_GREEN_B if self.status_msg.startswith("✓") else S_YELLOW_B
+            canvas.put_str(1, 0, f" {self.status_msg}", toast_style, exact_right=True)
         else:
             flt_disp = self.filter_text if self.filter_text else "(없음 — '/' 검색, 'Tab' 그룹순환, 'F2' 설정, 'F1' Issues)"
-            _safe_addstr(stdscr, 1, 0, f" 🔍 필터: {flt_disp}", curses.color_pair(5))
+            canvas.put_str(1, 0, f" [/] 필터: {flt_disp}", S_CYAN, exact_right=True)
 
         # Row 2: Column header
         num_w, grp_w, name_w, host_w, port_w, user_w, auth_w, cred_w, show_cred, total_w = self._compute_col_widths(usable_w)
@@ -3041,12 +3387,8 @@ class SshctlTUI:
             hdr_parts.append(fmt_col("Credential", cred_w))
         col_hdr = " " + " ".join(hdr_parts)
         col_hdr_win = slice_display_window(col_hdr, self.horiz_offset, usable_w)
-        col_hdr_attr = (curses.color_pair(5) | curses.A_BOLD | curses.A_UNDERLINE) if curses.has_colors() else (curses.A_BOLD | curses.A_UNDERLINE)
-        _safe_addstr(stdscr, 2, 0, col_hdr_win, col_hdr_attr)
-        try:
-            stdscr.chgat(2, 0, -1, col_hdr_attr)
-        except curses.error:
-            pass
+        canvas.fill_row(2, S_CYAN_BU)
+        canvas.put_str(2, 0, col_hdr_win, S_CYAN_BU, exact_right=True)
 
         # Rows 3 .. h-4: Grouped items list
         list_height = max(1, h - 6)
@@ -3059,7 +3401,7 @@ class SshctlTUI:
                 if (not self.filter_text and not self.all_items)
                 else "검색 조건에 일치하는 연결 정보가 없습니다."
             )
-            _safe_addstr(stdscr, 4, 2, empty_msg, curses.color_pair(4))
+            canvas.put_str(4, 2, empty_msg, S_YELLOW, exact_right=True)
         else:
             cursor_disp = item_to_disp.get(self.cursor, 0)
             if cursor_disp < self.scroll_top:
@@ -3072,21 +3414,21 @@ class SshctlTUI:
                 self.scroll_top = cursor_disp - list_height + 1
             self.scroll_top = max(0, min(self.scroll_top, max(0, len(display_rows) - list_height)))
 
-            sel_attr = (curses.color_pair(2) | curses.A_BOLD) if curses.has_colors() else (curses.A_REVERSE | curses.A_BOLD)
             for offset, row_entry in enumerate(display_rows[self.scroll_top : self.scroll_top + list_height]):
                 y = 3 + offset
                 if row_entry[0] == "sep":
                     grp_name, grp_cnt = str(row_entry[1]), int(row_entry[2])
-                    grp_attr = self._group_attr(grp_name)
-                    label = f" ── {sanitize_display_text(grp_name)} ({grp_cnt}건) "
+                    grp_b, grp_d = self._group_styles(grp_name)
+                    clean_grp = sanitize_display_text(grp_name)
+                    label = f" ── {clean_grp} ({grp_cnt}건) "
                     rem_dash = max(0, usable_w - disp_width(label))
-                    sep_segments: List[Tuple[str, int]] = [
-                        (" ── ", grp_attr | curses.A_DIM),
-                        (sanitize_display_text(grp_name), grp_attr),
-                        (f" ({grp_cnt}건) ", curses.A_DIM),
-                        ("─" * rem_dash, grp_attr | curses.A_DIM),
+                    sep_segments: List[Tuple[str, str]] = [
+                        (" ── ", grp_d),
+                        (clean_grp, grp_b),
+                        (f" ({grp_cnt}건) ", S_DIM),
+                        ("─" * rem_dash, grp_d),
                     ]
-                    _draw_segments_windowed(stdscr, y, sep_segments, 0, usable_w)
+                    canvas.put_segments_windowed(y, sep_segments, 0, usable_w)
                     continue
 
                 abs_i = int(row_entry[1])
@@ -3118,32 +3460,33 @@ class SshctlTUI:
                     if show_cred:
                         row_parts.append(fmt_col(cred_disp, cred_w))
                     row_win = slice_display_window(" " + " ".join(row_parts), self.horiz_offset, usable_w)
-                    _fill_row_bg(stdscr, y, sel_attr)
-                    _safe_addstr(stdscr, y, 0, row_win, sel_attr)
+                    canvas.fill_row(y, S_SEL)
+                    canvas.put_str(y, 0, row_win, S_SEL, exact_right=True)
                 else:
-                    port_attr = (curses.color_pair(4) | curses.A_BOLD) if c.port != 22 else curses.A_DIM
-                    auth_attr = ((curses.color_pair(3) if c.auth_type == "key" else curses.color_pair(4)) | curses.A_BOLD)
-                    cred_attr = curses.color_pair(6) if self.show_credential else curses.A_DIM
-                    row_segments: List[Tuple[str, int]] = [
-                        (" ", 0),
-                        (fmt_col(f"{abs_i + 1:04d}", num_w), curses.color_pair(5) | curses.A_BOLD),
-                        (" ", 0),
-                        (fmt_col(c.group, grp_w), self._group_attr(c.group)),
-                        (" ", 0),
-                        (fmt_full(c.name, name_w), curses.A_BOLD),
-                        (" ", 0),
-                        (fmt_full(c.host, host_w), curses.color_pair(7) | curses.A_BOLD),
-                        (" ", 0),
-                        (fmt_col(str(c.port), port_w), port_attr),
-                        (" ", 0),
-                        (fmt_col(item.username_plain or "", user_w), 0),
-                        (" ", 0),
-                        (fmt_col(auth_txt, auth_w), auth_attr),
+                    grp_b, _ = self._group_styles(c.group)
+                    port_style = S_YELLOW_B if c.port != 22 else S_DIM
+                    auth_style = S_GREEN_B if c.auth_type == "key" else S_YELLOW_B
+                    cred_style = S_MAGENTA if self.show_credential else S_DIM
+                    row_segments: List[Tuple[str, str]] = [
+                        (" ", S_RESET),
+                        (fmt_col(f"{abs_i + 1:04d}", num_w), S_CYAN_B),
+                        (" ", S_RESET),
+                        (fmt_col(c.group, grp_w), grp_b),
+                        (" ", S_RESET),
+                        (fmt_full(c.name, name_w), S_BOLD),
+                        (" ", S_RESET),
+                        (fmt_full(c.host, host_w), S_BLUE_B),
+                        (" ", S_RESET),
+                        (fmt_col(str(c.port), port_w), port_style),
+                        (" ", S_RESET),
+                        (fmt_col(item.username_plain or "", user_w), S_RESET),
+                        (" ", S_RESET),
+                        (fmt_col(auth_txt, auth_w), auth_style),
                     ]
                     if show_cred:
-                        row_segments.append((" ", 0))
-                        row_segments.append((fmt_col(cred_disp, cred_w), cred_attr))
-                    _draw_segments_windowed(stdscr, y, row_segments, self.horiz_offset, usable_w)
+                        row_segments.append((" ", S_RESET))
+                        row_segments.append((fmt_col(cred_disp, cred_w), cred_style))
+                    canvas.put_segments_windowed(y, row_segments, self.horiz_offset, usable_w)
 
         # Row h-3: Divider with scroll range
         if visible_item_indices:
@@ -3155,7 +3498,7 @@ class SshctlTUI:
         if self._max_horiz > 0:
             scroll_tag = f" [◀/▶ +{self.horiz_offset}/{self._max_horiz}]" + scroll_tag
         div_len = max(0, usable_w - disp_width(scroll_tag))
-        _safe_addstr(stdscr, h - 3, 0, "─" * div_len + scroll_tag, curses.A_DIM)
+        canvas.put_str(h - 3, 0, "─" * div_len + scroll_tag, S_DIM, exact_right=True)
 
         # Row h-2: Untruncated detail line of highlighted connection
         if self.filtered_items:
@@ -3166,19 +3509,11 @@ class SshctlTUI:
                 if cur_item.credential_plain is None:
                     cur_item.credential_plain = self.crypto.decrypt_if_needed(cc.credential)
                 detail += f" | cred: {cur_item.credential_plain}"
-            _safe_addstr(stdscr, h - 2, 0, detail, curses.color_pair(5) | curses.A_BOLD)
+            canvas.put_str(h - 2, 0, detail, S_CYAN_B, exact_right=True)
 
         # Row h-1: Bottom status bar with Powerline author badge
-        self._draw_bottom_bar(stdscr, h, w)
-
-        if self.filter_mode:
-            cursor_x = min(w - 1, disp_width(f" 🔍 검색식 입력> {self.filter_text}"))
-            try:
-                stdscr.move(1, cursor_x)
-            except curses.error:
-                pass
-
-        stdscr.refresh()
+        self._draw_bottom_bar(canvas, h, w)
+        return canvas
 
 
 # ==============================================================================
