@@ -4,10 +4,10 @@
 # @description  : NetworkManager, Netplan, systemd-networkd, ifcfg 백엔드를 단일 인터페이스로 추상화한 nicctl 도구의 Bash 자동완성 제공
 # @license      : Apache License 2.0
 # @since        : 2026-12-10
-# @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Arch Linux
+# @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Arch Linux, macOS 11+ (Darwin)
 # @installation : sciectl install --tool net/nicctl --target local
 # ==============================================================================
-# readonly SCRIPT_FILE_VERSION="2026.12.17.8"
+# readonly SCRIPT_FILE_VERSION="2026.12.17.9"
 
 # ------------------------------------------------------------------------------
 # Bash Completion Parameter Description:
@@ -23,6 +23,8 @@
 _nicctl_get_interfaces() {
   if [[ -d /sys/class/net ]]; then
     ls -1 /sys/class/net 2>/dev/null
+  elif command -v ifconfig >/dev/null 2>&1; then
+    ifconfig -l 2>/dev/null | tr ' ' '\n'
   fi
 }
 
