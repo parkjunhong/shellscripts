@@ -4,10 +4,10 @@
 # ==============================================================================
 # @author       : parkjunhong77@gmail.com
 # @title        : 네트워크 인터페이스 통합 조회·모니터링·설정 CLI/TUI 도구 (nicctl)
-# @description  : NetworkManager, Netplan, systemd-networkd, ifcfg 백엔드를 단일 인터페이스로 추상화한 Python 3 표준 라이브러리 전용 NIC 제어 도구
+# @description  : Linux(NetworkManager, Netplan, systemd-networkd, ifcfg) 및 macOS(networksetup) 백엔드를 단일 인터페이스로 추상화한 Python 3 표준 라이브러리 전용 NIC 제어 도구
 # @license      : Apache License 2.0
 # @since        : 2026-12-10
-# @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Arch Linux
+# @desc         : support Python 3.8+, RHEL 7/8/9+ (Rocky, AlmaLinux), Ubuntu Desktop/Server, Arch Linux, macOS 11+ (Darwin)
 # @installation : sciectl install --tool net/nicctl --target local
 # ==============================================================================
 
@@ -38,7 +38,7 @@ import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.17.8"
+SCRIPT_FILE_VERSION = "2026.12.17.9"
 DISPLAY_VERSION = "v1.0"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -693,12 +693,95 @@ def _split_nmcli_terse_line(line: str) -> List[str]:
     return fields
 
 
+def _netmask_to_prefixlen(mask_str: str) -> Optional[int]:
+    """16진수(0xffffff00) 또는 점표기(255.255.255.0) IPv4 넷마스크를 프리픽스 길이(/24)로 변환합니다."""
+    text = mask_str.strip().lower()
+    if not text:
+        return None
+    if text.startswith("0x"):
+        try:
+            val = int(text, 16)
+            if 0 <= val <= 0xFFFFFFFF:
+                return bin(val).count("1")
+        except ValueError:
+            return None
+    try:
+        return ipaddress.IPv4Network(f"0.0.0.0/{text}", strict=False).prefixlen
+    except ValueError:
+        return None
+
+
+def _parse_macos_media(media_text: str) -> Tuple[Optional[int], str]:
+    """macOS ifconfig media 라인에서 링크 속도(Mbps)와 duplex 정보를 추출합니다."""
+    duplex = "-"
+    if "full-duplex" in media_text:
+        duplex = "full"
+    elif "half-duplex" in media_text:
+        duplex = "half"
+
+    # 예: 1000baseT, 2500baseT, 10Gbase-T, 2.5GbaseT, 100baseTX, 10baseT
+    m_gb = re.search(r"(\d+(?:\.\d+)?)\s*Gbase", media_text, flags=re.IGNORECASE)
+    if m_gb:
+        try:
+            return int(round(float(m_gb.group(1)) * 1000.0)), duplex
+        except ValueError:
+            pass
+    m_mb = re.search(r"(\d+)\s*base", media_text, flags=re.IGNORECASE)
+    if m_mb:
+        try:
+            speed = int(m_mb.group(1))
+            if speed > 0:
+                return speed, duplex
+        except ValueError:
+            pass
+    return None, duplex
+
+
+def _query_macos_device_services(
+    cmd_runner: Callable[..., CommandResult],
+    verbose: bool = False,
+) -> Dict[str, Tuple[str, str]]:
+    """macOS networksetup에서 장치명 -> (서비스명, 하드웨어 포트명) 매핑을 수집합니다."""
+    mapping: Dict[str, Tuple[str, str]] = {}
+
+    # 1) networksetup -listnetworkserviceorder (활성 서비스명 + 장치명 동시 확보)
+    res_order = cmd_runner(["networksetup", "-listnetworkserviceorder"], timeout=5, verbose=verbose)
+    if res_order.returncode == 0:
+        cur_service = ""
+        for line in res_order.stdout.splitlines():
+            stripped = line.strip()
+            m_svc = re.match(r"^\((?:\d+|\*)\)\s+(.+)$", stripped)
+            if m_svc:
+                cur_service = m_svc.group(1).strip()
+                continue
+            m_dev = re.match(r"^\(Hardware Port:\s*(.+?),\s*Device:\s*(\S+)\)$", stripped)
+            if m_dev:
+                hw_port = m_dev.group(1).strip()
+                dev = m_dev.group(2).strip()
+                if dev and dev not in mapping:
+                    mapping[dev] = (cur_service or hw_port, hw_port)
+
+    # 2) networksetup -listallhardwareports 보완 (서비스 미할당 하드웨어 포트 포함)
+    res_hw = cmd_runner(["networksetup", "-listallhardwareports"], timeout=5, verbose=verbose)
+    if res_hw.returncode == 0:
+        cur_port = ""
+        for line in res_hw.stdout.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("Hardware Port:"):
+                cur_port = stripped.split(":", 1)[1].strip()
+            elif stripped.startswith("Device:"):
+                dev = stripped.split(":", 1)[1].strip()
+                if dev and dev not in mapping:
+                    mapping[dev] = (cur_port or dev, cur_port or dev)
+    return mapping
+
+
 # ==============================================================================
-# [Network Inspector (sysfs + iproute2 + DNS)]
+# [Network Inspector (Linux sysfs/iproute2 + macOS BSD/networksetup)]
 # ==============================================================================
 
 class NetworkInspector:
-    """백엔드와 무관하게 /sys/class/net 및 iproute2 기반 NIC 상태·통계를 수집합니다."""
+    """Linux(/sys/class/net + iproute2) 및 macOS(ifconfig + netstat + scutil/networksetup) NIC 수집기."""
 
     def __init__(
         self,
@@ -707,14 +790,222 @@ class NetworkInspector:
         verbose: bool = False,
         netif_links_dir: Path = Path("/run/systemd/netif/links"),
         ifcfg_dir: Path = Path("/etc/sysconfig/network-scripts"),
+        is_macos: Optional[bool] = None,
     ) -> None:
         self.sysfs_dir = sysfs_dir
         self.cmd_runner = cmd_runner
         self.verbose = verbose
         self.netif_links_dir = netif_links_dir
         self.ifcfg_dir = ifcfg_dir
+        self.is_macos = (platform.system() == "Darwin") if is_macos is None else is_macos
+
+    def _is_macos_virtual_nic(self, name: str, hw_services: Dict[str, Tuple[str, str]]) -> bool:
+        if hw_services:
+            return name not in hw_services
+        if name == "lo0" or name.startswith(
+            ("lo", "gif", "stf", "utun", "awdl", "llw", "anpi", "ap", "bridge", "p2p", "XHC", "vmnet", "vmenet", "feth", "iptap", "pktap", "vlan")
+        ):
+            return True
+        return not name.startswith("en")
+
+    def _parse_macos_ifconfig(self) -> Dict[str, Dict[str, object]]:
+        res = self.cmd_runner(["ifconfig", "-a"], timeout=5, verbose=self.verbose)
+        if res.returncode != 0:
+            return {}
+        ifaces: Dict[str, Dict[str, object]] = {}
+        cur_name: Optional[str] = None
+        for raw_line in res.stdout.splitlines():
+            if not raw_line:
+                continue
+            m_hdr = re.match(r"^([A-Za-z0-9_.-]+):\s+flags=([0-9a-fxA-F]+)<([^>]*)>\s+mtu\s+(\d+)", raw_line)
+            if m_hdr:
+                cur_name = m_hdr.group(1)
+                flag_tokens = set(m_hdr.group(3).split(","))
+                mtu = int(m_hdr.group(4))
+                ifaces[cur_name] = {
+                    "flags": flag_tokens,
+                    "mtu": mtu,
+                    "mac": "-",
+                    "ipv4_addrs": [],
+                    "ipv6_addrs": [],
+                    "speed_mbps": None,
+                    "duplex": "-",
+                    "status": "",
+                }
+                continue
+            if cur_name is None:
+                continue
+            entry = ifaces[cur_name]
+            stripped = raw_line.strip()
+            if stripped.startswith("ether "):
+                parts = stripped.split()
+                if len(parts) >= 2:
+                    entry["mac"] = parts[1]
+            elif stripped.startswith("inet "):
+                m_v4 = re.match(r"^inet\s+(\S+)\s+netmask\s+(\S+)", stripped)
+                if m_v4:
+                    ip_str = m_v4.group(1)
+                    prefix = _netmask_to_prefixlen(m_v4.group(2))
+                    addr_cidr = f"{ip_str}/{prefix}" if prefix is not None else ip_str
+                    addrs = entry["ipv4_addrs"]
+                    if isinstance(addrs, list) and addr_cidr not in addrs:
+                        addrs.append(addr_cidr)
+            elif stripped.startswith("inet6 "):
+                m_v6 = re.match(r"^inet6\s+(\S+)\s+prefixlen\s+(\d+)", stripped)
+                if m_v6:
+                    ip6 = m_v6.group(1).split("%", 1)[0]
+                    addr_cidr = f"{ip6}/{m_v6.group(2)}"
+                    addrs6 = entry["ipv6_addrs"]
+                    if isinstance(addrs6, list) and addr_cidr not in addrs6:
+                        addrs6.append(addr_cidr)
+            elif stripped.startswith("media:"):
+                spd, dup = _parse_macos_media(stripped)
+                if spd is not None:
+                    entry["speed_mbps"] = spd
+                if dup != "-":
+                    entry["duplex"] = dup
+            elif stripped.startswith("status:"):
+                entry["status"] = stripped.split(":", 1)[1].strip().lower()
+        return ifaces
+
+    def _parse_macos_counters(self) -> Dict[str, NicCounters]:
+        res = self.cmd_runner(["netstat", "-ibn"], timeout=5, verbose=self.verbose)
+        if res.returncode != 0:
+            return {}
+        now = time.monotonic()
+        counters: Dict[str, NicCounters] = {}
+        header_cols: List[str] = []
+        for raw_line in res.stdout.splitlines():
+            parts = raw_line.split()
+            if len(parts) < 9:
+                continue
+            if parts[0] == "Name" and "Ibytes" in parts and "Obytes" in parts:
+                header_cols = parts
+                continue
+            if len(parts) < 10 or not parts[2].startswith("<Link#"):
+                continue
+            name = parts[0].rstrip("*")
+            # <Link#N> 행은 Address(MAC) 컬럼이 비어 있을 수 있으므로 뒤쪽 7개 통계 컬럼 기준으로 안전 파싱
+            # 표준 순서: Ipkts Ierrs Ibytes Opkts Oerrs Obytes Coll (또는 Drop 포함 시 8개)
+            tail_len = 8 if ("Drop" in header_cols) else 7
+            if len(parts) < 3 + tail_len:
+                continue
+            stats = parts[-tail_len:]
+
+            def _to_int(tok: str) -> int:
+                return int(tok) if tok.isdigit() else 0
+
+            rx_pkts = _to_int(stats[0])
+            rx_errs = _to_int(stats[1])
+            rx_bytes = _to_int(stats[2])
+            tx_pkts = _to_int(stats[3])
+            tx_errs = _to_int(stats[4])
+            tx_bytes = _to_int(stats[5])
+            tx_drops = _to_int(stats[7]) if tail_len == 8 else 0
+            counters[name] = NicCounters(
+                rx_bytes=rx_bytes,
+                tx_bytes=tx_bytes,
+                rx_packets=rx_pkts,
+                tx_packets=tx_pkts,
+                rx_errors=rx_errs,
+                tx_errors=tx_errs,
+                rx_dropped=0,
+                tx_dropped=tx_drops,
+                timestamp=now,
+            )
+        return counters
+
+    def _parse_macos_gateways(self) -> Dict[str, str]:
+        gw_map: Dict[str, str] = {}
+        res = self.cmd_runner(["netstat", "-rn", "-f", "inet"], timeout=5, verbose=self.verbose)
+        if res.returncode != 0:
+            return gw_map
+        for line in res.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 4 and parts[0] == "default":
+                gw = parts[1]
+                iface = parts[3]
+                try:
+                    ipaddress.IPv4Address(gw)
+                except ValueError:
+                    continue
+                if iface:
+                    gw_map.setdefault(iface, gw)
+        return gw_map
+
+    def _query_macos_dns_map(
+        self,
+        nic_names: Sequence[str],
+        hw_services: Dict[str, Tuple[str, str]],
+    ) -> Dict[str, List[str]]:
+        """macOS에서 전역 리졸버 오염 없이 각 NIC의 고유 DNS 목록만 수집합니다."""
+        dns_map: Dict[str, List[str]] = {}
+        # 1) scutil --dns (if_index가 명시된 인터페이스별 scoped resolver 파싱)
+        res = self.cmd_runner(["scutil", "--dns"], timeout=5, verbose=self.verbose)
+        if res.returncode == 0:
+            cur_servers: List[str] = []
+            cur_iface = ""
+
+            def _flush_block() -> None:
+                nonlocal cur_servers, cur_iface
+                if cur_iface and cur_servers:
+                    existing = dns_map.setdefault(cur_iface, [])
+                    for srv in cur_servers:
+                        if srv not in existing:
+                            existing.append(srv)
+                cur_servers = []
+                cur_iface = ""
+
+            for line in res.stdout.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("resolver #"):
+                    _flush_block()
+                    continue
+                m_ns = re.match(r"^nameserver\[\d+\]\s*:\s*(\S+)$", stripped)
+                if m_ns:
+                    ns = m_ns.group(1).strip()
+                    if ns and ns not in cur_servers:
+                        cur_servers.append(ns)
+                    continue
+                m_if = re.match(r"^if_index\s*:\s*\d+\s+\(([^)]+)\)", stripped)
+                if m_if:
+                    cur_iface = m_if.group(1).strip()
+            _flush_block()
+
+        # 2) networksetup -getdnsservers <service> (수동 설정된 서비스별 DNS 보완)
+        for nic in nic_names:
+            if nic in dns_map or nic not in hw_services:
+                continue
+            service_name = hw_services[nic][0]
+            res_ns = self.cmd_runner(["networksetup", "-getdnsservers", service_name], timeout=3, verbose=self.verbose)
+            if res_ns.returncode != 0:
+                continue
+            servers: List[str] = []
+            for line in res_ns.stdout.splitlines():
+                tok = line.strip()
+                if not tok or tok.startswith("There aren't any"):
+                    continue
+                try:
+                    ipaddress.ip_address(tok)
+                except ValueError:
+                    continue
+                if tok not in servers:
+                    servers.append(tok)
+            if servers:
+                dns_map[nic] = servers
+        return dns_map
 
     def list_interface_names(self, include_virtual: bool = True) -> List[str]:
+        if self.is_macos:
+            ifaces = self._parse_macos_ifconfig()
+            hw_services = _query_macos_device_services(self.cmd_runner, self.verbose)
+            names = [
+                n for n in sorted(ifaces.keys())
+                if include_virtual or not self._is_macos_virtual_nic(n, hw_services)
+            ]
+            names.sort(key=lambda n: (self._is_macos_virtual_nic(n, hw_services), n))
+            return names
+
         if not self.sysfs_dir.is_dir():
             return []
         names: List[str] = []
@@ -745,6 +1036,8 @@ class NetworkInspector:
         )
 
     def read_counters(self, nic: str) -> NicCounters:
+        if self.is_macos:
+            return self._parse_macos_counters().get(nic, NicCounters(timestamp=time.monotonic()))
         stat_dir = self.sysfs_dir / nic / "statistics"
         now = time.monotonic()
         return NicCounters(
@@ -945,12 +1238,88 @@ class NetworkInspector:
         # 전역 /etc/resolv.conf는 NIC별 설정이 아니므로 미설정 NIC에 복제하지 않습니다.
         return dns_map
 
+    def _collect_all_macos(
+        self,
+        include_virtual: bool = False,
+        target_nics: Optional[Sequence[str]] = None,
+        with_dns: bool = True,
+    ) -> List[NicInfo]:
+        ifaces = self._parse_macos_ifconfig()
+        hw_services = _query_macos_device_services(self.cmd_runner, self.verbose)
+        all_names = sorted(ifaces.keys(), key=lambda n: (self._is_macos_virtual_nic(n, hw_services), n))
+        if target_nics:
+            wanted = [n.strip() for n in target_nics if n.strip()]
+            names = [n for n in wanted if n in ifaces]
+        else:
+            names = [
+                n for n in all_names
+                if include_virtual or not self._is_macos_virtual_nic(n, hw_services)
+            ]
+
+        gw_map = self._parse_macos_gateways()
+        counters_map = self._parse_macos_counters()
+        dns_map = self._query_macos_dns_map(names, hw_services) if with_dns and names else {}
+
+        result: List[NicInfo] = []
+        now = time.monotonic()
+        for nic in names:
+            info = ifaces[nic]
+            flags = info.get("flags")
+            flag_set = flags if isinstance(flags, set) else set()
+            status_str = str(info.get("status", "") or "").lower()
+            is_virtual = self._is_macos_virtual_nic(nic, hw_services)
+            if status_str == "active":
+                operstate = "up"
+                is_up = True
+                carrier: Optional[int] = 1
+            elif status_str == "inactive":
+                operstate = "down"
+                is_up = False
+                carrier = 0
+            else:
+                has_up = "UP" in flag_set and "RUNNING" in flag_set
+                operstate = "up" if has_up else "down"
+                is_up = has_up
+                carrier = 1 if has_up else 0
+
+            hw_label = hw_services[nic][1] if nic in hw_services else "-"
+            ipv4_raw = info.get("ipv4_addrs")
+            ipv6_raw = info.get("ipv6_addrs")
+            speed_raw = info.get("speed_mbps")
+            mtu_raw = info.get("mtu")
+
+            result.append(
+                NicInfo(
+                    name=nic,
+                    operstate=operstate,
+                    is_up=is_up,
+                    is_virtual=is_virtual,
+                    mac=str(info.get("mac", "-") or "-"),
+                    mtu=int(mtu_raw) if isinstance(mtu_raw, int) else 0,
+                    speed_mbps=int(speed_raw) if isinstance(speed_raw, int) else None,
+                    carrier=carrier,
+                    driver=hw_label,
+                    ipv4_addrs=list(ipv4_raw) if isinstance(ipv4_raw, list) else [],
+                    ipv6_addrs=list(ipv6_raw) if isinstance(ipv6_raw, list) else [],
+                    gateway=gw_map.get(nic, "-"),
+                    dns_servers=dns_map.get(nic, []),
+                    counters=counters_map.get(nic, NicCounters(timestamp=now)),
+                )
+            )
+        return result
+
     def collect_all(
         self,
         include_virtual: bool = False,
         target_nics: Optional[Sequence[str]] = None,
         with_dns: bool = True,
     ) -> List[NicInfo]:
+        if self.is_macos:
+            return self._collect_all_macos(
+                include_virtual=include_virtual,
+                target_nics=target_nics,
+                with_dns=with_dns,
+            )
         all_names = self.list_interface_names(include_virtual=True)
         if target_nics:
             wanted = [n.strip() for n in target_nics if n.strip()]
@@ -1489,12 +1858,90 @@ class IfcfgAdapter(BaseBackendAdapter):
         )
 
 
+class MacOSNetworkSetupAdapter(BaseBackendAdapter):
+    """macOS(Darwin) networksetup + ifconfig 어댑터."""
+
+    def _find_service_name(self, nic: str) -> Optional[str]:
+        services = _query_macos_device_services(self.cmd_runner, self.verbose)
+        if nic in services:
+            return services[nic][0]
+        return None
+
+    def get_configured_mode(self, nic: str) -> Optional[str]:
+        service = self._find_service_name(nic)
+        if not service:
+            return None
+        res = self.cmd_runner(["networksetup", "-getinfo", service], timeout=5, verbose=self.verbose)
+        if res.returncode != 0:
+            return None
+        for line in res.stdout.splitlines():
+            low = line.strip().lower()
+            if "dhcp configuration" in low:
+                return "dhcp"
+            if "manual configuration" in low:
+                return "static"
+        return None
+
+    def build_set_plan(self, spec: IpConfigSpec) -> ApplyPlan:
+        service = self._find_service_name(spec.nic)
+        if not service:
+            raise RuntimeError(
+                f"'{spec.nic}'에 대응하는 macOS 네트워크 서비스(networksetup)를 찾지 못했습니다. "
+                "가상 인터페이스 또는 시스템 관리 대상 외 장치는 변경할 수 없습니다."
+            )
+        commands: List[List[str]] = []
+        if spec.mode == "static":
+            iface = ipaddress.IPv4Interface(spec.ip_cidr)
+            cmd = [
+                "networksetup",
+                "-setmanual",
+                service,
+                str(iface.ip),
+                str(iface.netmask),
+            ]
+            if spec.gateway:
+                cmd.append(spec.gateway)
+            commands.append(cmd)
+        else:
+            commands.append(["networksetup", "-setdhcp", service])
+
+        if spec.dns_servers:
+            commands.append(["networksetup", "-setdnsservers", service, *spec.dns_servers])
+        else:
+            commands.append(["networksetup", "-setdnsservers", service, "Empty"])
+
+        return ApplyPlan(
+            backend_name=self.info.name,
+            summary=f"{spec.nic} ({service}) {spec.mode} 설정 적용",
+            commands=commands,
+        )
+
+    def build_link_plan(self, nic: str, bring_up: bool, persist: bool) -> ApplyPlan:
+        service = self._find_service_name(nic)
+        state_str = "up" if bring_up else "down"
+        commands: List[List[str]] = []
+        if persist:
+            if not service:
+                raise RuntimeError(
+                    f"'{nic}'에 대응하는 macOS 네트워크 서비스가 없어 --persist 옵션을 적용할 수 없습니다."
+                )
+            commands.append(["networksetup", "-setnetworkserviceenabled", service, "on" if bring_up else "off"])
+        else:
+            commands.append(["ifconfig", nic, state_str])
+        action = "활성화(UP)" if bring_up else "비활성화(DOWN)"
+        return ApplyPlan(
+            backend_name=self.info.name,
+            summary=f"{nic} {action}" + (" [영구 반영]" if persist else ""),
+            commands=commands,
+        )
+
+
 class FallbackReadOnlyAdapter(BaseBackendAdapter):
     """지원 백엔드가 전혀 감지되지 않았을 때의 읽기 전용/임시 링크 제어 폴백."""
 
     def build_set_plan(self, spec: IpConfigSpec) -> ApplyPlan:
         raise RuntimeError(
-            "활성 네트워크 관리 백엔드(NetworkManager, Netplan, systemd-networkd, ifcfg)를 감지하지 못했습니다. "
+            "활성 네트워크 관리 백엔드(NetworkManager, Netplan, systemd-networkd, ifcfg, macOS networksetup)를 감지하지 못했습니다. "
             "현재 시스템에서는 조회(info) 및 모니터링(mon)만 지원됩니다."
         )
 
@@ -1502,10 +1949,16 @@ class FallbackReadOnlyAdapter(BaseBackendAdapter):
         if persist:
             raise RuntimeError("영구 설정(--persist)을 적용할 수 있는 활성 네트워크 백엔드가 없습니다.")
         state_str = "up" if bring_up else "down"
+        if platform.system() == "Darwin":
+            cmd = ["ifconfig", nic, state_str]
+            tool_label = "ifconfig"
+        else:
+            cmd = ["ip", "link", "set", "dev", nic, state_str]
+            tool_label = "iproute2"
         return ApplyPlan(
             backend_name=self.info.name,
-            summary=f"{nic} 임시 {'활성화(UP)' if bring_up else '비활성화(DOWN)'} (iproute2)",
-            commands=[["ip", "link", "set", "dev", nic, state_str]],
+            summary=f"{nic} 임시 {'활성화(UP)' if bring_up else '비활성화(DOWN)'} ({tool_label})",
+            commands=[cmd],
         )
 
 
@@ -1518,11 +1971,13 @@ class BackendDetector:
         netplan_dir: Path = Path("/etc/netplan"),
         ifcfg_dir: Path = Path("/etc/sysconfig/network-scripts"),
         verbose: bool = False,
+        is_macos: Optional[bool] = None,
     ) -> None:
         self.cmd_runner = cmd_runner
         self.netplan_dir = netplan_dir
         self.ifcfg_dir = ifcfg_dir
         self.verbose = verbose
+        self.is_macos = (platform.system() == "Darwin") if is_macos is None else is_macos
 
     def _is_systemd_active(self, service: str) -> bool:
         if not shutil.which("systemctl"):
@@ -1531,6 +1986,14 @@ class BackendDetector:
         return res.returncode == 0 and res.stdout.strip() == "active"
 
     def detect(self) -> BaseBackendAdapter:
+        # macOS (Darwin): networksetup + ifconfig
+        if self.is_macos:
+            if shutil.which("networksetup") or self.cmd_runner is not run_cmd:
+                info = BackendInfo("macos", "macOS (networksetup)", "networksetup + ifconfig")
+                return MacOSNetworkSetupAdapter(info, self.cmd_runner, self.verbose)
+            info = BackendInfo("none", "None (Read-Only)", "networksetup 명령을 찾지 못함")
+            return FallbackReadOnlyAdapter(info, self.cmd_runner, self.verbose)
+
         # 1순위: NetworkManager
         if self._is_systemd_active("NetworkManager") and shutil.which("nmcli"):
             info = BackendInfo("nm", "NetworkManager", "systemctl is-active NetworkManager (nmcli)")
@@ -1645,6 +2108,13 @@ def detect_ssh_session_nic(cmd_runner: Callable[..., CommandResult] = run_cmd) -
         return None
     client_ip = ssh_conn.split()[0].strip()
     if not client_ip:
+        return None
+    if platform.system() == "Darwin":
+        res = cmd_runner(["route", "-n", "get", client_ip], timeout=3)
+        if res.returncode == 0:
+            m = re.search(r"^\s*interface:\s*(\S+)", res.stdout, flags=re.MULTILINE)
+            if m:
+                return m.group(1)
         return None
     res = cmd_runner(["ip", "-o", "route", "get", client_ip], timeout=3)
     if res.returncode == 0:
@@ -2458,6 +2928,17 @@ def _safe_draw_bar(win: "curses._CursesWindow", y: int, x: int, text: str, attr:
 
 
 def _detect_os_pretty_name() -> str:
+    if platform.system() == "Darwin":
+        if shutil.which("sw_vers"):
+            name_res = run_cmd(["sw_vers", "-productName"], timeout=2)
+            ver_res = run_cmd(["sw_vers", "-productVersion"], timeout=2)
+            if name_res.returncode == 0 and ver_res.returncode == 0:
+                pname = name_res.stdout.strip()
+                pver = ver_res.stdout.strip()
+                if pname and pver:
+                    return f"{pname} {pver}"
+        mac_ver = platform.mac_ver()[0]
+        return f"macOS {mac_ver}" if mac_ver else "macOS"
     os_release = Path("/etc/os-release")
     if os_release.is_file():
         try:
@@ -2585,6 +3066,7 @@ def _short_backend_name(backend_info: BackendInfo) -> str:
         "netplan": "Netplan",
         "networkd": "networkd",
         "ifcfg": "ifcfg",
+        "macos": "macOS",
         "none": "RO",
     }
     return short_map.get(backend_info.kind, backend_info.name)
@@ -2790,17 +3272,28 @@ def _build_nic_inspect_fields(
     backend_info: BackendInfo,
     sysfs_dir: Path = SYSFS_NET_DIR,
 ) -> List[Tuple[str, str]]:
-    """선택된 NIC의 정적·동적·커널(sysfs) 상세정보 모달 필드를 생성합니다."""
+    """선택된 NIC의 정적·동적·커널(sysfs/BSD) 상세정보 모달 필드를 생성합니다."""
     nic_dir = sysfs_dir / nic.name
-    ifindex = read_sysfs_text(nic_dir / "ifindex", "-") or "-"
-    duplex = read_sysfs_text(nic_dir / "duplex", "-") or "-"
-    txqlen_val = read_sysfs_int(nic_dir / "tx_queue_len", None)
-    txqlen = f"{txqlen_val:,}" if txqlen_val is not None else "-"
-    arphrd = _describe_arphrd_type(read_sysfs_int(nic_dir / "type", None))
-    try:
-        sysfs_real = os.path.realpath(str(nic_dir)) if nic_dir.exists() else "-"
-    except OSError:
-        sysfs_real = "-"
+    has_sysfs = nic_dir.exists()
+    if has_sysfs:
+        ifindex = read_sysfs_text(nic_dir / "ifindex", "-") or "-"
+        duplex = read_sysfs_text(nic_dir / "duplex", "-") or "-"
+        txqlen_val = read_sysfs_int(nic_dir / "tx_queue_len", None)
+        txqlen = f"{txqlen_val:,}" if txqlen_val is not None else "-"
+        arphrd = _describe_arphrd_type(read_sysfs_int(nic_dir / "type", None))
+        try:
+            sysfs_real = os.path.realpath(str(nic_dir))
+        except OSError:
+            sysfs_real = "-"
+    else:
+        try:
+            ifindex = str(socket.if_nametoindex(nic.name)) if hasattr(socket, "if_nametoindex") else "-"
+        except OSError:
+            ifindex = "-"
+        duplex = "-"
+        txqlen = "-"
+        arphrd = "Loopback" if nic.name.startswith("lo") else ("Virtual" if nic.is_virtual else "Hardware Port")
+        sysfs_real = "N/A (macOS BSD)" if backend_info.kind == "macos" or platform.system() == "Darwin" else "-"
 
     if nic.carrier == 1:
         carrier_label = "Link Detected (1)"
