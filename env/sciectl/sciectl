@@ -43,7 +43,7 @@ import urllib.parse
 import urllib.request
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION = "2026.12.17.2"
+SCRIPT_FILE_VERSION = "2026.12.17.3"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -1499,7 +1499,12 @@ def parse_release_manifest(text: str, default_tool_name: str = "", tool_id: str 
     )
 
 
-def fetch_release_spec(ctx: AppContext, raw_id_or_ref: str) -> Optional[ReleaseSpec]:
+def fetch_release_spec(
+    ctx: AppContext,
+    raw_id_or_ref: str,
+    timeout: float = 8.0,
+    max_retries: int = 3,
+) -> Optional[ReleaseSpec]:
     """<category>/<tool> 식별자 또는 경로에서 <tool>.release 매니페스트를 조회·캐싱합니다."""
     if not raw_id_or_ref or raw_id_or_ref.startswith(("http://", "https://")):
         return None
@@ -1517,7 +1522,7 @@ def fetch_release_spec(ctx: AppContext, raw_id_or_ref: str) -> Optional[ReleaseS
         if rel_path in ctx._release_spec_cache:
             return ctx._release_spec_cache[rel_path]
 
-    data, _ = ctx.fetch_bytes(rel_path)
+    data, _ = ctx.fetch_bytes(rel_path, timeout=timeout, max_retries=max_retries)
     spec: Optional[ReleaseSpec] = None
     if data is not None:
         spec = parse_release_manifest(
@@ -2644,25 +2649,443 @@ def _self_sync_companions(ctx: AppContext, current_script: Path) -> None:
     echo_i("   📦 동반 자원(completion, man 페이지, 매니페스트) 동기화 완료.")
 
 
+def _verify_handoff_binary(bin_path: Path) -> Tuple[bool, str]:
+    """외부 릴리스 전환 대상 바이너리의 실행 가능성(--version 스모크 테스트)을 검증합니다."""
+    try:
+        os.chmod(bin_path, 0o755)
+        res = run_cmd([str(bin_path), "--version"], timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+    combined = ((res.stdout or "") + "\n" + (res.stderr or "")).strip()
+    if res.returncode != 0:
+        return False, f"exit={res.returncode}: {combined[:160]}"
+    if "sciectl" not in combined.lower():
+        return False, f"unexpected --version output: {combined[:160]}"
+    return True, (res.stdout or combined).splitlines()[0].strip() if combined else "ok"
+
+
+def _fetch_self_release_spec(ctx: AppContext, timeout: float = 5.0) -> Optional[ReleaseSpec]:
+    """원격 저장소에서 env/sciectl/sciectl.release 매니페스트를 단발 조회·파싱합니다."""
+    rel_url = f"{REPO_BASE_URL}/env/sciectl/sciectl.release?t={int(time.time())}"
+    rel_data, _ = ctx.fetch_bytes(rel_url, timeout=timeout, max_retries=0)
+    if rel_data is None:
+        return None
+    spec = parse_release_manifest(
+        rel_data.decode("utf-8", errors="replace"),
+        default_tool_name="sciectl",
+        tool_id="env/sciectl",
+    )
+    if spec.provider != "github-release" or not spec.repo:
+        return None
+    return spec
+
+
+def _self_handoff_to_external_release(
+    ctx: AppContext,
+    current_script: Path,
+    spec: ReleaseSpec,
+    argv: Sequence[str],
+) -> bool:
+    """실행 중인 Python sciectl을 외부 GitHub Releases 네이티브 바이너리로 검증 후 원자적 전환(Hand-off)·재실행합니다."""
+    if _is_local_git_repo(current_script):
+        echo_w(
+            "⚠️ [sciectl] 로컬 Git 작업 트리 내에서는 외부 릴리스 바이너리 자동 전환(Hand-off)을 수행하지 않습니다.",
+            file=sys.stderr,
+        )
+        return False
+
+    if spec.provider != "github-release" or not spec.repo:
+        return False
+
+    scope = "local" if str(current_script).startswith(str(Path.home()) + os.sep) else "global"
+    need_sudo = (not os.access(current_script, os.W_OK)) or (not os.access(current_script.parent, os.W_OK))
+    if need_sudo:
+        if not sys.stdin.isatty() and run_cmd(["sudo", "-n", "true"], timeout=3).returncode != 0:
+            echo_w(
+                f"⚠️ [sciectl] 외부 릴리스({spec.repo}) 전환을 위해 '{current_script}' 쓰기 권한(sudo)이 필요합니다. "
+                f"'sciectl install --tool env/sciectl --target {scope} --force'로 전환해 주세요.",
+                file=sys.stderr,
+            )
+            return False
+        if sys.stdin.isatty():
+            echo_i(f"🔐 [sciectl] 시스템 전역 경로('{current_script}')의 외부 릴리스 전환을 위해 관리자 권한(sudo)을 확인합니다.")
+
+    os_name, arch_name = _detect_release_platform()
+    if os_name not in ("linux", "darwin") or arch_name not in ("amd64", "arm64"):
+        echo_w(
+            f"⚠️ [sciectl] 현재 플랫폼({os_name}/{arch_name})은 외부 릴리스 전환을 지원하지 않아 기존 Python 버전을 유지합니다.",
+            file=sys.stderr,
+        )
+        return False
+
+    remote_tag, tag_err = resolve_github_release_tag(ctx, spec)
+    if not remote_tag:
+        echo_w(
+            f"⚠️ [sciectl] 외부 릴리스({spec.repo}) 최신 태그 조회 실패({tag_err})로 기존 Python 버전을 유지합니다.",
+            file=sys.stderr,
+        )
+        return False
+
+    if not spec.checksum_asset:
+        echo_w(
+            "⚠️ [sciectl] 외부 릴리스 매니페스트에 CHECKSUM_ASSET이 없어 보안상 자동 전환(Hand-off)을 건너뜁니다.",
+            file=sys.stderr,
+        )
+        return False
+
+    echo_i(
+        f"🔄 [sciectl] 외부 저장소 릴리스({spec.repo} @ {remote_tag}, {os_name}/{arch_name})가 감지되었습니다. "
+        "네이티브 바이너리로 자동 전환(Hand-off)을 진행합니다..."
+    )
+
+    cs_name = _render_release_template(spec.checksum_asset, spec, os_name, arch_name, remote_tag)
+    cs_url = _build_github_release_asset_url(spec.repo, remote_tag, cs_name)
+    cs_bytes, cs_err = ctx.fetch_external_bytes(
+        cs_url,
+        label=f"{spec.repo}/{cs_name}",
+        show_progress=False,
+        timeout=20.0,
+        allow_parallel=False,
+    )
+    if cs_bytes is None:
+        echo_w(
+            f"⚠️ [sciectl] 체크섬 파일({cs_name}) 다운로드 실패({cs_err})로 기존 Python 버전을 유지합니다.",
+            file=sys.stderr,
+        )
+        return False
+    checksum_map = _parse_checksum_file(cs_bytes.decode("utf-8", errors="replace"))
+    if not checksum_map:
+        echo_w(
+            f"⚠️ [sciectl] 체크섬 파일({cs_name}) 파싱 실패로 기존 Python 버전을 유지합니다.",
+            file=sys.stderr,
+        )
+        return False
+
+    temp_work_dir = Path(tempfile.mkdtemp(prefix="sciectl_handoff_"))
+    handoff_ready = False
+    try:
+        bin_bytes: Optional[bytes] = None
+        comp_bytes: Optional[bytes] = None
+        local_man_dir: Optional[Path] = None
+        man_bytes_map: Optional[Dict[str, bytes]] = None
+        hook_bytes: Optional[bytes] = None
+
+        if spec.asset_format == "archive":
+            asset_name = _render_release_template(spec.asset_pattern, spec, os_name, arch_name, remote_tag)
+            asset_url = _build_github_release_asset_url(spec.repo, remote_tag, asset_name)
+            archive_bytes, dl_err = ctx.fetch_external_bytes(
+                asset_url,
+                label=f"{asset_name} ({remote_tag})",
+                show_progress=True,
+                timeout=60.0,
+            )
+            if archive_bytes is None:
+                echo_w(
+                    f"⚠️ [sciectl] 외부 릴리스 아카이브({asset_name}) 다운로드 실패({dl_err})로 기존 Python 버전을 유지합니다.",
+                    file=sys.stderr,
+                )
+                return False
+
+            ok_cs, digest, cs_msg = _verify_asset_checksum(checksum_map, asset_name, archive_bytes, algo=spec.checksum_algo)
+            if not ok_cs:
+                echo_w(
+                    f"⚠️ [sciectl] 아카이브 무결성 검증 실패({cs_msg})로 기존 Python 버전을 유지합니다.",
+                    file=sys.stderr,
+                )
+                return False
+            echo_i(f"   🔐 SHA-256 무결성 검증 통과: {asset_name} ({digest[:16]}...)")
+
+            extract_dir = temp_work_dir / "extracted"
+            extract_dir.mkdir(parents=True, exist_ok=True)
+            ok_ext, ext_err = _safe_extract_targz(archive_bytes, extract_dir)
+            if not ok_ext:
+                echo_w(
+                    f"⚠️ [sciectl] 아카이브 안전 추출 실패({ext_err})로 기존 Python 버전을 유지합니다.",
+                    file=sys.stderr,
+                )
+                return False
+
+            root_dir = _locate_archive_root(extract_dir, spec.binary_path)
+            bin_src = root_dir / spec.binary_path.lstrip("./")
+            if not bin_src.is_file():
+                echo_w(
+                    f"⚠️ [sciectl] 아카이브 내부 실행 파일('{spec.binary_path}') 누락으로 기존 Python 버전을 유지합니다.",
+                    file=sys.stderr,
+                )
+                return False
+            bin_bytes = bin_src.read_bytes()
+
+            if spec.completion_path:
+                comp_src = root_dir / spec.completion_path.lstrip("./")
+                if comp_src.is_file():
+                    comp_bytes = comp_src.read_bytes()
+
+            if spec.man_dir:
+                cand_man = root_dir / spec.man_dir.lstrip("./")
+                if cand_man.is_dir():
+                    local_man_dir = cand_man
+
+            if spec.post_install_path:
+                hook_src = root_dir / spec.post_install_path.lstrip("./")
+                if hook_src.is_file():
+                    hook_bytes = hook_src.read_bytes()
+
+        elif spec.asset_format == "raw":
+            bin_asset = _render_release_template(spec.binary_asset, spec, os_name, arch_name, remote_tag)
+            bin_url = _build_github_release_asset_url(spec.repo, remote_tag, bin_asset)
+            bin_bytes, dl_err = ctx.fetch_external_bytes(
+                bin_url,
+                label=f"{bin_asset} ({remote_tag})",
+                show_progress=True,
+                timeout=60.0,
+            )
+            if bin_bytes is None:
+                echo_w(
+                    f"⚠️ [sciectl] 외부 릴리스 바이너리({bin_asset}) 다운로드 실패({dl_err})로 기존 Python 버전을 유지합니다.",
+                    file=sys.stderr,
+                )
+                return False
+            ok_cs, digest, cs_msg = _verify_asset_checksum(checksum_map, bin_asset, bin_bytes, algo=spec.checksum_algo)
+            if not ok_cs:
+                echo_w(
+                    f"⚠️ [sciectl] 바이너리 무결성 검증 실패({cs_msg})로 기존 Python 버전을 유지합니다.",
+                    file=sys.stderr,
+                )
+                return False
+            echo_i(f"   🔐 SHA-256 무결성 검증 통과: {bin_asset} ({digest[:16]}...)")
+
+            if spec.completion_asset:
+                c_name = _render_release_template(spec.completion_asset, spec, os_name, arch_name, remote_tag)
+                c_data, _ = ctx.fetch_external_bytes(
+                    _build_github_release_asset_url(spec.repo, remote_tag, c_name),
+                    label=c_name,
+                    timeout=20.0,
+                    allow_parallel=False,
+                )
+                if c_data is not None:
+                    if c_name in checksum_map:
+                        ok_c, _, cs_msg_c = _verify_asset_checksum(checksum_map, c_name, c_data, algo=spec.checksum_algo)
+                        if not ok_c:
+                            echo_w(f"⚠️ [sciectl] '{c_name}' 무결성 검증 실패({cs_msg_c})로 전환을 중단합니다.", file=sys.stderr)
+                            return False
+                    comp_bytes = c_data
+
+            if spec.man_assets:
+                man_bytes_map = {}
+                for ma_tpl in spec.man_assets:
+                    m_name = _render_release_template(ma_tpl, spec, os_name, arch_name, remote_tag)
+                    m_data, _ = ctx.fetch_external_bytes(
+                        _build_github_release_asset_url(spec.repo, remote_tag, m_name),
+                        label=m_name,
+                        timeout=20.0,
+                        allow_parallel=False,
+                    )
+                    if m_data is not None:
+                        if m_name in checksum_map:
+                            ok_m, _, cs_msg_m = _verify_asset_checksum(checksum_map, m_name, m_data, algo=spec.checksum_algo)
+                            if not ok_m:
+                                echo_w(f"⚠️ [sciectl] '{m_name}' 무결성 검증 실패({cs_msg_m})로 전환을 중단합니다.", file=sys.stderr)
+                                return False
+                        man_bytes_map[m_name] = m_data
+
+            if spec.post_install_asset:
+                h_name = _render_release_template(spec.post_install_asset, spec, os_name, arch_name, remote_tag)
+                h_data, _ = ctx.fetch_external_bytes(
+                    _build_github_release_asset_url(spec.repo, remote_tag, h_name),
+                    label=h_name,
+                    timeout=20.0,
+                    allow_parallel=False,
+                )
+                if h_data is not None:
+                    if h_name in checksum_map:
+                        ok_h, _, cs_msg_h = _verify_asset_checksum(checksum_map, h_name, h_data, algo=spec.checksum_algo)
+                        if not ok_h:
+                            echo_w(f"⚠️ [sciectl] '{h_name}' 무결성 검증 실패({cs_msg_h})로 전환을 중단합니다.", file=sys.stderr)
+                            return False
+                    hook_bytes = h_data
+        else:
+            echo_w(
+                f"⚠️ [sciectl] 지원하지 않는 ASSET_FORMAT('{spec.asset_format}')으로 기존 Python 버전을 유지합니다.",
+                file=sys.stderr,
+            )
+            return False
+
+        assert bin_bytes is not None
+
+        # 임시 바이너리 실행 스모크 테스트 (--version)
+        smoke_bin = temp_work_dir / "sciectl.smoke"
+        smoke_bin.write_bytes(bin_bytes)
+        ok_smoke, smoke_msg = _verify_handoff_binary(smoke_bin)
+        if not ok_smoke:
+            echo_w(
+                f"⚠️ [sciectl] 외부 릴리스 바이너리 실행 검증(--version) 실패({smoke_msg})로 기존 Python 버전을 유지합니다.",
+                file=sys.stderr,
+            )
+            return False
+        echo_i(f"   ✅ 바이너리 실행 검증 통과: {smoke_msg}")
+
+        # 본체 파일 원자적 교체
+        if need_sudo:
+            with tempfile.NamedTemporaryFile("wb", prefix="sciectl_handoff.", delete=False) as tf:
+                tf.write(bin_bytes)
+                tmp_bin = Path(tf.name)
+            if not _atomic_move_file(tmp_bin, current_script, use_sudo=True, mode="755"):
+                tmp_bin.unlink(missing_ok=True)
+                echo_w(
+                    f"⚠️ [sciectl] 바이너리 교체에 실패했습니다('{current_script}'). 기존 Python 버전으로 계속 실행합니다.",
+                    file=sys.stderr,
+                )
+                return False
+        else:
+            tmp_bin: Optional[Path] = None
+            try:
+                with tempfile.NamedTemporaryFile("wb", dir=str(current_script.parent), prefix=".sciectl_handoff.", delete=False) as tf:
+                    tf.write(bin_bytes)
+                    tmp_bin = Path(tf.name)
+                os.chmod(tmp_bin, 0o755)
+                os.replace(tmp_bin, current_script)
+            except OSError as exc:
+                if tmp_bin is not None:
+                    tmp_bin.unlink(missing_ok=True)
+                echo_w(
+                    f"⚠️ [sciectl] 바이너리 교체(replace)에 실패했습니다({exc}). 기존 Python 버전으로 계속 실행합니다.",
+                    file=sys.stderr,
+                )
+                return False
+
+        # 동반 자원(completion, man, post-install, 매니페스트) 동기화
+        existing_meta = parse_manifest_file(manifest_tools_dir(scope) / "sciectl.meta")
+        comp_path = existing_meta.get("COMPLETION_PATH", "")
+        if comp_bytes is not None:
+            can_sync_comp = True
+            if scope == "global" and TARGET_OS != "darwin":
+                std_comp_dir = ""
+                if shutil.which("pkg-config"):
+                    r = run_cmd(["pkg-config", "--variable=completionsdir", "bash-completion"], timeout=3)
+                    std_comp_dir = (r.stdout or "").strip()
+                if not std_comp_dir and Path("/usr/share/bash-completion/completions").is_dir():
+                    std_comp_dir = "/usr/share/bash-completion/completions"
+                elif not std_comp_dir and Path("/etc/bash_completion.d").is_dir():
+                    std_comp_dir = "/etc/bash_completion.d"
+                if std_comp_dir and not os.access(std_comp_dir, os.W_OK):
+                    if not sys.stdin.isatty() and run_cmd(["sudo", "-n", "true"], timeout=3).returncode != 0:
+                        can_sync_comp = False
+            if can_sync_comp:
+                synced_comp = install_completion(
+                    ctx,
+                    "env/sciectl/sciectl.completion",
+                    "sciectl",
+                    scope=scope,
+                    force_overwrite=True,
+                    quiet=True,
+                    comp_bytes=comp_bytes,
+                    skip_version_check=True,
+                )
+                if synced_comp:
+                    comp_path = synced_comp
+
+        man_paths = existing_meta.get("MAN_PATHS", "")
+        if local_man_dir is not None or man_bytes_map is not None:
+            can_sync_man = True
+            if scope == "global" and not os.access("/usr/local/share/man", os.W_OK):
+                if not sys.stdin.isatty() and run_cmd(["sudo", "-n", "true"], timeout=3).returncode != 0:
+                    can_sync_man = False
+            if can_sync_man:
+                synced_man = install_manpages(
+                    ctx,
+                    "env/sciectl/sciectl",
+                    "sciectl",
+                    scope=scope,
+                    force_overwrite=True,
+                    quiet=True,
+                    local_man_dir=local_man_dir,
+                    man_bytes_map=man_bytes_map,
+                )
+                if synced_man:
+                    man_paths = synced_man
+
+        extra_files = existing_meta.get("EXTRA_FILES", "")
+        extra_dirs = existing_meta.get("EXTRA_DIRS", "")
+        shell_blocks = existing_meta.get("SHELL_BLOCKS", "")
+        if hook_bytes is not None:
+            hook_files, hook_dirs, hook_blocks = run_tool_post_install(
+                ctx,
+                "env/sciectl/sciectl",
+                "sciectl",
+                target_scope=scope,
+                dest_bin=current_script,
+                auto_yes=True,
+                hook_bytes=hook_bytes,
+                hook_label=f"{spec.repo}@{remote_tag}/{spec.post_install_path or spec.post_install_asset}",
+            )
+            extra_files = _merge_tracked_items(":", extra_files, hook_files)
+            extra_dirs = _merge_tracked_items(":", extra_dirs, hook_dirs)
+            shell_blocks = _merge_tracked_items(";", shell_blocks, hook_blocks)
+
+        manifest_save_tool(
+            "env/sciectl",
+            "sciectl",
+            scope,
+            remote_tag,
+            str(current_script),
+            comp_path,
+            man_paths,
+            extra_files=extra_files,
+            extra_dirs=extra_dirs,
+            shell_blocks=shell_blocks,
+            source_type="release",
+            source_repo=spec.repo,
+            bin_sha256=_sha256_bytes(bin_bytes),
+        )
+        echo_i("   📦 동반 자원(completion, man 페이지, 매니페스트) 동기화 완료.")
+        handoff_ready = True
+    finally:
+        shutil.rmtree(temp_work_dir, ignore_errors=True)
+
+    if not handoff_ready:
+        return False
+
+    echo_i(f"✅ [sciectl] 외부 저장소 릴리스({spec.repo} @ {remote_tag})로 전환 완료되었습니다. 프로세스를 재시작합니다.")
+    print()
+    _cleanup_temp_artifacts()
+    os.environ["_SCIECTL_SELF_UPDATED"] = "1"
+    os.environ["_SCIECTL_HANDOFF_DONE"] = "1"
+    os.environ.pop("_SCIECTL_SELF_UPDATED_PATH", None)
+    os.execv(str(current_script), [str(current_script), *argv])
+    return True
+
+
 def check_and_self_update(ctx: AppContext, argv: Sequence[str]) -> None:
-    """실행 중인 sciectl을 원격 최신 코드와 비교하여 Python 구문 검증 후 원자적 교체·재실행합니다."""
+    """실행 중인 sciectl을 원격 최신 코드 또는 외부 릴리스(.release)와 비교하여 검증 후 원자적 교체·재실행합니다."""
+    auto_update_disabled = (
+        os.environ.get("SCIECTL_AUTO_UPDATE", "true") == "false"
+        or os.environ.get("SCIECTL_NO_UPDATE", "false") == "true"
+        or any(arg in ("--no-update", "--local") for arg in argv)
+    )
+
     if os.environ.get("_SCIECTL_SELF_UPDATED") == "1":
         os.environ.pop("_SCIECTL_SELF_UPDATED", None)
         reexec_raw = os.environ.pop("_SCIECTL_SELF_UPDATED_PATH", "") or sys.argv[0]
         reexec_path = Path(reexec_raw)
         if reexec_path.is_file():
             _self_sync_companions(ctx, reexec_path)
+            # 2-Hop 자동 승격: 구 Python -> Hand-off Python 직후 외부 릴리스(.release)가 존재하면 1회 연쇄 전환
+            if (
+                not auto_update_disabled
+                and os.environ.get("_SCIECTL_HANDOFF_DONE") != "1"
+                and not _is_local_git_repo(reexec_path)
+            ):
+                os.environ["_SCIECTL_HANDOFF_DONE"] = "1"
+                rel_spec = _fetch_self_release_spec(ctx, timeout=5.0)
+                if rel_spec is not None:
+                    _self_handoff_to_external_release(ctx, reexec_path, rel_spec, argv)
         return
 
-    if os.environ.get("SCIECTL_AUTO_UPDATE", "true") == "false" or os.environ.get("SCIECTL_NO_UPDATE", "false") == "true":
+    if auto_update_disabled:
         return
 
-    force_update = False
-    for arg in argv:
-        if arg in ("--no-update", "--local"):
-            return
-        if arg == "--force-update":
-            force_update = True
+    force_update = "--force-update" in argv
 
     try:
         current_script = Path(__file__).resolve()
@@ -2672,9 +3095,30 @@ def check_and_self_update(ctx: AppContext, argv: Sequence[str]) -> None:
     if not current_script.is_file():
         return
 
-    if _is_local_git_repo(current_script):
-        if not force_update:
-            return
+    is_git_repo = _is_local_git_repo(current_script)
+    handoff_allowed = (not is_git_repo) and (os.environ.get("_SCIECTL_HANDOFF_DONE") != "1")
+
+    if is_git_repo and not force_update:
+        return
+
+    remote_url = f"{REPO_BASE_URL}/env/sciectl/sciectl?t={int(time.time())}"
+    rel_spec: Optional[ReleaseSpec] = None
+    data: Optional[bytes] = None
+
+    if handoff_allowed:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            f_rel = executor.submit(_fetch_self_release_spec, ctx, 5.0)
+            f_py = executor.submit(ctx.fetch_bytes, remote_url, False, 5.0, 0)
+            rel_spec = f_rel.result()
+            data, _ = f_py.result()
+    else:
+        data, _ = ctx.fetch_bytes(remote_url, timeout=5.0, max_retries=0)
+
+    if rel_spec is not None:
+        _self_handoff_to_external_release(ctx, current_script, rel_spec, argv)
+        return
+
+    if is_git_repo:
         echo_w("⚠️ [sciectl] 로컬 Git 작업 트리 내에서 실행 중이지만, '--force-update' 옵션에 의해 원격 동기화를 시도합니다.")
 
     if not os.access(current_script, os.W_OK) or not os.access(current_script.parent, os.W_OK):
@@ -2682,8 +3126,6 @@ def check_and_self_update(ctx: AppContext, argv: Sequence[str]) -> None:
             echo_w(f"⚠️ [sciectl] 현재 스크립트 파일('{current_script}') 또는 디렉토리에 쓰기 권한이 없어 업데이트를 건너뜁니다.")
         return
 
-    remote_url = f"{REPO_BASE_URL}/env/sciectl/sciectl?t={int(time.time())}"
-    data, _ = ctx.fetch_bytes(remote_url, timeout=5.0, max_retries=0)
     if data is None:
         return
 
@@ -3738,8 +4180,22 @@ def install_tool(
     bin_dir = Path("/usr/local/bin") if use_sudo else (Path.home() / ".local" / "bin")
     existing_meta = parse_manifest_file(manifest_tools_dir(target_scope) / f"{target_cmd}.meta")
 
-    # 1) 로컬 저장소 또는 기존 release 매니페스트 기준으로 .release 우선 판별 (불필요한 404 방지)
+    # 1) 로컬 저장소, 기존 release 매니페스트 또는 env/sciectl 유예 기간 기준으로 .release 우선 판별
     local_root = ctx.detect_local_repo(abort_on_missing=False)
+    if resolved_ref == "env/sciectl/sciectl":
+        rel_spec = fetch_release_spec(ctx, resolved_ref, timeout=5.0, max_retries=0)
+        if rel_spec is not None:
+            _install_release_tool(
+                ctx,
+                raw_id,
+                resolved_ref,
+                rel_spec,
+                target_scope=target_scope,
+                force_overwrite=force_overwrite,
+                auto_yes=auto_yes,
+                _visited_deps=_visited_deps,
+            )
+            return
     if local_root is not None and not resolved_ref.startswith(("https://", "http://")):
         if not (local_root / resolved_ref).is_file() and (local_root / f"{resolved_ref}.release").is_file():
             rel_spec = fetch_release_spec(ctx, resolved_ref)
@@ -4298,7 +4754,11 @@ def check_records_update_status(
                 data: Optional[bytes] = None
                 err = ""
 
-                if rec.source_type == "release":
+                if resolved_ref == "env/sciectl/sciectl":
+                    rel_spec = fetch_release_spec(ctx, resolved_ref, timeout=5.0, max_retries=0)
+                if rel_spec is not None:
+                    pass
+                elif rec.source_type == "release":
                     rel_spec = fetch_release_spec(ctx, resolved_ref)
                 elif local_root is not None and not resolved_ref.startswith(("https://", "http://")):
                     if (local_root / resolved_ref).is_file():
