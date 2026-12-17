@@ -37,13 +37,13 @@ import tarfile
 import tempfile
 import threading
 import time
-from typing import Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import unicodedata
 import urllib.parse
 import urllib.request
 
 FILENAME = Path(sys.argv[0]).name if sys.argv and sys.argv[0] else "sciectl"
-SCRIPT_FILE_VERSION = "2026.12.17.1"
+SCRIPT_FILE_VERSION = "2026.12.17.2"
 REPO_BASE_URL = os.environ.get(
     "SCIECTL_REPO_URL",
     "https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main",
@@ -813,6 +813,9 @@ class AppContext:
         max_redirects: int = 5,
         follow_redirects: bool = True,
         extra_headers: Optional[Dict[str, str]] = None,
+        no_cache: bool = True,
+        chunk_size: int = 65536,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
     ) -> Tuple[int, bytes, float, str]:
         """Thread-local HTTP Keep-Alive 커넥션으로 요청을 수행합니다."""
         status, body, elapsed, err, _ = self._http_request_with_location(
@@ -822,6 +825,9 @@ class AppContext:
             max_redirects=max_redirects,
             follow_redirects=follow_redirects,
             extra_headers=extra_headers,
+            no_cache=no_cache,
+            chunk_size=chunk_size,
+            progress_cb=progress_cb,
         )
         return status, body, elapsed, err
 
@@ -833,17 +839,21 @@ class AppContext:
         max_redirects: int = 5,
         follow_redirects: bool = True,
         extra_headers: Optional[Dict[str, str]] = None,
+        no_cache: bool = True,
+        chunk_size: int = 65536,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
     ) -> Tuple[int, bytes, float, str, str]:
         """Thread-local HTTP Keep-Alive 커넥션으로 요청하고 Location 헤더를 함께 반환합니다."""
         t0 = time.monotonic()
         current_url = url
         initial_netloc = urllib.parse.urlparse(url).netloc
-        base_headers = {
+        base_headers: Dict[str, str] = {
             "User-Agent": f"sciectl/{SCRIPT_FILE_VERSION}",
-            "Cache-Control": "no-cache",
-            "Pragma": "no-cache",
             "Connection": "keep-alive",
         }
+        if no_cache:
+            base_headers["Cache-Control"] = "no-cache"
+            base_headers["Pragma"] = "no-cache"
         for _ in range(max_redirects + 1):
             parsed = urllib.parse.urlparse(current_url)
             scheme = parsed.scheme.lower()
@@ -864,9 +874,26 @@ class AppContext:
                 conn.timeout = timeout
                 conn.request(method, path, headers=req_headers)
                 resp = conn.getresponse()
-                body = resp.read()
                 status = resp.status
                 location = resp.getheader("Location") or ""
+                if progress_cb is not None and method != "HEAD" and 200 <= status < 300:
+                    cl_raw = resp.getheader("Content-Length") or ""
+                    total_len = int(cl_raw) if cl_raw.isdigit() else 0
+                    chunks: List[bytes] = []
+                    read_len = 0
+                    while True:
+                        if SHUTDOWN_REQUESTED.is_set():
+                            self._drop_connection(scheme, netloc)
+                            return 0, b"", time.monotonic() - t0, "Interrupted", ""
+                        chunk = resp.read(chunk_size)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        read_len += len(chunk)
+                        progress_cb(read_len, total_len)
+                    body = b"".join(chunks)
+                else:
+                    body = resp.read()
             except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
                 self._drop_connection(scheme, netloc)
                 raise exc
@@ -881,6 +908,168 @@ class AppContext:
             return status, body, elapsed, "", location
         return 0, b"", time.monotonic() - t0, "Too Many Redirects", ""
 
+    def _http_probe_external(
+        self,
+        url: str,
+        timeout: float = 15.0,
+        max_redirects: int = 10,
+        extra_headers: Optional[Dict[str, str]] = None,
+    ) -> Tuple[int, str, int, str, str]:
+        """외부 에셋 URL을 HEAD 요청으로 리다이렉트 추적하여 최종 CDN URL, 크기, Accept-Ranges를 조회합니다."""
+        current_url = url
+        initial_netloc = urllib.parse.urlparse(url).netloc
+        base_headers = {
+            "User-Agent": f"sciectl/{SCRIPT_FILE_VERSION}",
+            "Connection": "keep-alive",
+        }
+        for _ in range(max_redirects + 1):
+            parsed = urllib.parse.urlparse(current_url)
+            scheme = parsed.scheme.lower()
+            netloc = parsed.netloc
+            path = parsed.path or "/"
+            if parsed.query:
+                path = f"{path}?{parsed.query}"
+
+            req_headers = dict(base_headers)
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    if k.lower() == "authorization" and netloc != initial_netloc:
+                        continue
+                    req_headers[k] = v
+
+            conn = self._get_connection(scheme, netloc, timeout)
+            try:
+                conn.timeout = timeout
+                conn.request("HEAD", path, headers=req_headers)
+                resp = conn.getresponse()
+                resp.read()
+                status = resp.status
+                location = resp.getheader("Location") or ""
+                cl_raw = (resp.getheader("Content-Length") or "").strip()
+                accept_ranges = (resp.getheader("Accept-Ranges") or "").strip()
+            except (http.client.HTTPException, OSError, ssl.SSLError) as exc:
+                self._drop_connection(scheme, netloc)
+                return 0, current_url, 0, "", self._format_exception(exc)
+
+            if status in (301, 302, 303, 307, 308) and location:
+                current_url = urllib.parse.urljoin(current_url, location)
+                continue
+            total_size = int(cl_raw) if cl_raw.isdigit() else 0
+            return status, current_url, total_size, accept_ranges, ""
+        return 0, current_url, 0, "", "Too Many Redirects"
+
+    def _download_external_parallel(
+        self,
+        final_url: str,
+        total_size: int,
+        streams: int,
+        timeout: float = 60.0,
+        extra_headers: Optional[Dict[str, str]] = None,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> Tuple[Optional[bytes], float, str]:
+        """최종 CDN URL에서 HTTP Range(206) 멀티 스트림으로 분할 병렬 다운로드합니다."""
+        t0 = time.monotonic()
+        part_size = (total_size + streams - 1) // streams
+        ranges: List[Tuple[int, int, int]] = []
+        for idx in range(streams):
+            start = idx * part_size
+            if start >= total_size:
+                break
+            end = min(total_size - 1, start + part_size - 1)
+            ranges.append((idx, start, end))
+
+        if len(ranges) <= 1:
+            return None, time.monotonic() - t0, "Single Range"
+
+        slot_done = [0] * len(ranges)
+        progress_lock = threading.Lock()
+        cancel_event = threading.Event()
+        parsed = urllib.parse.urlparse(final_url)
+        scheme = parsed.scheme.lower()
+        netloc = parsed.netloc
+        path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+
+        def _fetch_range(slot_idx: int, start: int, end: int) -> Tuple[int, Optional[bytes], str]:
+            expected_len = end - start + 1
+            last_err = ""
+            for attempt in range(3):
+                if cancel_event.is_set() or SHUTDOWN_REQUESTED.is_set():
+                    return slot_idx, None, "Cancelled"
+                with progress_lock:
+                    slot_done[slot_idx] = 0
+                conn: Optional[http.client.HTTPConnection] = None
+                try:
+                    if scheme == "https":
+                        conn = http.client.HTTPSConnection(netloc, timeout=timeout, context=self._ssl_ctx)
+                    else:
+                        conn = http.client.HTTPConnection(netloc, timeout=timeout)
+                    req_headers: Dict[str, str] = {
+                        "User-Agent": f"sciectl/{SCRIPT_FILE_VERSION}",
+                        "Range": f"bytes={start}-{end}",
+                        "Connection": "close",
+                    }
+                    if extra_headers:
+                        for k, v in extra_headers.items():
+                            if k.lower() != "authorization":
+                                req_headers[k] = v
+                    conn.request("GET", path, headers=req_headers)
+                    resp = conn.getresponse()
+                    if resp.status != 206:
+                        last_err = f"Expected HTTP 206, got HTTP {resp.status}"
+                        cancel_event.set()
+                        return slot_idx, None, last_err
+                    chunks: List[bytes] = []
+                    got = 0
+                    while True:
+                        if cancel_event.is_set() or SHUTDOWN_REQUESTED.is_set():
+                            return slot_idx, None, "Cancelled"
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        got += len(chunk)
+                        with progress_lock:
+                            slot_done[slot_idx] = got
+                            total_got = sum(slot_done)
+                        if progress_cb is not None:
+                            progress_cb(total_got, total_size)
+                    part_bytes = b"".join(chunks)
+                    if len(part_bytes) == expected_len:
+                        return slot_idx, part_bytes, ""
+                    last_err = f"Short Read ({len(part_bytes)}/{expected_len})"
+                except Exception as exc:
+                    last_err = self._format_exception(exc)
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                if attempt < 2 and not cancel_event.is_set():
+                    time.sleep(0.3)
+            cancel_event.set()
+            return slot_idx, None, last_err or "Range Fetch Error"
+
+        parts: List[Optional[bytes]] = [None] * len(ranges)
+        first_err = ""
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as executor:
+            futures = [executor.submit(_fetch_range, idx, s, e) for idx, s, e in ranges]
+            for fut in concurrent.futures.as_completed(futures):
+                s_idx, p_data, p_err = fut.result()
+                if p_data is None:
+                    if not first_err:
+                        first_err = p_err
+                else:
+                    parts[s_idx] = p_data
+
+        elapsed = time.monotonic() - t0
+        if first_err or any(p is None for p in parts):
+            return None, elapsed, first_err or "Incomplete Parallel Download"
+        assembled = b"".join(p for p in parts if p is not None)
+        if len(assembled) != total_size:
+            return None, elapsed, f"Size Mismatch ({len(assembled)}/{total_size})"
+        return assembled, elapsed, ""
+
     def fetch_external_bytes(
         self,
         url: str,
@@ -889,8 +1078,12 @@ class AppContext:
         timeout: float = 60.0,
         max_retries: int = 3,
         extra_headers: Optional[Dict[str, str]] = None,
+        allow_parallel: bool = True,
     ) -> Tuple[Optional[bytes], str]:
-        """외부 HTTP/HTTPS 리소스(GitHub Releases 에셋 등)를 캐시버스팅 쿼리 없이 다운로드합니다."""
+        """외부 HTTP/HTTPS 리소스(GitHub Releases 에셋 등)를 캐시버스팅 없이 다운로드합니다.
+        대용량 에셋은 HTTP Range(206) 멀티 스트림 병렬 다운로드 및 실시간 진행률을 지원하며,
+        미지원·오류 시 단일 스트림 청크 다운로드로 안전하게 자동 폴백합니다.
+        """
         disp = label or url
         use_spinner = show_progress and sys.stderr.isatty()
         if show_progress and not use_spinner:
@@ -898,32 +1091,83 @@ class AppContext:
         elif use_spinner:
             ACTIVE_SPINNER.start(f"외부 릴리스 다운로드 중 ({disp})")
 
+        dl_start_ts = time.monotonic()
+        last_ui_ts = 0.0
+
+        def _on_progress(done: int, total: int) -> None:
+            nonlocal last_ui_ts
+            if not use_spinner:
+                return
+            now = time.monotonic()
+            if done < total and (now - last_ui_ts) < 0.08:
+                return
+            last_ui_ts = now
+            ACTIVE_SPINNER.update_progress(_format_transfer_progress(done, total, max(0.01, now - dl_start_ts)))
+
+        def _finish_ok(data: bytes, elapsed: float, stream_cnt: int = 1) -> Tuple[bytes, str]:
+            if use_spinner:
+                ACTIVE_SPINNER.stop_line(clear_only=True)
+            if show_progress:
+                size_str = _format_bytes_human(len(data))
+                speed_str = f"{_format_bytes_human(len(data) / max(0.01, elapsed))}/s"
+                stream_tag = f", {stream_cnt}x" if stream_cnt > 1 else ""
+                echo_i(f" - [⬇️ ] 외부 다운로드 완료: {disp} ({size_str}, {elapsed:.2f}s, {speed_str}{stream_tag})")
+            self.last_fetch_error = ""
+            return data, ""
+
         last_err = ""
+        fallback_url = url
         try:
+            # 1순위: 대용량 에셋은 HEAD 사전 프로브 + 4x HTTP Range 병렬 다운로드 시도
+            streams = _get_download_streams()
+            min_parallel = _get_parallel_min_bytes()
+            if allow_parallel and streams > 1:
+                p_status, final_url, total_size, accept_ranges, _ = self._http_probe_external(
+                    url,
+                    timeout=min(15.0, timeout),
+                    extra_headers=extra_headers,
+                )
+                if p_status == 200 and final_url:
+                    fallback_url = final_url
+                    if total_size >= min_parallel and "bytes" in accept_ranges.lower():
+                        dl_start_ts = time.monotonic()
+                        p_body, p_elapsed, _ = self._download_external_parallel(
+                            final_url,
+                            total_size,
+                            streams=streams,
+                            timeout=timeout,
+                            extra_headers=extra_headers,
+                            progress_cb=_on_progress if use_spinner else None,
+                        )
+                        if p_body is not None:
+                            return _finish_ok(p_body, p_elapsed, stream_cnt=streams)
+                elif p_status in (401, 403, 404):
+                    self.last_fetch_error = f"HTTP {p_status}"
+                    return None, self.last_fetch_error
+
+            # 2순위 (또는 폴백): 단일 스트림 64KB 청크 다운로드 (no_cache=False)
             for attempt in range(max_retries + 1):
+                target_url = fallback_url if attempt == 0 else url
+                dl_start_ts = time.monotonic()
                 try:
                     status, body, elapsed, redir_err = self._http_request(
-                        url,
+                        target_url,
                         method="GET",
                         timeout=timeout,
                         max_redirects=10,
                         follow_redirects=True,
                         extra_headers=extra_headers,
+                        no_cache=False,
+                        chunk_size=65536,
+                        progress_cb=_on_progress if use_spinner else None,
                     )
                     if redir_err:
                         last_err = redir_err
                     elif 200 <= status < 300 and len(body) > 0:
-                        if use_spinner:
-                            ACTIVE_SPINNER.stop_line(clear_only=True)
-                        if show_progress:
-                            size_mb = len(body) / (1024 * 1024)
-                            size_str = f"{size_mb:.2f} MB" if size_mb >= 1.0 else f"{len(body)} bytes"
-                            echo_i(f" - [⬇️ ] 외부 다운로드 완료: {disp} ({size_str}, {elapsed:.2f}s)")
-                        self.last_fetch_error = ""
-                        return body, ""
+                        return _finish_ok(body, elapsed, stream_cnt=1)
                     elif status >= 400:
                         last_err = f"HTTP {status}"
-                        if status in (401, 403, 404):
+                        if status in (401, 403, 404) and target_url == url:
                             break
                     else:
                         last_err = "Empty Response"
@@ -1136,6 +1380,43 @@ def is_newer_version(local_ver: str, remote_ver: str) -> bool:
 # ==============================================================================
 # 외부 저장소 릴리스(<tool>.release) 파서, 태그 조회, 무결성 검증 및 안전 추출
 # ==============================================================================
+def _get_download_streams() -> int:
+    raw = (os.environ.get("SCIECTL_DOWNLOAD_STREAMS") or "4").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 4
+    return max(1, min(8, val))
+
+
+def _get_parallel_min_bytes() -> int:
+    raw = (os.environ.get("SCIECTL_PARALLEL_MIN_BYTES") or "1048576").strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        val = 1048576
+    return max(65536, val)
+
+
+def _format_bytes_human(num: float) -> str:
+    if num >= 1024 * 1024:
+        return f"{num / (1024 * 1024):.2f} MB"
+    if num >= 1024:
+        return f"{num / 1024:.0f} KB"
+    return f"{int(num)} B"
+
+
+def _format_transfer_progress(done: int, total: int, elapsed: float) -> str:
+    speed = done / max(0.01, elapsed)
+    speed_str = f"{_format_bytes_human(speed)}/s"
+    if total > 0:
+        pct = min(100, int(done * 100 / total))
+        if total >= 1024 * 1024:
+            return f"{done / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB, {pct}%, {speed_str}"
+        return f"{done // 1024}/{total // 1024} KB, {pct}%, {speed_str}"
+    return f"{_format_bytes_human(done)}, {speed_str}"
+
+
 def _detect_release_platform() -> Tuple[str, str]:
     """현재 실행 환경의 (os, arch)를 외부 릴리스 표준 표기(linux|darwin, amd64|arm64)로 반환합니다."""
     os_name = TARGET_OS
@@ -3193,7 +3474,13 @@ def _install_release_tool(
     if spec.checksum_asset:
         cs_name = _render_release_template(spec.checksum_asset, spec, os_name, arch_name, remote_tag)
         cs_url = _build_github_release_asset_url(spec.repo, remote_tag, cs_name)
-        cs_bytes, cs_err = ctx.fetch_external_bytes(cs_url, label=f"{spec.repo}/{cs_name}", show_progress=False, timeout=20.0)
+        cs_bytes, cs_err = ctx.fetch_external_bytes(
+            cs_url,
+            label=f"{spec.repo}/{cs_name}",
+            show_progress=False,
+            timeout=20.0,
+            allow_parallel=False,
+        )
         if cs_bytes is None:
             echo_e(f" - [❌] '{target_cmd}' 무결성 검증 파일({cs_name}) 다운로드 실패 ({cs_err}). 설치를 중단합니다.")
             _add_notice(f" - [{func_name}] [❌] '{target_cmd}' 체크섬 파일 다운로드 실패 ({cs_name}: {cs_err})")
@@ -3284,7 +3571,12 @@ def _install_release_tool(
 
             if spec.completion_asset:
                 c_name = _render_release_template(spec.completion_asset, spec, os_name, arch_name, remote_tag)
-                c_data, _ = ctx.fetch_external_bytes(_build_github_release_asset_url(spec.repo, remote_tag, c_name), label=c_name, timeout=20.0)
+                c_data, _ = ctx.fetch_external_bytes(
+                    _build_github_release_asset_url(spec.repo, remote_tag, c_name),
+                    label=c_name,
+                    timeout=20.0,
+                    allow_parallel=False,
+                )
                 if c_data is not None:
                     if checksum_map and c_name in checksum_map:
                         ok_c, _, cs_msg_c = _verify_asset_checksum(checksum_map, c_name, c_data, algo=spec.checksum_algo)
@@ -3297,7 +3589,12 @@ def _install_release_tool(
                 man_bytes_map = {}
                 for ma_tpl in spec.man_assets:
                     m_name = _render_release_template(ma_tpl, spec, os_name, arch_name, remote_tag)
-                    m_data, _ = ctx.fetch_external_bytes(_build_github_release_asset_url(spec.repo, remote_tag, m_name), label=m_name, timeout=20.0)
+                    m_data, _ = ctx.fetch_external_bytes(
+                        _build_github_release_asset_url(spec.repo, remote_tag, m_name),
+                        label=m_name,
+                        timeout=20.0,
+                        allow_parallel=False,
+                    )
                     if m_data is not None:
                         if checksum_map and m_name in checksum_map:
                             ok_m, _, cs_msg_m = _verify_asset_checksum(checksum_map, m_name, m_data, algo=spec.checksum_algo)
@@ -3308,7 +3605,12 @@ def _install_release_tool(
 
             if spec.post_install_asset:
                 h_name = _render_release_template(spec.post_install_asset, spec, os_name, arch_name, remote_tag)
-                h_data, _ = ctx.fetch_external_bytes(_build_github_release_asset_url(spec.repo, remote_tag, h_name), label=h_name, timeout=20.0)
+                h_data, _ = ctx.fetch_external_bytes(
+                    _build_github_release_asset_url(spec.repo, remote_tag, h_name),
+                    label=h_name,
+                    timeout=20.0,
+                    allow_parallel=False,
+                )
                 if h_data is not None:
                     if checksum_map and h_name in checksum_map:
                         ok_h, _, cs_msg_h = _verify_asset_checksum(checksum_map, h_name, h_data, algo=spec.checksum_algo)

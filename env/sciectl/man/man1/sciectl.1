@@ -1,4 +1,4 @@
-.TH SCIECTL 1 "2026-12-17" "sciectl 2026.12.17.1" "User Commands"
+.TH SCIECTL 1 "2026-12-17" "sciectl 2026.12.17.2" "User Commands"
 .SH NAME
 sciectl \- Script, Command, Installer & Environment Controller
 
@@ -227,10 +227,15 @@ CLI 도구 및 매뉴얼 설치 범위를 지정한다 (\fBlocal\fR: \fI~/.local
 외부 저장소의 \fI.completion\fR 파일에는 \fBSCRIPT_FILE_VERSION\fR 표기가 없으므로 본체 설치·업데이트 시 버전 비교를 우회하여 동반 \fI.completion\fR과 \fIman/\fR을 함께 동기화하며, \fB\-\-rebuild\fR의 completion 버전 보정 단계에서는 \fBSOURCE_TYPE=release\fR 도구를 자동 제외한다.
 후처리 훅(\fI<tool>.post\-install\fR)은 \fBsciectl_track_file\fR, \fBsciectl_track_dir\fR, \fBsciectl_track_shell_block\fR(별칭 \fBsciectl_track_block\fR), \fBsciectl_apply_shell_block\fR을 통해 생성물과 설정 블록을 매니페스트에 기록하며, \fBsciectl remove\fR 실행 시 모두 역추적 제거된다.
 .TP
+.B 멀티 스트림(HTTP Range) 병렬 다운로드 및 실시간 진행률
+1 MiB 이상 대용량 릴리스 에셋은 \fBHEAD\fR 1회로 최종 CDN URL과 \fBAccept\-Ranges: bytes\fR를 사전 확인한 뒤, 기본 4개 병렬 \fBHTTP 206 Partial Content\fR 스트림(\fBSCIECTL_DOWNLOAD_STREAMS\fR, \fBSCIECTL_PARALLEL_MIN_BYTES\fR)으로 분할 다운로드한다.
+외부 불변 에셋 요청에는 불필요한 \fBCache\-Control: no\-cache\fR/\fBPragma: no\-cache\fR 헤더를 제외하며, 64 KiB 청크 스트리밍 읽기로 TTY \fBStepSpinner\fR에 실시간 수신 용량·진행률·전송 속도를 표시한다.
+서버가 Range를 지원하지 않거나 구간 수신 중 오류가 발생하면 즉시 단일 스트림 청크 다운로드로 안전하게 자동 폴백한다.
+.TP
 .B 매니페스트 및 서브커맨드 통합
 매니페스트(\fI*.meta\fR)에 \fBSOURCE_TYPE=release\fR, \fBSOURCE_REPO\fR, \fBVERSION\fR, \fBBIN_SHA256\fR을 기록한다.
 \fBinfo\fR는 \fIREADME.md\fR 없이도 \fI<tool>.release\fR의 \fBDESCRIPTION\fR, \fBDOCS_URL\fR, 릴리스 URL을 출력하며, 레거시 매니페스트 복구 시 \fBVERSION_CMD\fR와 \fBVERSION_REGEX\fR로 설치 바이너리의 버전을 판별한다.
-환경변수 \fBSCIECTL_GITHUB_WEB_URL\fR, \fBSCIECTL_GITHUB_API_URL\fR, \fBSCIECTL_FORCE_OS\fR, \fBSCIECTL_FORCE_ARCH\fR, \fBGITHUB_TOKEN\fR(\fBGH_TOKEN\fR)을 지원한다.
+환경변수 \fBSCIECTL_GITHUB_WEB_URL\fR, \fBSCIECTL_GITHUB_API_URL\fR, \fBSCIECTL_FORCE_OS\fR, \fBSCIECTL_FORCE_ARCH\fR, \fBSCIECTL_DOWNLOAD_STREAMS\fR, \fBSCIECTL_PARALLEL_MIN_BYTES\fR, \fBGITHUB_TOKEN\fR(\fBGH_TOKEN\fR)을 지원한다.
 
 .SH EXAMPLES
 .TP
