@@ -1,4 +1,4 @@
-.TH SSHCTL.CONF 5 "2026-12-17" "sshctl 2026.12.17.3" "File Formats"
+.TH SSHCTL.CONF 5 "2026-12-17" "sshctl 2026.12.17.4" "File Formats"
 .SH NAME
 sshctl.conf \- JSON configuration file for sshctl connections
 
@@ -20,8 +20,9 @@ sshctl.conf \- JSON configuration file for sshctl connections
 .nf
   Directory: $HOME/.sshctl
   File     : $HOME/.sshctl/configuration.conf
+  Settings : $HOME/.sshctl/settings.json
 .fi
-\fB\-\-config\fR \fIFILE\fR 옵션을 사용하면 다른 경로의 설정 파일을 지정할 수 있다.
+\fB\-\-config\fR \fIFILE\fR 옵션, \fBSSH_CMD_CONFIG\fR 환경변수, 또는 TUI \fBF2\fR 설정 모달(\fIsettings.json\fR)을 통해 다른 경로의 설정 파일을 지정할 수 있다.
 
 .SH FORMAT
 최상위 JSON 구조는 다음과 같은 필드를 가진다.
@@ -63,6 +64,10 @@ SSH 접속 포트 번호 (기본값: 22).
 .TP
 .B credential (string)
 암호화된 비밀번호 또는 개인키 파일 경로 (\fBENC::<base64>\fR).
+
+.SH USER SETTINGS FILE (settings.json)
+TUI \fBF2\fR 설정 모달에서 변경한 환경 설정은 기존 \fIconfiguration.conf\fR 스키마에 영향을 주지 않도록 별도 파일(\fI$HOME/.sshctl/settings.json\fR, 퍼미션 \fB0600\fR)에 저장된다.
+지원 필드: \fBconfig_file\fR (string), \fBmasterkey_file\fR (string), \fBshow_credential\fR (boolean).
 
 .SH EXAMPLE
 .nf
