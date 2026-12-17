@@ -1,4 +1,4 @@
-.TH SSHCTL 1 "2026-12-17" "sshctl 2026.12.17.4" "User Commands"
+.TH SSHCTL 1 "2026-12-17" "sshctl 2026.12.17.5" "User Commands"
 .SH NAME
 sshctl \- manage SSH connections via encrypted JSON configuration (Pure Python 3 TUI)
 
@@ -16,7 +16,7 @@ sshctl \- manage SSH connections via encrypted JSON configuration (Pure Python 3
 .B sshctl
 은 Python 3 표준 라이브러리(Stdlib-only, Python 3.8+)로 구현된 Pure TUI 기반 SSH 연결 인벤토리 관리 및 접속 유틸리티이다.
 JSON 기반 설정 파일(\fIconfiguration.conf\fR)에 다중 서버의 SSH 연결정보(connection)를 암호화하여 안전하게 저장하고,
-대화형 \fBcurses\fR TUI 내부에서 연결 추가(\fBA/a\fR), 수정(\fBM/m\fR), 삭제(\fBD/d\fR), 환경 설정(\fBF2\fR), 실시간 검색(\fB/\fR), 그룹 순환(\fBTab\fR) 및 확인 기반 SSH 접속(\fBEnter\fR)을 일관되게 제공한다.
+대화형 \fBcurses\fR TUI 내부에서 연결 추가(\fBA/a\fR), 수정(\fBE/e\fR), 삭제(\fBD/d\fR), 환경 설정(\fBF2\fR), 실시간 검색(\fB/\fR), 그룹 순환(\fBTab\fR) 및 확인 기반 SSH 접속(\fBEnter\fR)을 일관되게 제공한다.
 
 민감정보(username, credential)는 OpenSSH 개인키(\fImasterkey.pem\fR)에서 파생된 대칭키(AES-256-CBC)로 암호화된 상태(\fBENC::<base64>\fR)로 저장되며,
 내장 Pure Python AES-256-CBC 엔진과 세션 캐싱·지연 복호화를 통해 외부 \fBjq\fR/\fBopenssl\fR 서브프로세스 없이 고속으로 처리된다.
@@ -57,7 +57,7 @@ group, name, host 필드를 대상으로 대소문자를 구분하지 않고 필
 \fB{키워드}\fR, \fB%포함%\fR, \fB접두사%\fR, \fB%접미사\fR, \fBand\fR/\fBor\fR, 중첩 중괄호 및 암묵적 \fBand\fR를 지원한다.
 
 .SH TUI KEYBINDINGS
-한글 2벌식 자모(\fBㅁ\fR→a, \fBㅡ\fR→m, \fBㅇ\fR→d, \fBㅂ/ㅃ\fR→q/Q, \fBㅛ\fR→y, \fBㅜ\fR→n 등), 전각 문자 및 주요 비영어 자판 상태에서도 단축키가 동일하게 동작한다.
+한글 2벌식 자모(\fBㅁ\fR→a, \fBㄷ/ㄸ\fR→e/E, \fBㅇ\fR→d, \fBㅂ/ㅃ\fR→q/Q, \fBㅛ\fR→y, \fBㅜ\fR→n 등), 전각 문자 및 주요 비영어 자판 상태에서도 단축키가 동일하게 동작한다.
 
 .TP
 .BR "↑ / ↓ (k / j), PgUp / PgDn, g / G"
@@ -75,7 +75,7 @@ group, name, host 필드를 대상으로 대소문자를 구분하지 않고 필
 .BR "A / a"
 TUI 내부 8개 항목 대화창 모달에서 신규 SSH 연결을 추가한다. (\fBF3\fR 비밀번호 미리보기, \fBF4\fR/\fBCtrl+O\fR 키 파일 탐색기, \fBCtrl+S\fR 저장)
 .TP
-.BR "M / m"
+.BR "E / e"
 TUI 내부 대화창 모달에서 현재 선택된 SSH 연결을 수정한다.
 .TP
 .BR "D / d"
