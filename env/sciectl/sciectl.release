@@ -1,0 +1,34 @@
+# ==============================================================================
+# External Release Tool Manifest (sciectl)
+# ==============================================================================
+# [1] 도구 메타 정보 (README.md 대체 — sciectl info / list 출력용)
+TOOL_NAME=sciectl
+TITLE=Script, Command, Installer & Environment Controller (Go Hybrid CLI + tcell/v2 TUI)
+DESCRIPTION=목적별 환경 카탈로그(@catalog)와 개별 컴포넌트(CLI 도구, 외부 GitHub Release 도구, 인스톨러, 사후 명령어, Sudoers 권한, SSH 공개키)를 8단계 트랜잭션 파이프라인과 4탭 Interactive TUI로 일괄 설치·관리하는 Go 기반 단일 정적 바이너리 통합 프로비저닝 도구
+HOMEPAGE=https://github.com/parkjunhong/sciectl
+DOCS_URL=https://github.com/parkjunhong/sciectl#readme
+DEPENDS=
+
+# [2] 외부 릴리스 소스 정의
+PROVIDER=github-release
+REPO=parkjunhong/sciectl
+RELEASE_TAG=latest
+INCLUDE_PRERELEASE=false
+
+# [3] 배포 에셋 및 무결성 검증
+# 치환 변수 지원: {tool}, {os} (linux|darwin), {arch} (amd64|arm64), {tag} (v#.#.#), {version} (#.#.#)
+ASSET_FORMAT=archive
+ARCHIVE_TYPE=tar.gz
+ASSET_PATTERN={tool}-{os}-{arch}.tar.gz
+CHECKSUM_ASSET=SHA256SUMS
+CHECKSUM_ALGO=sha256
+
+# [4] 아카이브 내부 리소스 매핑 (Canonical 구조 기준 상대 경로)
+BINARY_PATH=sciectl
+COMPLETION_PATH=sciectl.completion
+MAN_DIR=man
+POST_INSTALL_PATH=
+
+# [5] 설치된 바이너리 버전 확인 (레거시 매니페스트 복구용)
+VERSION_CMD={bin} --version
+VERSION_REGEX=v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)
