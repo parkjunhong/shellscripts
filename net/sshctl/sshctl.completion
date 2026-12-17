@@ -7,7 +7,7 @@
 # @desc         : support Python 3.8+, RHEL 7+/8+/9+, Oracle Linux 7+/8+, Ubuntu 20.04+/22.04+/24.04+, CentOS 7+, macOS
 # @installation : sciectl install --tool net/sshctl --target local
 # ==============================================================================
-# readonly SCRIPT_FILE_VERSION="2026.12.16.3"
+# readonly SCRIPT_FILE_VERSION="2026.12.17.1"
 
 # ------------------------------------------------------------------------------
 # Bash Completion Parameter Description:
@@ -33,6 +33,7 @@
 #   * --config <file>
 #   * --masterkey <file>
 #   * --tui
+#   * --no-tui
 #   * --no-color
 #   * --help
 # - 조건부 옵션:
@@ -162,6 +163,7 @@ _sshctl_completion() {
   local used_masterkey=0
   local used_help=0
   local used_tui=0
+  local used_no_tui=0
   local used_no_color=0
   local used_show_credential=0
   local used_number=0
@@ -183,6 +185,9 @@ _sshctl_completion() {
         ;;
       --tui)
         used_tui=1
+        ;;
+      --no-tui)
+        used_no_tui=1
         ;;
       --no-color)
         used_no_color=1
@@ -222,8 +227,8 @@ _sshctl_completion() {
   if (( used_masterkey == 0 )); then
     candidates+=( --masterkey )
   fi
-  if (( used_tui == 0 && used_number == 0 )); then
-    candidates+=( --tui )
+  if (( used_tui == 0 && used_no_tui == 0 && used_number == 0 )); then
+    candidates+=( --tui --no-tui )
   fi
   if (( used_no_color == 0 )); then
     candidates+=( --no-color )
@@ -232,7 +237,7 @@ _sshctl_completion() {
     candidates+=( --help )
   fi
 
-  if (( mode_used == 0 && used_number == 0 && used_tui == 0 )); then
+  if (( mode_used == 0 && used_number == 0 && used_tui == 0 && used_no_tui == 0 )); then
     candidates+=( --number )
   fi
 
