@@ -38,7 +38,7 @@ import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.17.6"
+SCRIPT_FILE_VERSION = "2026.12.17.7"
 DISPLAY_VERSION = "v1.0"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -671,6 +671,28 @@ def read_sysfs_int(path: Path, default: Optional[int] = 0) -> Optional[int]:
         return default
 
 
+def _split_nmcli_terse_line(line: str) -> List[str]:
+    """nmcli -t 출력의 이스케이프(\\: / \\\\)를 안전하게 해제하며 콜론(:) 기준으로 분리합니다."""
+    fields: List[str] = []
+    cur: List[str] = []
+    escaped = False
+    for ch in line:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if escaped:
+        cur.append("\\")
+    fields.append("".join(cur))
+    return fields
+
+
 # ==============================================================================
 # [Network Inspector (sysfs + iproute2 + DNS)]
 # ==============================================================================
@@ -683,10 +705,14 @@ class NetworkInspector:
         sysfs_dir: Path = SYSFS_NET_DIR,
         cmd_runner: Callable[..., CommandResult] = run_cmd,
         verbose: bool = False,
+        netif_links_dir: Path = Path("/run/systemd/netif/links"),
+        ifcfg_dir: Path = Path("/etc/sysconfig/network-scripts"),
     ) -> None:
         self.sysfs_dir = sysfs_dir
         self.cmd_runner = cmd_runner
         self.verbose = verbose
+        self.netif_links_dir = netif_links_dir
+        self.ifcfg_dir = ifcfg_dir
 
     def list_interface_names(self, include_virtual: bool = True) -> List[str]:
         if not self.sysfs_dir.is_dir():
@@ -765,9 +791,92 @@ class NetworkInspector:
                 gw_map.setdefault(dev, via_match.group(1))
         return gw_map
 
+    def _query_nmcli_profile_dns(self, nic: str, active_devices: Dict[str, str]) -> List[str]:
+        """비활성(DOWN) NIC에 바인딩된 NetworkManager 프로필의 ipv4.dns를 조회합니다."""
+        if nic in active_devices:
+            return []
+        res_show = self.cmd_runner(
+            ["nmcli", "-t", "-f", "UUID,DEVICE", "connection", "show"],
+            timeout=3,
+            verbose=self.verbose,
+        )
+        if res_show.returncode != 0:
+            return []
+        target_uuid = ""
+        for line in res_show.stdout.splitlines():
+            parts = _split_nmcli_terse_line(line)
+            if len(parts) >= 2 and parts[1].strip() == nic and parts[0].strip():
+                target_uuid = parts[0].strip()
+                break
+        if not target_uuid:
+            return []
+        res_dns = self.cmd_runner(
+            ["nmcli", "-t", "-f", "ipv4.dns", "connection", "show", "uuid", target_uuid],
+            timeout=3,
+            verbose=self.verbose,
+        )
+        if res_dns.returncode != 0:
+            return []
+        servers: List[str] = []
+        for line in res_dns.stdout.splitlines():
+            parts = _split_nmcli_terse_line(line)
+            if len(parts) >= 2:
+                for tok in re.split(r"[\s,]+", parts[1].strip()):
+                    if tok and tok not in servers:
+                        servers.append(tok)
+        return servers
+
+    def _read_networkd_link_dns(self, nic: str) -> List[str]:
+        """systemd-networkd 런타임 링크 파일(/run/systemd/netif/links/<ifindex>)에서 NIC별 DNS를 읽습니다."""
+        ifindex = read_sysfs_text(self.sysfs_dir / nic / "ifindex", "")
+        if not ifindex:
+            return []
+        link_file = self.netif_links_dir / ifindex
+        if not link_file.is_file():
+            return []
+        servers: List[str] = []
+        try:
+            for line in link_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("DNS="):
+                    val = stripped.split("=", 1)[1].strip()
+                    for tok in val.split():
+                        if tok and tok not in servers:
+                            servers.append(tok)
+        except OSError:
+            return []
+        return servers
+
+    def _read_ifcfg_dns(self, nic: str) -> List[str]:
+        """레거시 ifcfg 파일(/etc/sysconfig/network-scripts/ifcfg-<nic>)에서 NIC별 DNS1/DNS2...를 읽습니다."""
+        ifcfg_file = self.ifcfg_dir / f"ifcfg-{nic}"
+        if not ifcfg_file.is_file():
+            return []
+        indexed: List[Tuple[int, str]] = []
+        try:
+            for line in ifcfg_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                m = re.match(r"^DNS(\d+)\s*=\s*(.+)$", stripped)
+                if m:
+                    idx = int(m.group(1))
+                    val = m.group(2).strip().strip('"').strip("'")
+                    if val:
+                        indexed.append((idx, val))
+        except OSError:
+            return []
+        indexed.sort(key=lambda item: item[0])
+        servers: List[str] = []
+        for _, val in indexed:
+            if val not in servers:
+                servers.append(val)
+        return servers
+
     def _query_dns_map(self, nic_names: Sequence[str]) -> Dict[str, List[str]]:
+        """전역 /etc/resolv.conf 오염 없이 각 NIC의 고유 DNS 서버 목록만 수집합니다."""
         dns_map: Dict[str, List[str]] = {}
-        # 1) resolvectl (systemd-resolved 환경)
+        # 1) resolvectl (systemd-resolved 환경: 링크별 고유 DNS)
         if shutil.which("resolvectl"):
             res = self.cmd_runner(["resolvectl", "dns"], timeout=3, verbose=self.verbose)
             if res.returncode == 0:
@@ -779,8 +888,21 @@ class NetworkInspector:
                         servers = [tok for tok in m.group(2).split() if tok]
                         if servers:
                             dns_map[iface] = servers
-        # 2) nmcli fallback (NetworkManager 환경)
+
+        # 2) nmcli (NetworkManager 환경: 장치별 활성 DNS + 비활성 바인딩 프로필 DNS)
         if shutil.which("nmcli"):
+            active_devices: Dict[str, str] = {}
+            res_st = self.cmd_runner(
+                ["nmcli", "-t", "-f", "DEVICE,CON-UUID", "device", "status"],
+                timeout=3,
+                verbose=self.verbose,
+            )
+            if res_st.returncode == 0:
+                for line in res_st.stdout.splitlines():
+                    parts = _split_nmcli_terse_line(line)
+                    if len(parts) >= 2 and parts[0] and parts[1] and parts[1] != "--":
+                        active_devices[parts[0]] = parts[1]
+
             for nic in nic_names:
                 if nic in dns_map:
                     continue
@@ -792,29 +914,35 @@ class NetworkInspector:
                 if res.returncode == 0:
                     servers: List[str] = []
                     for line in res.stdout.splitlines():
-                        if ":" in line:
-                            val = line.split(":", 1)[1].strip()
+                        parts = _split_nmcli_terse_line(line)
+                        if len(parts) >= 2:
+                            val = parts[1].strip()
                             if val and val not in servers:
                                 servers.append(val)
                     if servers:
                         dns_map[nic] = servers
-        # 3) /etc/resolv.conf fallback (전역 DNS)
-        resolv_path = Path("/etc/resolv.conf")
-        global_dns: List[str] = []
-        if resolv_path.is_file():
-            try:
-                for line in resolv_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("nameserver "):
-                        ns = stripped.split(None, 1)[1].strip()
-                        if ns and ns not in global_dns:
-                            global_dns.append(ns)
-            except OSError:
-                pass
-        if global_dns:
-            for nic in nic_names:
-                if nic not in dns_map:
-                    dns_map[nic] = list(global_dns)
+                        continue
+                prof_dns = self._query_nmcli_profile_dns(nic, active_devices)
+                if prof_dns:
+                    dns_map[nic] = prof_dns
+
+        # 3) systemd-networkd 런타임 링크 파일(/run/systemd/netif/links/<ifindex>)
+        for nic in nic_names:
+            if nic in dns_map:
+                continue
+            netd_dns = self._read_networkd_link_dns(nic)
+            if netd_dns:
+                dns_map[nic] = netd_dns
+
+        # 4) 레거시 ifcfg 파일(/etc/sysconfig/network-scripts/ifcfg-<nic>)
+        for nic in nic_names:
+            if nic in dns_map:
+                continue
+            ifcfg_dns = self._read_ifcfg_dns(nic)
+            if ifcfg_dns:
+                dns_map[nic] = ifcfg_dns
+
+        # 전역 /etc/resolv.conf는 NIC별 설정이 아니므로 미설정 NIC에 복제하지 않습니다.
         return dns_map
 
     def collect_all(
@@ -954,43 +1082,65 @@ class BaseBackendAdapter:
 class NetworkManagerAdapter(BaseBackendAdapter):
     """1순위: NetworkManager (nmcli) 어댑터."""
 
-    def _find_connection_name(self, nic: str) -> Optional[str]:
+    def _find_connection_ref(self, nic: str) -> Optional[Tuple[str, str]]:
+        """대상 NIC에 바인딩된 고유 연결 프로필 (uuid, name)을 탐색합니다."""
+        # 1순위: 현재 활성 장치에 연결된 고유 CON-UUID
         res = self.cmd_runner(
-            ["nmcli", "-t", "-f", "DEVICE,CONNECTION", "device", "status"],
+            ["nmcli", "-t", "-f", "DEVICE,CON-UUID,CONNECTION", "device", "status"],
             timeout=5,
             verbose=self.verbose,
         )
         if res.returncode == 0:
             for line in res.stdout.splitlines():
-                if ":" not in line:
-                    continue
-                dev, conn = line.split(":", 1)
-                if dev == nic and conn and conn != "--":
-                    return conn
-        # 비활성 상태라도 ifname 매칭 프로필 탐색
+                parts = _split_nmcli_terse_line(line)
+                if len(parts) >= 3:
+                    dev, uuid, conn_name = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                    if dev == nic and uuid and uuid != "--":
+                        return (uuid, conn_name if conn_name and conn_name != "--" else uuid)
+
+        # 2순위: connection show에서 DEVICE가 직접 매칭되는 프로필
         res2 = self.cmd_runner(
-            ["nmcli", "-t", "-f", "NAME,DEVICE", "connection", "show"],
+            ["nmcli", "-t", "-f", "UUID,DEVICE,NAME", "connection", "show"],
             timeout=5,
             verbose=self.verbose,
         )
+        unbound_candidates: List[Tuple[str, str]] = []
         if res2.returncode == 0:
             for line in res2.stdout.splitlines():
-                if ":" not in line:
-                    continue
-                name, dev = line.split(":", 1)
-                if dev == nic and name:
-                    return name
+                parts = _split_nmcli_terse_line(line)
+                if len(parts) >= 3:
+                    uuid, dev, name = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                    if not uuid:
+                        continue
+                    if dev == nic:
+                        return (uuid, name or uuid)
+                    if dev in ("", "--"):
+                        unbound_candidates.append((uuid, name or uuid))
+
+        # 3순위: 비활성 상태이며 connection.interface-name이 대상 NIC에 고정된 프로필
+        for uuid, name in unbound_candidates:
+            res3 = self.cmd_runner(
+                ["nmcli", "-g", "connection.interface-name", "connection", "show", "uuid", uuid],
+                timeout=3,
+                verbose=self.verbose,
+            )
+            if res3.returncode == 0 and res3.stdout.strip() == nic:
+                return (uuid, name)
         return None
 
+    def _find_connection_name(self, nic: str) -> Optional[str]:
+        ref = self._find_connection_ref(nic)
+        return ref[1] if ref is not None else None
+
     def build_set_plan(self, spec: IpConfigSpec) -> ApplyPlan:
-        conn = self._find_connection_name(spec.nic)
+        ref = self._find_connection_ref(spec.nic)
         commands: List[List[str]] = []
-        if conn is None:
-            conn = f"nicctl-{spec.nic}"
+        if ref is None:
+            conn_label = f"nicctl-{spec.nic}"
             if spec.mode == "static":
                 cmd = [
                     "nmcli", "connection", "add", "type", "ethernet",
-                    "ifname", spec.nic, "con-name", conn,
+                    "ifname", spec.nic, "con-name", conn_label,
                     "ipv4.method", "manual", "ipv4.addresses", spec.ip_cidr,
                 ]
                 if spec.gateway:
@@ -1001,12 +1151,15 @@ class NetworkManagerAdapter(BaseBackendAdapter):
             else:
                 commands.append([
                     "nmcli", "connection", "add", "type", "ethernet",
-                    "ifname", spec.nic, "con-name", conn, "ipv4.method", "auto",
+                    "ifname", spec.nic, "con-name", conn_label, "ipv4.method", "auto",
                 ])
+            commands.append(["nmcli", "connection", "up", conn_label])
         else:
+            conn_uuid, conn_label = ref
             if spec.mode == "static":
                 cmd = [
-                    "nmcli", "connection", "modify", conn,
+                    "nmcli", "connection", "modify", "uuid", conn_uuid,
+                    "connection.interface-name", spec.nic,
                     "ipv4.method", "manual", "ipv4.addresses", spec.ip_cidr,
                     "ipv4.gateway", spec.gateway or "",
                     "ipv4.dns", ",".join(spec.dns_servers) if spec.dns_servers else "",
@@ -1014,32 +1167,33 @@ class NetworkManagerAdapter(BaseBackendAdapter):
                 commands.append(cmd)
             else:
                 commands.append([
-                    "nmcli", "connection", "modify", conn,
+                    "nmcli", "connection", "modify", "uuid", conn_uuid,
+                    "connection.interface-name", spec.nic,
                     "ipv4.method", "auto",
                     "ipv4.addresses", "",
                     "ipv4.gateway", "",
                     "ipv4.dns", "",
                 ])
-        commands.append(["nmcli", "connection", "up", conn])
+            commands.append(["nmcli", "connection", "up", "uuid", conn_uuid])
         return ApplyPlan(
             backend_name=self.info.name,
-            summary=f"{spec.nic} ({conn}) {spec.mode} 설정 적용",
+            summary=f"{spec.nic} ({conn_label}) {spec.mode} 설정 적용",
             commands=commands,
         )
 
     def build_link_plan(self, nic: str, bring_up: bool, persist: bool) -> ApplyPlan:
-        conn = self._find_connection_name(nic)
+        ref = self._find_connection_ref(nic)
         commands: List[List[str]] = []
         if bring_up:
-            if persist and conn:
-                commands.append(["nmcli", "connection", "modify", conn, "connection.autoconnect", "yes"])
-            if conn:
-                commands.append(["nmcli", "connection", "up", conn])
+            if persist and ref is not None:
+                commands.append(["nmcli", "connection", "modify", "uuid", ref[0], "connection.autoconnect", "yes"])
+            if ref is not None:
+                commands.append(["nmcli", "connection", "up", "uuid", ref[0]])
             else:
                 commands.append(["nmcli", "device", "connect", nic])
         else:
-            if persist and conn:
-                commands.append(["nmcli", "connection", "modify", conn, "connection.autoconnect", "no"])
+            if persist and ref is not None:
+                commands.append(["nmcli", "connection", "modify", "uuid", ref[0], "connection.autoconnect", "no"])
             commands.append(["nmcli", "device", "disconnect", nic])
         action = "활성화(UP)" if bring_up else "비활성화(DOWN)"
         return ApplyPlan(
