@@ -42,7 +42,7 @@ except ImportError:
     readline = None  # type: ignore[assignment]
 
 
-SCRIPT_FILE_VERSION = "2026.12.17.2"
+SCRIPT_FILE_VERSION = "2026.12.17.3"
 CONFIG_SCHEMA_VERSION = "1.0"
 MASKED_CREDENTIAL = "****************"
 FILENAME = os.path.basename(sys.argv[0]) or "sshctl"
@@ -2081,6 +2081,87 @@ def parse_multi_selection_spec(spec: str, max_n: int) -> Tuple[Optional[List[int
 # ==============================================================================
 
 
+_NON_ASCII_SHORTCUT_TO_ASCII: Dict[str, str] = {
+    # 한글 2벌식 호환 자모 (Compatibility Jamo U+3131~U+3163)
+    "ㅂ": "q", "ㅃ": "Q",
+    "ㅈ": "w", "ㅉ": "W",
+    "ㄷ": "e", "ㄸ": "E",
+    "ㄱ": "r", "ㄲ": "R",
+    "ㅅ": "t", "ㅆ": "T",
+    "ㅁ": "a",
+    "ㄴ": "s",
+    "ㅇ": "d",
+    "ㄹ": "f",
+    "ㅎ": "g",
+    "ㅋ": "z",
+    "ㅌ": "x",
+    "ㅊ": "c",
+    "ㅍ": "v",
+    "ㅛ": "y",
+    "ㅕ": "u",
+    "ㅑ": "i",
+    "ㅐ": "o", "ㅒ": "O",
+    "ㅔ": "p", "ㅖ": "P",
+    "ㅗ": "h",
+    "ㅓ": "j",
+    "ㅏ": "k",
+    "ㅣ": "l",
+    "ㅠ": "b",
+    "ㅜ": "n",
+    "ㅡ": "m",
+    # 한글 조합용 초성/중성 자모 (Hangul Jamo U+1100~U+1175, macOS NFD 등 대응)
+    "\u1100": "r", "\u1101": "R", "\u1102": "s", "\u1103": "e", "\u1104": "E",
+    "\u1105": "f", "\u1106": "a", "\u1107": "q", "\u1108": "Q", "\u1109": "t",
+    "\u110a": "T", "\u110b": "d", "\u110c": "w", "\u110d": "W", "\u110e": "c",
+    "\u110f": "z", "\u1110": "x", "\u1111": "v", "\u1112": "g",
+    "\u1161": "k", "\u1162": "o", "\u1163": "i", "\u1164": "O", "\u1165": "j",
+    "\u1166": "p", "\u1167": "u", "\u1168": "P", "\u1169": "h", "\u116d": "y",
+    "\u116e": "n", "\u1172": "b", "\u1173": "m", "\u1175": "l",
+    # 러시아어(ЙЦУКЕН) QWERTY 물리 위치 대응
+    "й": "q", "Й": "Q", "ц": "w", "Ц": "W", "у": "e", "У": "E",
+    "к": "r", "К": "R", "е": "t", "Е": "T", "н": "y", "Н": "Y",
+    "г": "u", "Г": "U", "ш": "i", "Ш": "I", "щ": "o", "Щ": "O",
+    "з": "p", "З": "P", "ф": "a", "Ф": "A", "ы": "s", "Ы": "S",
+    "в": "d", "В": "D", "а": "f", "А": "F", "п": "g", "П": "G",
+    "р": "h", "Р": "H", "о": "j", "О": "J", "л": "k", "Л": "K",
+    "д": "l", "Д": "L", "я": "z", "Я": "Z", "ч": "x", "Ч": "X",
+    "с": "c", "С": "C", "м": "v", "М": "V", "и": "b", "И": "B",
+    "т": "n", "Т": "N", "ь": "m", "Ь": "M",
+    # 그리스어 QWERTY 물리 위치 대응
+    "α": "a", "Α": "A", "β": "b", "Β": "B", "ψ": "c", "Ψ": "C",
+    "δ": "d", "Δ": "D", "ε": "e", "Ε": "E", "φ": "f", "Φ": "F",
+    "γ": "g", "Γ": "G", "η": "h", "Η": "H", "ι": "i", "Ι": "I",
+    "ξ": "j", "Ξ": "J", "κ": "k", "Κ": "K", "λ": "l", "Λ": "L",
+    "μ": "m", "Μ": "M", "ν": "n", "Ν": "N", "ο": "o", "Ο": "O",
+    "π": "p", "Π": "P", "ρ": "r", "Ρ": "R", "σ": "s", "Σ": "S",
+    "τ": "t", "Τ": "T", "θ": "u", "Θ": "U", "ω": "v", "Ω": "V",
+    "ς": "w", "χ": "x", "Χ": "X", "υ": "y", "Υ": "Y", "ζ": "z", "Ζ": "Z",
+}
+
+
+def normalize_shortcut_key(ch: Any) -> Tuple[Any, Optional[str]]:
+    """한글 2벌식 자모·전각 영숫자/기호·주요 비영어 자판 입력을 대응 영문 단축키로 정규화합니다.
+
+    완성형 한글 조합 음절(U+AC00..U+D7A3)은 의도치 않은 연쇄 실행을 막기 위해 차단하고
+    안내 문구를 함께 반환합니다.
+    """
+    if not isinstance(ch, str) or len(ch) != 1:
+        return ch, None
+    cp = ord(ch)
+    if cp < 128:
+        return ch, None
+    mapped = _NON_ASCII_SHORTCUT_TO_ASCII.get(ch)
+    if mapped is not None:
+        return mapped, None
+    if 0xFF01 <= cp <= 0xFF5E:
+        return chr(cp - 0xFEE0), None
+    if cp == 0x3000:
+        return " ", None
+    if 0xAC00 <= cp <= 0xD7A3:
+        return None, f"ℹ️ 한글 조합 입력('{ch}')은 단축키로 실행되지 않습니다 (단일 자모 또는 한/영 전환 권장)"
+    return ch, None
+
+
 def _safe_addstr(win: Any, y: int, x: int, text: str, attr: int = 0) -> None:
     try:
         max_y, max_x = win.getmaxyx()
@@ -2393,9 +2474,10 @@ class ConnectionPickerTUI:
                 return False
             except curses.error:
                 continue
-            if key in ("y", "Y"):
+            norm_key, _ = normalize_shortcut_key(key)
+            if norm_key in ("y", "Y"):
                 return True
-            if key in ("n", "N", "\x1b", "q", "Q", "\n", "\r", curses.KEY_ENTER, curses.KEY_RESIZE):
+            if norm_key in ("n", "N", "\x1b", "q", "Q", "\n", "\r", curses.KEY_ENTER, curses.KEY_RESIZE):
                 return False
 
     def _delete_current_in_tui(self, stdscr: Any) -> bool:
@@ -2519,7 +2601,14 @@ class ConnectionPickerTUI:
                     self._apply_filter()
                 continue
 
-            # Normal mode key handling
+            # Normal mode key handling (한글 2벌식·전각·비영어 자판 단축키 정규화)
+            ch, ime_notice = normalize_shortcut_key(ch)
+            if ime_notice:
+                self.status_msg = ime_notice
+                continue
+            if ch is None:
+                continue
+
             if ch in ("q", "Q", "\x1b"):
                 if self.jump_digits:
                     self.jump_digits = ""
@@ -3701,7 +3790,12 @@ def cmd_delete_connection(
     print(file=sys.stderr)
 
     answer = read_line_utf8(f"정말 {len(selected_list)}건을 삭제하시겠습니까? (y/N): ", default_value="").strip()
-    if answer.lower() in ("y", "yes"):
+    norm_ans = answer
+    if len(answer) == 1:
+        mapped_ans, _ = normalize_shortcut_key(answer)
+        if isinstance(mapped_ans, str):
+            norm_ans = mapped_ans
+    if norm_ans.lower() in ("y", "yes"):
         del_idxs = sorted({it.orig_idx for it in selected_list}, reverse=True)
         for idx in del_idxs:
             del config.connections[idx]
