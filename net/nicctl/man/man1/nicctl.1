@@ -1,4 +1,4 @@
-.TH NICCTL 1 "2026-12-17" "nicctl 2026.12.17.1" "User Commands"
+.TH NICCTL 1 "2026-12-17" "nicctl 2026.12.17.2" "User Commands"
 .SH NAME
 nicctl \- NetworkManager, Netplan, systemd-networkd, ifcfg 통합 NIC 조회·모니터링·제어 CLI/TUI 도구
 
@@ -106,7 +106,10 @@ NIC별 실시간 송수신 속도(RX/TX), 패킷 수(pps), 에러/드롭 수치�
 .B Up / Down (또는 k / j)
 인터페이스 목록에서 대상 NIC를 선택합니다.
 .TP
-.B Enter
+.B I / i
+선택된 NIC의 상세정보(\fBINSPECT NIC\fR: 상태·링크·MAC·드라이버·IPv4/IPv6·게이트웨이·DNS·실시간 트래픽·누적 통계) 팝업을 열고 스크롤 및 클립보드 복사(\fBy\fR)를 수행합니다.
+.TP
+.B E / e (또는 Enter)
 선택된 NIC의 IP/Gateway/DNS 설정 팝업 폼을 엽니다.
 .TP
 .B u / d
@@ -118,7 +121,7 @@ NIC별 실시간 송수신 속도(RX/TX), 패킷 수(pps), 에러/드롭 수치�
 .B a
 가상 인터페이스(\fIlo\fR, \fIdocker0\fR 등) 표시 여부를 토글합니다.
 .TP
-.B i (또는 상단 Issues 배지 클릭)
+.B ? / F1 (또는 상단 Issues 배지 클릭)
 \fBISSUES / BUG REPORT\fR 안내 모달을 열어 이슈 URL, 현재 실행 환경 정보 확인 및 클립보드 복사(\fBy\fR)를 수행합니다.
 .TP
 .B r / q
