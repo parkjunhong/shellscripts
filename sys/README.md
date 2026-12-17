@@ -16,6 +16,7 @@
 | **patch-info** | [`patch-info/`](patch-info/patch-info) | 다중 OS 지원 패키지 버전 확인 및 보안 패치(CVE/USN/RHSA) 체인지로그 검색 | ✅ 지원 | [상세보기](patch-info/README.md) |
 | **remove-service** | [`remove-service/`](remove-service/remove-service) | systemd/sysvinit 서비스 중지, 비활성화, 유닛 파일 삭제 및 데몬 상태 완전 초기화 | ✅ 지원 | [상세보기](remove-service/README.md) |
 | **ren-files** | [`ren-files/`](ren-files/ren-files) | `sed` 확장 정규표현식(ERE) 그룹 캡처 및 후방 참조를 통한 파일명 일괄 변경 | ✅ 지원 | [상세보기](ren-files/README.md) |
+| **secaudit** | [`secaudit/`](secaudit/secaudit.release) | 다중 OS 패키지·보안 권고(CVE/USN/DSA/RHSA/RLSA) 패치 감사 및 KISA/CIS 기반 서버 보안 진단 Go 기반 Hybrid CLI+TUI 도구 (외부 저장소 릴리스 연동) | ✅ 지원 | [외부 저장소](https://github.com/parkjunhong/secaudit#readme) |
 | **sys-info** | [`sys-info/`](sys-info/sys-info) | 호스트, CPU, 메모리 요약 및 디스크 사용량 필터링·정렬 표 대시보드 출력 | ✅ 지원 | [상세보기](sys-info/README.md) |
 | **vim-cli** | [`vim-cli/`](vim-cli/vim-cli) | 명령어 이름을 기반으로 실행 파일을 열고, 권한 부족 시 `sudo vim`으로 자동 승격 | ✅ 지원 | [상세보기](vim-cli/README.md) |
 
@@ -53,6 +54,8 @@ sys/
 │   ├── ren-files                      # 정규식 기반 파일명 일괄 변경 도구
 │   ├── ren-files.completion           # Bash 자동완성 스크립트
 │   └── README.md                      # 개별 도구 상세 설명서
+├── secaudit/
+│   └── secaudit.release               # 외부 GitHub Releases(Go 버전) 연동 매니페스트 (sciectl)
 ├── sys-info/
 │   ├── sys-info                       # 시스템 및 디스크 종합 진단 도구
 │   ├── sys-info.completion            # Bash 자동완성 스크립트
@@ -96,6 +99,7 @@ sciectl install --tool sys/disk-size --target local
 sciectl install --tool sys/patch-info --target local
 sciectl install --tool sys/remove-service --target local
 sciectl install --tool sys/ren-files --target local
+sciectl install --tool sys/secaudit --target local
 sciectl install --tool sys/sys-info --target local
 sciectl install --tool sys/vim-cli --target local
 
@@ -106,6 +110,7 @@ sciectl install --tool sys/disk-size --target global
 sciectl install --tool sys/patch-info --target global
 sciectl install --tool sys/remove-service --target global
 sciectl install --tool sys/ren-files --target global
+sciectl install --tool sys/secaudit --target global
 sciectl install --tool sys/sys-info --target global
 sciectl install --tool sys/vim-cli --target global
 ```
