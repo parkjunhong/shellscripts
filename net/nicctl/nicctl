@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 import datetime
 import ipaddress
 import json
+import locale
 import os
 from pathlib import Path
 import platform
@@ -37,7 +38,7 @@ import time
 from typing import Callable, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 import unicodedata
 
-SCRIPT_FILE_VERSION = "2026.12.17.5"
+SCRIPT_FILE_VERSION = "2026.12.17.6"
 DISPLAY_VERSION = "v1.0"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -1760,15 +1761,16 @@ def cmd_mon(args: argparse.Namespace) -> int:
             stdscr.refresh()
 
         while True:
-            ch = stdscr.getch()
-            if ch in (ord("q"), ord("Q"), 27):
+            key = _read_key(stdscr)
+            norm, _hint = _normalize_shortcut_key(key)
+            if _is_esc_key(key) or norm in ("q", "Q"):
                 break
-            if ch in (ord("?"), curses.KEY_F1):
+            if norm == "?" or key == curses.KEY_F1:
                 _open_issues_modal(stdscr, backend.info)
                 stdscr.touchwin()
                 _render_mon()
                 continue
-            if ch == curses.KEY_MOUSE:
+            if key == curses.KEY_MOUSE:
                 try:
                     _, mx, my, _, bstate = curses.getmouse()
                 except curses.error:
@@ -1782,7 +1784,7 @@ def cmd_mon(args: argparse.Namespace) -> int:
                     stdscr.touchwin()
                     _render_mon()
                     continue
-            if ch == curses.KEY_RESIZE:
+            if key == curses.KEY_RESIZE:
                 stdscr.clear()
                 last_sample = 0.0
                 last_clock_sec = -1
@@ -1816,6 +1818,7 @@ def cmd_mon(args: argparse.Namespace) -> int:
                 _render_mon()
             time.sleep(0.05)
 
+    _configure_curses_locale()
     _configure_curses_escdelay()
     try:
         curses.wrapper(_run_curses_mon)
@@ -1933,6 +1936,129 @@ def cmd_link_state(args: argparse.Namespace, bring_up: bool) -> int:
 # ==============================================================================
 # [Curses Interactive Dashboard (TUI)]
 # ==============================================================================
+
+_NON_ASCII_SHORTCUT_TO_ASCII: Dict[str, str] = {
+    # 한글 2벌식 호환 자모 (Compatibility Jamo U+3131~U+3163)
+    "ㅂ": "q", "ㅃ": "Q",
+    "ㅈ": "w", "ㅉ": "W",
+    "ㄷ": "e", "ㄸ": "E",
+    "ㄱ": "r", "ㄲ": "R",
+    "ㅅ": "t", "ㅆ": "T",
+    "ㅁ": "a",
+    "ㄴ": "s",
+    "ㅇ": "d",
+    "ㄹ": "f",
+    "ㅎ": "g",
+    "ㅋ": "z",
+    "ㅌ": "x",
+    "ㅊ": "c",
+    "ㅍ": "v",
+    "ㅛ": "y",
+    "ㅕ": "u",
+    "ㅑ": "i",
+    "ㅐ": "o", "ㅒ": "O",
+    "ㅔ": "p", "ㅖ": "P",
+    "ㅗ": "h",
+    "ㅓ": "j",
+    "ㅏ": "k",
+    "ㅣ": "l",
+    "ㅠ": "b",
+    "ㅜ": "n",
+    "ㅡ": "m",
+    # 한글 조합용 초성/중성 자모 (Hangul Jamo U+1100~U+1175, macOS NFD 등 대응)
+    "\u1100": "r", "\u1101": "R", "\u1102": "s", "\u1103": "e", "\u1104": "E",
+    "\u1105": "f", "\u1106": "a", "\u1107": "q", "\u1108": "Q", "\u1109": "t",
+    "\u110a": "T", "\u110b": "d", "\u110c": "w", "\u110d": "W", "\u110e": "c",
+    "\u110f": "z", "\u1110": "x", "\u1111": "v", "\u1112": "g",
+    "\u1161": "k", "\u1162": "o", "\u1163": "i", "\u1164": "O", "\u1165": "j",
+    "\u1166": "p", "\u1167": "u", "\u1168": "P", "\u1169": "h", "\u116d": "y",
+    "\u116e": "n", "\u1172": "b", "\u1173": "m", "\u1175": "l",
+    # 러시아어(ЙЦУКЕН) QWERTY 물리 위치 대응
+    "й": "q", "Й": "Q", "ц": "w", "Ц": "W", "у": "e", "У": "E",
+    "к": "r", "К": "R", "е": "t", "Е": "T", "н": "y", "Н": "Y",
+    "г": "u", "Г": "U", "ш": "i", "Ш": "I", "щ": "o", "Щ": "O",
+    "з": "p", "З": "P", "ф": "a", "Ф": "A", "ы": "s", "Ы": "S",
+    "в": "d", "В": "D", "а": "f", "А": "F", "п": "g", "П": "G",
+    "р": "h", "Р": "H", "о": "j", "О": "J", "л": "k", "Л": "K",
+    "д": "l", "Д": "L", "я": "z", "Я": "Z", "ч": "x", "Ч": "X",
+    "с": "c", "С": "C", "м": "v", "М": "V", "и": "b", "И": "B",
+    "т": "n", "Т": "N", "ь": "m", "Ь": "M",
+    # 그리스어 QWERTY 물리 위치 대응
+    "α": "a", "Α": "A", "β": "b", "Β": "B", "ψ": "c", "Ψ": "C",
+    "δ": "d", "Δ": "D", "ε": "e", "Ε": "E", "φ": "f", "Φ": "F",
+    "γ": "g", "Γ": "G", "η": "h", "Η": "H", "ι": "i", "Ι": "I",
+    "ξ": "j", "Ξ": "J", "κ": "k", "Κ": "K", "λ": "l", "Λ": "L",
+    "μ": "m", "Μ": "M", "ν": "n", "Ν": "N", "ο": "o", "Ο": "O",
+    "π": "p", "Π": "P", "ρ": "r", "Ρ": "R", "σ": "s", "Σ": "S",
+    "τ": "t", "Τ": "T", "θ": "u", "Θ": "U", "ω": "v", "Ω": "V",
+    "ς": "w", "χ": "x", "Χ": "X", "υ": "y", "Υ": "Y", "ζ": "z", "Ζ": "Z",
+}
+
+
+def _configure_curses_locale() -> None:
+    """curses wide-char(get_wch) UTF-8 입력 디코딩을 위해 로케일을 초기화합니다."""
+    try:
+        locale.setlocale(locale.LC_ALL, "")
+    except locale.Error:
+        pass
+
+
+def _read_key(win: "curses._CursesWindow") -> Union[int, str, None]:
+    """UTF-8 멀티바이트 문자(str)와 특수 키(int)를 일관되게 읽습니다 (타임아웃 시 None)."""
+    if hasattr(win, "get_wch"):
+        try:
+            key = win.get_wch()
+        except curses.error:
+            return None
+        if isinstance(key, int):
+            if 0 <= key <= 127:
+                return chr(key)
+            return key
+        return key
+    code = win.getch()
+    if code == -1:
+        return None
+    if 0 <= code <= 127:
+        return chr(code)
+    return code
+
+
+def _normalize_shortcut_key(
+    key: Union[int, str, None],
+) -> Tuple[Union[int, str, None], Optional[str]]:
+    """한글 2벌식 자모·전각 영숫자/기호·주요 비영어 자판 입력을 대응 영문 단축키로 정규화합니다."""
+    if not isinstance(key, str) or len(key) != 1:
+        return key, None
+    cp = ord(key)
+    if cp < 128:
+        return key, None
+    mapped = _NON_ASCII_SHORTCUT_TO_ASCII.get(key)
+    if mapped is not None:
+        return mapped, None
+    if 0xFF01 <= cp <= 0xFF5E:
+        return chr(cp - 0xFEE0), None
+    if cp == 0x3000:
+        return " ", None
+    if 0xAC00 <= cp <= 0xD7A3:
+        return None, f"한글 조합 입력('{key}')은 단축키로 실행되지 않습니다 (단일 자모 또는 한/영 전환 권장)"
+    return key, None
+
+
+def _is_esc_key(key: Union[int, str, None]) -> bool:
+    return key == 27 or key == "\x1b"
+
+
+def _is_enter_key(key: Union[int, str, None]) -> bool:
+    return key in (10, 13, curses.KEY_ENTER, "\n", "\r")
+
+
+def _is_tab_key(key: Union[int, str, None]) -> bool:
+    return key in (9, "\t")
+
+
+def _is_backspace_key(key: Union[int, str, None]) -> bool:
+    return key in (curses.KEY_BACKSPACE, 127, 8, "\x7f", "\x08")
+
 
 def _configure_curses_escdelay() -> None:
     os.environ.setdefault("ESCDELAY", "25")
@@ -2616,32 +2742,33 @@ def _open_inspect_modal(
 
             win.refresh()
 
-            ch = win.getch()
-            if ch == -1:
+            key = _read_key(win)
+            if key is None:
                 continue
-            if ch == curses.KEY_RESIZE:
+            if key == curses.KEY_RESIZE:
                 stdscr.clear()
                 stdscr.refresh()
                 continue
-            if ch in (27, 10, 13, curses.KEY_ENTER, ord("q"), ord("Q")):
+            norm, _hint = _normalize_shortcut_key(key)
+            if _is_esc_key(key) or _is_enter_key(key) or norm in ("q", "Q"):
                 break
-            elif ch in (curses.KEY_UP, ord("k"), ord("K")):
+            elif key == curses.KEY_UP or norm in ("k", "K"):
                 scroll_y = max(0, scroll_y - 1)
-            elif ch in (curses.KEY_DOWN, ord("j"), ord("J")):
+            elif key == curses.KEY_DOWN or norm in ("j", "J"):
                 scroll_y = min(max_scroll, scroll_y + 1)
-            elif ch == curses.KEY_PPAGE:
+            elif key == curses.KEY_PPAGE:
                 scroll_y = max(0, scroll_y - 8)
-            elif ch == curses.KEY_NPAGE:
+            elif key == curses.KEY_NPAGE:
                 scroll_y = min(max_scroll, scroll_y + 8)
-            elif ch == curses.KEY_HOME:
+            elif key == curses.KEY_HOME:
                 scroll_y = 0
-            elif ch == curses.KEY_END:
+            elif key == curses.KEY_END:
                 scroll_y = max_scroll
-            elif ch in (ord("y"), ord("Y")):
+            elif norm in ("y", "Y"):
                 ok, msg = _copy_to_clipboard(plain_text)
                 copy_notice = ("✓ " if ok else "✗ ") + msg
                 copy_notice_expire = time.monotonic() + 3.0
-            elif ch == curses.KEY_MOUSE:
+            elif key == curses.KEY_MOUSE:
                 try:
                     _, click_x, click_y, _, bstate = curses.getmouse()
                 except curses.error:
@@ -2850,36 +2977,41 @@ def _open_columns_modal(
             _safe_addstr(win, mh - 2, 1, _pad_display(_truncate_display(footer_str, inner_w), inner_w), footer_attr)
             win.refresh()
 
-            ch = win.getch()
-            if ch == -1:
+            key = _read_key(win)
+            if key is None:
                 continue
-            if ch == curses.KEY_RESIZE:
+            if key == curses.KEY_RESIZE:
                 stdscr.clear()
                 stdscr.refresh()
                 continue
-            if ch in (27, ord("q"), ord("Q")):
+            norm, hint_msg = _normalize_shortcut_key(key)
+            if hint_msg:
+                notice_msg = hint_msg
+                notice_expire = time.monotonic() + 2.5
+                continue
+            if _is_esc_key(key) or norm in ("q", "Q"):
                 return None
-            if ch in (10, 13, curses.KEY_ENTER):
+            if _is_enter_key(key):
                 return _normalize_column_specs(working)
-            if ch in (9, curses.KEY_BTAB, curses.KEY_LEFT, curses.KEY_RIGHT):
+            if _is_tab_key(key) or key in (curses.KEY_BTAB, curses.KEY_LEFT, curses.KEY_RIGHT):
                 side = 1 - side
-            elif ch in (curses.KEY_UP, ord("k"), ord("K")):
+            elif key == curses.KEY_UP or norm in ("k", "K"):
                 if side == 0 and act:
                     idx_active = max(0, idx_active - 1)
                 elif side == 1 and avl:
                     idx_avail = max(0, idx_avail - 1)
-            elif ch in (curses.KEY_DOWN, ord("j"), ord("J")):
+            elif key == curses.KEY_DOWN or norm in ("j", "J"):
                 if side == 0 and act:
                     idx_active = min(len(act) - 1, idx_active + 1)
                 elif side == 1 and avl:
                     idx_avail = min(len(avl) - 1, idx_avail + 1)
-            elif ch == ord(" "):
+            elif norm == " ":
                 _toggle_focused()
-            elif ch in (ord("u"), ord("U"), curses.KEY_PPAGE):
+            elif key == curses.KEY_PPAGE or norm in ("u", "U"):
                 _move_order(-1)
-            elif ch in (ord("d"), ord("D"), curses.KEY_NPAGE):
+            elif key == curses.KEY_NPAGE or norm in ("d", "D"):
                 _move_order(1)
-            elif ch in (ord("r"), ord("R")):
+            elif norm in ("r", "R"):
                 working = default_dashboard_columns()
                 idx_active = 0
                 idx_avail = 0
@@ -2887,7 +3019,7 @@ def _open_columns_modal(
                 scroll_avail = 0
                 notice_msg = "기본 컬럼 설정으로 초기화했습니다 (Enter로 저장)."
                 notice_expire = time.monotonic() + 2.5
-            elif ch == curses.KEY_MOUSE:
+            elif key == curses.KEY_MOUSE:
                 try:
                     _, click_x, click_y, _, bstate = curses.getmouse()
                 except curses.error:
@@ -3002,13 +3134,13 @@ class NicDashboardTUI:
                 self.status_msg = ""
                 self.status_is_err = False
             self._draw(stdscr)
-            ch = stdscr.getch()
+            key = _read_key(stdscr)
             now = time.monotonic()
 
-            if ch == curses.KEY_RESIZE:
+            if key == curses.KEY_RESIZE:
                 stdscr.clear()
                 continue
-            if ch == curses.KEY_MOUSE:
+            if key == curses.KEY_MOUSE:
                 try:
                     _, mx, my, _, bstate = curses.getmouse()
                 except curses.error:
@@ -3021,9 +3153,13 @@ class NicDashboardTUI:
                     _open_issues_modal(stdscr, self.adapter.info)
                     last_refresh = time.monotonic()
                 continue
-            if ch in (ord("q"), ord("Q")):
+
+            norm, hint_msg = _normalize_shortcut_key(key)
+            if hint_msg:
+                self._set_status(hint_msg, is_err=False)
+            elif norm in ("q", "Q"):
                 break
-            elif ch in (ord("i"), ord("I")) and self.nics:
+            elif norm in ("i", "I") and self.nics:
                 sel = self.nics[self.selected_idx]
                 _open_nic_inspect_modal(
                     stdscr,
@@ -3033,27 +3169,27 @@ class NicDashboardTUI:
                     sysfs_dir=self.inspector.sysfs_dir,
                 )
                 last_refresh = time.monotonic()
-            elif ch == curses.KEY_F2:
+            elif key == curses.KEY_F2:
                 updated_cols = _open_columns_modal(stdscr, self.columns, self.config_path)
                 if updated_cols is not None:
                     self.columns = updated_cols
                     ok_save, save_msg = save_column_config(self.columns, self.config_path)
                     self._set_status(save_msg, is_err=not ok_save)
                 last_refresh = time.monotonic()
-            elif ch in (ord("?"), curses.KEY_F1):
+            elif norm == "?" or key == curses.KEY_F1:
                 _open_issues_modal(stdscr, self.adapter.info)
                 last_refresh = time.monotonic()
-            elif ch in (curses.KEY_UP, ord("k")):
+            elif key == curses.KEY_UP or norm in ("k", "K"):
                 if self.nics:
                     self.selected_idx = (self.selected_idx - 1) % len(self.nics)
-            elif ch in (curses.KEY_DOWN, ord("j")):
+            elif key == curses.KEY_DOWN or norm in ("j", "J"):
                 if self.nics:
                     self.selected_idx = (self.selected_idx + 1) % len(self.nics)
-            elif ch in (ord("r"), ord("R")):
+            elif norm in ("r", "R"):
                 self.refresh_data()
                 last_refresh = now
                 self._set_status("정보를 새로고침했습니다.", is_err=False)
-            elif ch in (ord("a"), ord("A")):
+            elif norm in ("a", "A"):
                 self.include_virtual = not self.include_virtual
                 self.refresh_data()
                 last_refresh = now
@@ -3061,18 +3197,18 @@ class NicDashboardTUI:
                     f"가상 인터페이스 표시: {'ON' if self.include_virtual else 'OFF'}",
                     is_err=False,
                 )
-            elif ch in (ord("m"), ord("M")):
+            elif norm in ("m", "M"):
                 self.focus_monitor = not self.focus_monitor
                 stdscr.clear()
-            elif ch in (ord("u"), ord("U")) and self.nics:
+            elif norm in ("u", "U") and self.nics:
                 self._toggle_link(stdscr, self.nics[self.selected_idx], bring_up=True)
                 self.refresh_data()
                 last_refresh = time.monotonic()
-            elif ch in (ord("d"), ord("D")) and self.nics:
+            elif norm in ("d", "D") and self.nics:
                 self._toggle_link(stdscr, self.nics[self.selected_idx], bring_up=False)
                 self.refresh_data()
                 last_refresh = time.monotonic()
-            elif ch in (ord("e"), ord("E")) and self.nics:
+            elif norm in ("e", "E") and self.nics:
                 self._open_set_modal(stdscr, self.nics[self.selected_idx])
                 self.refresh_data()
                 last_refresh = time.monotonic()
@@ -3123,11 +3259,13 @@ class NicDashboardTUI:
                 win.move(4, min(mw - 3, 12 + len(masked)))
                 win.refresh()
 
-                ch = win.getch()
-                if ch == 27:
+                key = _read_key(win)
+                if key is None:
+                    continue
+                if _is_esc_key(key):
                     password = ""
                     return False, "sudo 인증이 취소되었습니다."
-                if ch in (10, 13, curses.KEY_ENTER):
+                if _is_enter_key(key):
                     candidate = password
                     password = ""
                     ok, msg = authenticate_sudo_with_password(candidate)
@@ -3146,10 +3284,10 @@ class NicDashboardTUI:
                         curses.reset_prog_mode()
                         _safe_curs_set(0)
                         stdscr.refresh()
-                elif ch in (curses.KEY_BACKSPACE, 127, 8):
+                elif _is_backspace_key(key):
                     password = password[:-1]
-                elif 32 <= ch <= 126:
-                    password += chr(ch)
+                elif isinstance(key, str) and len(key) == 1 and 32 <= ord(key) <= 126:
+                    password += key
         finally:
             password = ""
             _safe_curs_set(0)
@@ -3187,8 +3325,9 @@ class NicDashboardTUI:
         _safe_addstr(win, 2, 2, prompt[: mw - 4])
         win.refresh()
         win.nodelay(False)
-        key = win.getch()
-        return key in (ord("y"), ord("Y"))
+        key = _read_key(win)
+        norm, _hint = _normalize_shortcut_key(key)
+        return norm in ("y", "Y")
 
     def _open_set_modal(self, stdscr: "curses._CursesWindow", nic: NicInfo) -> None:
         h, w = stdscr.getmaxyx()
@@ -3231,17 +3370,19 @@ class NicDashboardTUI:
             win.refresh()
 
             _safe_curs_set(1 if focus_idx > 0 else 0)
-            ch = win.getch()
-            if ch == 27:  # ESC
+            key = _read_key(win)
+            if key is None:
+                continue
+            if _is_esc_key(key):  # ESC
                 break
-            elif ch in (curses.KEY_UP,):
+            elif key == curses.KEY_UP:
                 focus_idx = (focus_idx - 1) % len(fields)
-            elif ch in (curses.KEY_DOWN, 9):  # DOWN or TAB
+            elif key == curses.KEY_DOWN or _is_tab_key(key):  # DOWN or TAB
                 focus_idx = (focus_idx + 1) % len(fields)
-            elif focus_idx == 0 and ch in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT):
+            elif focus_idx == 0 and (key in (" ", "\u3000", curses.KEY_LEFT, curses.KEY_RIGHT)):
                 cur_m = fields[0][1]
                 fields[0] = (fields[0][0], "dhcp" if cur_m == "static" else "static")
-            elif ch in (10, 13, curses.KEY_ENTER):
+            elif _is_enter_key(key):
                 if focus_idx < len(fields) - 1:
                     focus_idx += 1
                     continue
@@ -3271,10 +3412,10 @@ class NicDashboardTUI:
                 break
             elif focus_idx > 0:
                 label, val = fields[focus_idx]
-                if ch in (curses.KEY_BACKSPACE, 127, 8):
+                if _is_backspace_key(key):
                     fields[focus_idx] = (label, val[:-1])
-                elif 32 <= ch <= 126:
-                    fields[focus_idx] = (label, val + chr(ch))
+                elif isinstance(key, str) and len(key) == 1 and 32 <= ord(key) <= 126:
+                    fields[focus_idx] = (label, val + key)
 
         _safe_curs_set(0)
 
@@ -3439,6 +3580,7 @@ def run_tui(verbose: bool = False) -> int:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         log_error("대화형 TUI 대시보드는 TTY 터미널 환경에서만 실행할 수 있습니다. (CLI 조회는 'nicctl info' 사용)")
         return 1
+    _configure_curses_locale()
     _configure_curses_escdelay()
     inspector = NetworkInspector(verbose=verbose)
     adapter = BackendDetector(verbose=verbose).detect()
