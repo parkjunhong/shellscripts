@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : git-signkey sciectl 후처리 훅 (Wayland wl-clipboard 설치 지원)
+# @description  : Linux Wayland 세션에서 wl-copy가 미설치된 경우 네이티브 Wayland 앱(GNOME Terminal, Terminator 등) 클립보드 복사를 위해 wl-clipboard 설치를 지원하거나 안내합니다.
+# @license      : Apache License 2.0
+# @since        : 2026-12-21
+# @desc         : support RHEL 7+/8+/9+, Oracle Linux 7+/8+, Ubuntu 20.04+/22.04+/24.04+, Arch Linux, openSUSE
+# @installation : sciectl install --tool git/git-signkey --target local
+# ==============================================================================
+
+readonly SCRIPT_FILE_VERSION="2026.12.21.3"
+
+##
+# sciectl 설치 완료 요약 안내 파일에 메시지를 기록합니다.
+#
+# @param $1 {String} 기록할 안내 메시지
+#
+# @return 0: 성공
+##
+append_notice() {
+    local msg="$1"
+    if [[ -n "${NOTICE_MESSAGES_TEMP_FILE:-}" && -f "${NOTICE_MESSAGES_TEMP_FILE}" ]]; then
+        printf "%s\n" "$msg" >> "${NOTICE_MESSAGES_TEMP_FILE}"
+    fi
+    return 0
+}
+
+##
+# 현재 환경의 패키지 매니저를 감지하여 wl-clipboard 설치 명령을 출력합니다.
+#
+# @return 0: 감지 성공 (stdout: pm_name|install_cmd_display), 1: 미지원 환경
+##
+detect_wl_clipboard_pm() {
+    if command -v apt-get >/dev/null 2>&1; then
+        printf "%s" "apt-get|sudo apt-get install -y wl-clipboard"
+        return 0
+    fi
+    if command -v dnf >/dev/null 2>&1; then
+        printf "%s" "dnf|sudo dnf install -y wl-clipboard"
+        return 0
+    fi
+    if command -v pacman >/dev/null 2>&1; then
+        printf "%s" "pacman|sudo pacman -S --noconfirm wl-clipboard"
+        return 0
+    fi
+    if command -v zypper >/dev/null 2>&1; then
+        printf "%s" "zypper|sudo zypper --non-interactive install wl-clipboard"
+        return 0
+    fi
+    return 1
+}
+
+##
+# 감지된 패키지 매니저로 wl-clipboard 패키지를 설치합니다.
+#
+# @param $1 {String} 패키지 매니저 이름 (apt-get|dnf|pacman|zypper)
+#
+# @return 0: 설치 성공, 1: 설치 실패
+##
+install_wl_clipboard() {
+    local pm="$1"
+    local sudo_cmd=()
+    if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+        if command -v sudo >/dev/null 2>&1; then
+            sudo_cmd=("sudo")
+        else
+            return 1
+        fi
+    fi
+
+    case "$pm" in
+        apt-get)
+            "${sudo_cmd[@]}" apt-get update && "${sudo_cmd[@]}" apt-get install -y wl-clipboard
+            ;;
+        dnf)
+            "${sudo_cmd[@]}" dnf install -y wl-clipboard
+            ;;
+        pacman)
+            "${sudo_cmd[@]}" pacman -S --noconfirm wl-clipboard
+            ;;
+        zypper)
+            "${sudo_cmd[@]}" zypper --non-interactive install wl-clipboard
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+##
+# 메인 후처리 흐름: Linux Wayland 세션 + wl-copy 미설치 시에만 wl-clipboard 설치를 지원합니다.
+#
+# @return 0: 정상 완료 (패키지 미설치 시에도 도구 본체 설치를 실패시키지 않음)
+##
+main() {
+    local os_name
+    os_name="$(uname -s 2>/dev/null || echo "")"
+    if [[ "$os_name" != "Linux" ]]; then
+        exit 0
+    fi
+
+    # Wayland 세션이 아니면(SSH/헤드리스 서버/순수 X11) 불필요하므로 즉시 종료
+    if [[ -z "${WAYLAND_DISPLAY:-}" && "${XDG_SESSION_TYPE:-}" != "wayland" ]]; then
+        exit 0
+    fi
+
+    # 이미 설치되어 있으면 멱등 종료
+    if command -v wl-copy >/dev/null 2>&1; then
+        printf " - [post-install] wl-clipboard(wl-copy)가 이미 설치되어 있습니다.\n"
+        exit 0
+    fi
+
+    local pm_info pm_name install_cmd
+    if ! pm_info="$(detect_wl_clipboard_pm)"; then
+        local msg=" - [git-signkey] Wayland 세션 감지됨: 터미널/네이티브 Wayland 앱 복사를 위해 'wl-clipboard' 수동 설치가 필요합니다."
+        printf "%s\n" "$msg"
+        append_notice "$msg"
+        exit 0
+    fi
+
+    pm_name="${pm_info%%|*}"
+    install_cmd="${pm_info#*|}"
+
+    local should_install=false
+    if [[ "${SCIECTL_AUTO_YES:-false}" == "true" ]]; then
+        if [[ "${EUID:-$(id -u)}" -eq 0 ]] || (command -v sudo >/dev/null 2>&1 && (sudo -n true >/dev/null 2>&1 || [[ -t 0 ]])); then
+            should_install=true
+        fi
+    elif [[ -t 0 ]]; then
+        printf "\n - [git-signkey] Wayland 세션이 감지되었습니다.\n"
+        printf "   GNOME Terminal / Terminator 등 네이티브 Wayland 앱 붙여넣기 호환을 위해\n"
+        printf "   'wl-clipboard'(%s) 설치를 권장합니다.\n" "$install_cmd"
+        local reply=""
+        read -r -p "   지금 설치하시겠습니까? [Y/n]: " reply || reply="n"
+        case "${reply,,}" in
+            ""|"y"|"yes")
+                should_install=true
+                ;;
+            *)
+                should_install=false
+                ;;
+        esac
+    fi
+
+    if [[ "$should_install" == "true" ]]; then
+        printf " - [post-install] wl-clipboard 설치 중 (%s)...\n" "$pm_name"
+        if install_wl_clipboard "$pm_name" && command -v wl-copy >/dev/null 2>&1; then
+            printf " - [post-install] wl-clipboard 설치 완료 (Wayland 네이티브 복사 활성화).\n"
+            append_notice " - [git-signkey] wl-clipboard 설치 완료: Wayland/XWayland 앱 모두에서 복사·붙여넣기가 동작합니다."
+            exit 0
+        fi
+        local fail_msg=" - [git-signkey] wl-clipboard 자동 설치 실패 — 수동 실행 필요: ${install_cmd}"
+        printf "%s\n" "$fail_msg" >&2
+        append_notice "$fail_msg"
+        exit 0
+    fi
+
+    local guide_msg=" - [git-signkey] Wayland 네이티브 앱(GNOME Terminal/Terminator) 복사 호환을 위해 설치 권장: ${install_cmd}"
+    printf "%s\n" "$guide_msg"
+    append_notice "$guide_msg"
+    exit 0
+}
+
+main "$@"
+exit 0
