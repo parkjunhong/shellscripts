@@ -27,6 +27,7 @@ shellscripts/git/
 ├── git-pull-all/                  # 다중 저장소 git pull 일괄 최신화
 ├── git-push-after-sync/           # 파일 동기화 후 커밋/푸시 및 실패 시 자동 롤백
 ├── git-push-all/                  # 다중 저장소 일괄 커밋/푸시 및 브랜치 머지
+├── git-signkey/                   # GitHub/GitLab SSH Signing Key 생성·확인·복사 TUI 도구
 ├── git-status-all/                # 다중 저장소 작업 트리 상태 일괄 모니터링
 └── git-tags/                      # 표준 명명 규칙 기반 태그 일괄 생성 및 푸시
 ```
@@ -53,6 +54,7 @@ shellscripts/git/
 | **git-commit** | [`git-commit/`](git-commit/git-commit) | 커밋+푸시(`push`), 커밋 취소(`cancel`), 언스테이징(`unstaged`), 롤백(`rollback`) 통합 관리 | ✅ 지원 | [상세보기](git-commit/README.md) |
 | **git-tags** | [`git-tags/`](git-tags/git-tags) | 표준 명명 규칙(`<prefix>-<type>-<YYYYMMDD>`) 기반 Annotated Tag 일괄 생성 및 푸시 | ✅ 지원 | [상세보기](git-tags/README.md) |
 | **git-config** | [`git-config/`](git-config/git-config) | 현재 저장소의 로컬 사용자 이름(`user.name`)과 이메일(`user.email`) 설정 | ❌ 미지원 | [상세보기](git-config/README.md) |
+| **git-signkey** | [`git-signkey/`](git-signkey/git-signkey) | GitHub/GitLab(자가구축 포함) SSH Signing Key 생성·확인·복사 및 설정·충돌 안내 TUI 도구 | ✅ 지원 | [상세보기](git-signkey/README.md) |
 | **git-modify** | [`git-modify/`](git-modify/git-modify) | 다중 저장소 원격 URL(`remote.origin.url`) 및 사용자 정보(`userinfo`) 일괄 변경 | ✅ 지원 | [상세보기](git-modify/README.md) |
 
 ### 3. 🔄 다중 저장소 일괄 배치 작업 (Multi-Repo Batch Operations)
@@ -111,6 +113,7 @@ sciectl install --tool git/git-pull --target local
 sciectl install --tool git/git-pull-all --target local
 sciectl install --tool git/git-push-after-sync --target local
 sciectl install --tool git/git-push-all --target local
+sciectl install --tool git/git-signkey --target local
 sciectl install --tool git/git-status-all --target local
 sciectl install --tool git/git-tags --target local
 
@@ -131,6 +134,7 @@ sciectl install --tool git/git-pull --target global
 sciectl install --tool git/git-pull-all --target global
 sciectl install --tool git/git-push-after-sync --target global
 sciectl install --tool git/git-push-all --target global
+sciectl install --tool git/git-signkey --target global
 sciectl install --tool git/git-status-all --target global
 sciectl install --tool git/git-tags --target global
 ```
