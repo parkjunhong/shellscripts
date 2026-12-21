@@ -1,0 +1,2423 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+# ==============================================================================
+# @author       : parkjunhong77@gmail.com
+# @title        : git-signkey: GitHub/GitLab SSH Signing Key 생성·확인·복사 및 설정 안내 TUI 도구
+# @description  : Git 커밋/태그 서명용 SSH 키 생성(--dry-run 지원), 웹 Title 자동 제안, 키 내용 확인/클립보드 복사(OSC 52 포함), GitHub/GitLab(자가구축 포함) 웹 등록 안내 및 Git Global/Local 설정 충돌 진단을 제공하는 Python 3 표준 라이브러리 전용 TUI/CLI 도구
+# @license      : Apache License 2.0
+# @since        : 2026-12-21
+# @desc         : support Python 3.8+, RHEL 7+/8+/9+, Oracle Linux 7+/8+, Ubuntu 20.04+/22.04+/24.04+, CentOS 7+, macOS
+# @installation : sciectl install --tool git/git-signkey --target local
+# ==============================================================================
+
+from __future__ import annotations
+
+import argparse
+import base64
+from dataclasses import dataclass, field
+import locale
+import os
+from pathlib import Path
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import unicodedata
+
+
+SCRIPT_FILE_VERSION = "2026.12.21.1"
+AUTHOR_EMAIL = "parkjunhong77@gmail.com"
+ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
+TOOL_NAME = "git-signkey"
+FILENAME = os.path.basename(sys.argv[0]) or TOOL_NAME
+
+DEFAULT_KEY_DIR = "~/.ssh"
+DEFAULT_KEY_NAME = "antigravity-github-signing-key"
+DEFAULT_KEY_TYPE = "ed25519"
+SUPPORTED_PLATFORMS = ("github", "gitlab", "gitlab-self")
+PLATFORM_LABELS: Dict[str, str] = {
+    "github": "GitHub (github.com)",
+    "gitlab": "GitLab.com (SaaS)",
+    "gitlab-self": "GitLab (Self-Hosted)",
+}
+PLATFORM_SHORT_LABELS: Dict[str, str] = {
+    "github": "GitHub",
+    "gitlab": "GitLab.com",
+    "gitlab-self": "GitLab-Self",
+}
+SUPPORTED_KEY_TYPES = ("ed25519", "rsa", "ecdsa")
+KEY_TYPE_LABELS: Dict[str, str] = {
+    "ed25519": "ed25519 (권장)",
+    "rsa": "rsa (4096-bit)",
+    "ecdsa": "ecdsa (256-bit)",
+}
+
+# 키 이름 -> 웹 등록용 Title 스마트 변환 시 고유명사 대소문자 매핑
+_TITLE_PROPER_NOUNS: Dict[str, str] = {
+    "github": "GitHub",
+    "gitlab": "GitLab",
+    "gitea": "Gitea",
+    "ssh": "SSH",
+    "gpg": "GPG",
+    "pgp": "PGP",
+    "ai": "AI",
+    "cli": "CLI",
+    "api": "API",
+    "ci": "CI",
+    "cd": "CD",
+    "id": "ID",
+    "url": "URL",
+    "mac": "Mac",
+    "macos": "macOS",
+    "linux": "Linux",
+    "wsl": "WSL",
+    "devops": "DevOps",
+    "openai": "OpenAI",
+    "claude": "Claude",
+    "gemini": "Gemini",
+    "antigravity": "Antigravity",
+    "rsa": "RSA",
+    "ecdsa": "ECDSA",
+    "ed25519": "Ed25519",
+}
+
+_ANSI_ESC_RE = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|O.|.)")
+_SGR_MOUSE_RE = re.compile(rb"^\x1b\[<(\d+);(\d+);(\d+)([Mm])")
+_CSI_SEQ_RE = re.compile(rb"^\x1b\[([0-9;?]*)([A-Za-z~])")
+_KEY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+_TERMINAL_RESTORE_SEQ = (
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?2004l"
+    "\x1b[?7h\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l"
+)
+
+# 한글 2벌식 / 자모 단축키 -> ASCII 매핑
+_NON_ASCII_SHORTCUT_TO_ASCII: Dict[str, str] = {
+    "ㅂ": "q", "ㅃ": "Q",
+    "ㅈ": "w", "ㅉ": "W",
+    "ㄷ": "e", "ㄸ": "E",
+    "ㄱ": "r", "ㄲ": "R",
+    "ㅅ": "t", "ㅆ": "T",
+    "ㅁ": "a", "ㄴ": "s", "ㅇ": "d", "ㄹ": "f", "ㅎ": "g",
+    "ㅋ": "z", "ㅌ": "x", "ㅊ": "c", "ㅍ": "v",
+    "ㅛ": "y", "ㅕ": "u", "ㅑ": "i", "ㅐ": "o", "ㅒ": "O", "ㅔ": "p", "ㅖ": "P",
+    "ㅗ": "h", "ㅓ": "j", "ㅏ": "k", "ㅣ": "l",
+    "ㅠ": "b", "ㅜ": "n", "ㅡ": "m",
+    "\u1100": "r", "\u1101": "R", "\u1102": "s", "\u1103": "e", "\u1104": "E",
+    "\u1105": "f", "\u1106": "a", "\u1107": "q", "\u1108": "Q", "\u1109": "t",
+    "\u110a": "T", "\u110b": "d", "\u110c": "w", "\u110d": "W", "\u110e": "c",
+    "\u110f": "z", "\u1110": "x", "\u1111": "v", "\u1112": "g",
+    "\u1161": "k", "\u1162": "o", "\u1163": "i", "\u1164": "O", "\u1165": "j",
+    "\u1166": "p", "\u1167": "u", "\u1168": "P", "\u1169": "h", "\u116d": "y",
+    "\u116e": "n", "\u1172": "b", "\u1173": "m", "\u1175": "l",
+}
+
+
+# ==============================================================================
+# [Data Models]
+# ==============================================================================
+
+
+@dataclass
+class SignKeyConfig:
+    """SSH Signing Key 생성 및 안내에 사용되는 설정 데이터 모델."""
+
+    platform: str = "github"
+    host: str = "github.com"
+    key_name: str = DEFAULT_KEY_NAME
+    web_title: str = ""
+    email: str = ""
+    key_dir: str = DEFAULT_KEY_DIR
+    key_type: str = DEFAULT_KEY_TYPE
+    passphrase: str = ""
+    dry_run: bool = True
+    force: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.web_title:
+            self.web_title = suggest_title_from_key_name(self.key_name)
+        if not self.host:
+            self.host = default_host_for_platform(self.platform)
+
+    def resolved_dir(self) -> Path:
+        raw = self.key_dir.strip() or DEFAULT_KEY_DIR
+        return Path(os.path.expandvars(os.path.expanduser(raw)))
+
+    def private_key_path(self) -> Path:
+        return self.resolved_dir() / self.key_name.strip()
+
+    def public_key_path(self) -> Path:
+        return self.resolved_dir() / f"{self.key_name.strip()}.pub"
+
+    def display_dir(self) -> str:
+        raw = str(self.resolved_dir())
+        home = str(Path.home())
+        if raw == home:
+            return "~"
+        if raw.startswith(home + os.sep):
+            return "~" + raw[len(home):]
+        return raw
+
+    def display_private_path(self) -> str:
+        return f"{self.display_dir()}/{self.key_name.strip()}"
+
+    def display_public_path(self) -> str:
+        return f"{self.display_dir()}/{self.key_name.strip()}.pub"
+
+    def clean_host(self) -> str:
+        return normalize_host(self.platform, self.host)
+
+    def comment(self) -> str:
+        email = self.email.strip()
+        name = self.key_name.strip()
+        if email and name:
+            return f"{email} ({name})"
+        return email or name or "git-signing-key"
+
+
+@dataclass
+class KeyGenerationResult:
+    """SSH Signing Key 생성 또는 Dry-Run 실행 결과."""
+
+    ok: bool
+    dry_run: bool
+    message: str
+    command: List[str] = field(default_factory=list)
+    command_display: str = ""
+    private_key_path: str = ""
+    public_key_path: str = ""
+    private_key_content: str = ""
+    public_key_content: str = ""
+    fingerprint: str = ""
+    exists_warning: bool = False
+    error_detail: str = ""
+    generated_at: str = ""
+
+
+@dataclass
+class GitConflictReport:
+    """현재 시스템의 Git Global / Local 설정 점검 결과."""
+
+    in_git_repo: bool = False
+    repo_root: str = ""
+    global_gpg_format: str = ""
+    global_signingkey: str = ""
+    global_gpgsign: str = ""
+    global_tag_gpgsign: str = ""
+    global_user_email: str = ""
+    global_user_name: str = ""
+    local_gpg_format: str = ""
+    local_signingkey: str = ""
+    local_gpgsign: str = ""
+    local_user_email: str = ""
+    warnings: List[str] = field(default_factory=list)
+
+
+# ==============================================================================
+# [Utility & Domain Logic]
+# ==============================================================================
+
+
+def suggest_title_from_key_name(key_name: str) -> str:
+    """키 이름(예: antigravity-github-signing-key)을 웹 Title 형태로 자동 제안합니다."""
+    raw = (key_name or "").strip()
+    if not raw:
+        return ""
+    tokens = [tok for tok in re.split(r"[-_.\s]+", raw) if tok]
+    if not tokens:
+        return raw
+    converted: List[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in _TITLE_PROPER_NOUNS:
+            converted.append(_TITLE_PROPER_NOUNS[low])
+        elif tok.isupper() and len(tok) <= 4:
+            converted.append(tok)
+        else:
+            converted.append(tok[0].upper() + tok[1:])
+    return " ".join(converted)
+
+
+def default_host_for_platform(platform: str) -> str:
+    if platform == "github":
+        return "github.com"
+    if platform == "gitlab":
+        return "gitlab.com"
+    return "gitlab.example.com"
+
+
+def normalize_host(platform: str, raw_host: str) -> str:
+    """플랫폼과 입력 호스트(URL 포함 가능)에서 정규화된 호스트명(및 포트)을 추출합니다."""
+    h = (raw_host or "").strip()
+    if not h:
+        return default_host_for_platform(platform)
+    h = re.sub(r"^https?://", "", h, flags=re.IGNORECASE)
+    h = h.split("/", 1)[0].strip()
+    return h or default_host_for_platform(platform)
+
+
+def validate_config(cfg: SignKeyConfig) -> List[str]:
+    """키 생성 전 입력값을 검증하고 오류 메시지 목록을 반환합니다."""
+    errors: List[str] = []
+    if cfg.platform not in SUPPORTED_PLATFORMS:
+        errors.append(f"지원하지 않는 플랫폼입니다: {cfg.platform}")
+    if cfg.platform == "gitlab-self":
+        host = cfg.clean_host()
+        if not host or " " in host or host == "gitlab.example.com":
+            errors.append("자가구축 GitLab 호스트 도메인을 정확히 입력해 주세요. (예: gitlab.company.co.kr)")
+    name = cfg.key_name.strip()
+    if not name:
+        errors.append("키 이름을 입력해 주세요. (예: antigravity-github-signing-key)")
+    elif not _KEY_NAME_RE.match(name):
+        errors.append("키 이름은 영문/숫자로 시작하며 영문, 숫자, '-', '_', '.'만 사용할 수 있습니다.")
+    email = cfg.email.strip()
+    if not email:
+        errors.append("이메일을 입력해 주세요. (GitHub/GitLab 등록 이메일과 일치 권장)")
+    elif not _EMAIL_RE.match(email):
+        errors.append(f"올바른 이메일 형식이 아닙니다: {email}")
+    if cfg.key_type not in SUPPORTED_KEY_TYPES:
+        errors.append(f"지원하지 않는 알고리즘입니다: {cfg.key_type}")
+    key_dir = cfg.key_dir.strip()
+    if not key_dir:
+        errors.append("저장 디렉토리를 입력해 주세요. (기본값: ~/.ssh)")
+    return errors
+
+
+def _run_cmd(cmd: Sequence[str], timeout: int = 10) -> subprocess.CompletedProcess:
+    """shell=False로 외부 명령어를 안전하게 실행합니다."""
+    return subprocess.run(
+        list(cmd),
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def _git_config_get(scope: str, key: str) -> str:
+    """git config 값을 조회합니다. scope: 'global' 또는 'local'."""
+    if not shutil.which("git"):
+        return ""
+    try:
+        proc = _run_cmd(["git", "config", f"--{scope}", "--get", key], timeout=5)
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return ""
+
+
+def detect_git_user_email() -> str:
+    """현재 저장소(local) 또는 전역(global) Git 이메일을 감지합니다."""
+    local_email = _git_config_get("local", "user.email")
+    if local_email:
+        return local_email
+    global_email = _git_config_get("global", "user.email")
+    if global_email:
+        return global_email
+    return ""
+
+
+def inspect_git_conflicts(cfg: SignKeyConfig) -> GitConflictReport:
+    """현재 로컬 환경의 Git Global/Local 서명 설정을 점검해 충돌 가능 요소를 진단합니다."""
+    report = GitConflictReport()
+    if not shutil.which("git"):
+        report.warnings.append("git 명령을 찾을 수 없어 현재 환경 설정 자동 진단을 건너뜁니다.")
+        return report
+
+    try:
+        top = _run_cmd(["git", "rev-parse", "--show-toplevel"], timeout=5)
+        if top.returncode == 0 and top.stdout.strip():
+            report.in_git_repo = True
+            report.repo_root = top.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    report.global_gpg_format = _git_config_get("global", "gpg.format")
+    report.global_signingkey = _git_config_get("global", "user.signingkey")
+    report.global_gpgsign = _git_config_get("global", "commit.gpgsign")
+    report.global_tag_gpgsign = _git_config_get("global", "tag.gpgsign")
+    report.global_user_email = _git_config_get("global", "user.email")
+    report.global_user_name = _git_config_get("global", "user.name")
+
+    if report.in_git_repo:
+        report.local_gpg_format = _git_config_get("local", "gpg.format")
+        report.local_signingkey = _git_config_get("local", "user.signingkey")
+        report.local_gpgsign = _git_config_get("local", "commit.gpgsign")
+        report.local_user_email = _git_config_get("local", "user.email")
+
+    # 실제 충돌 진단
+    if report.global_gpg_format and report.global_gpg_format.lower() != "ssh":
+        report.warnings.append(
+            f"[충돌] Global gpg.format='{report.global_gpg_format}' 설정됨 -> SSH 서명 사용 시 'ssh'로 재정의 필요"
+        )
+    if report.global_signingkey and not report.global_signingkey.endswith(f"{cfg.key_name}.pub"):
+        report.warnings.append(
+            f"[주의] Global user.signingkey가 이미 설정되어 있습니다: {report.global_signingkey}"
+        )
+    if report.global_signingkey and not report.global_gpg_format:
+        report.warnings.append(
+            "[충돌] Global user.signingkey는 있으나 gpg.format 미지정(기본 OpenPGP) -> SSH 키 해석 실패 가능"
+        )
+    if report.global_user_email and cfg.email.strip() and report.global_user_email.lower() != cfg.email.strip().lower():
+        report.warnings.append(
+            f"[주의] Global user.email({report.global_user_email})과 입력 이메일({cfg.email.strip()})이 다릅니다."
+        )
+    if report.in_git_repo and report.local_user_email and cfg.email.strip():
+        if report.local_user_email.lower() != cfg.email.strip().lower():
+            report.warnings.append(
+                f"[충돌] 현재 저장소 Local user.email({report.local_user_email})이 입력 이메일({cfg.email.strip()})과 다릅니다."
+            )
+    if report.global_gpgsign.lower() == "true" and not report.global_signingkey:
+        report.warnings.append(
+            "[충돌] Global commit.gpgsign=true인데 user.signingkey가 비어 있어 커밋이 실패할 수 있습니다."
+        )
+    return report
+
+
+def build_ssh_keygen_command(cfg: SignKeyConfig, for_display: bool = False) -> List[str]:
+    """ssh-keygen 실행 인자 리스트를 생성합니다."""
+    priv_path = str(cfg.private_key_path())
+    cmd: List[str] = ["ssh-keygen", "-t", cfg.key_type]
+    if cfg.key_type == "rsa":
+        cmd.extend(["-b", "4096"])
+    elif cfg.key_type == "ecdsa":
+        cmd.extend(["-b", "256"])
+    cmd.extend(["-C", cfg.comment(), "-f", priv_path])
+    if for_display:
+        masked_pw = "****" if cfg.passphrase else ""
+        cmd.extend(["-N", masked_pw])
+    else:
+        cmd.extend(["-N", cfg.passphrase])
+    return cmd
+
+
+def format_command_display(cmd: Sequence[str]) -> str:
+    return " ".join(shlex.quote(part) for part in cmd)
+
+
+def get_key_fingerprint(pub_path: Path) -> str:
+    """공개키 파일의 SHA256 Fingerprint를 조회합니다."""
+    if not pub_path.is_file() or not shutil.which("ssh-keygen"):
+        return ""
+    try:
+        proc = _run_cmd(["ssh-keygen", "-lf", str(pub_path)], timeout=5)
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return ""
+
+
+def generate_signing_key(cfg: SignKeyConfig) -> KeyGenerationResult:
+    """SSH Signing Key를 생성하거나 --dry-run으로 실행 계획을 반환합니다."""
+    errors = validate_config(cfg)
+    if errors:
+        return KeyGenerationResult(
+            ok=False,
+            dry_run=cfg.dry_run,
+            message=errors[0],
+            error_detail="\n".join(f"- {err}" for err in errors),
+        )
+
+    priv_path = cfg.private_key_path()
+    pub_path = cfg.public_key_path()
+    cmd_real = build_ssh_keygen_command(cfg, for_display=False)
+    cmd_disp = format_command_display(build_ssh_keygen_command(cfg, for_display=True))
+    now_ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    exists = priv_path.exists() or pub_path.exists()
+
+    if cfg.dry_run:
+        msg = "Dry-Run 완료 (실제 파일은 생성되지 않았습니다)."
+        if exists:
+            msg = "Dry-Run 완료 — 주의: 동일 이름의 키 파일이 이미 존재합니다."
+        return KeyGenerationResult(
+            ok=True,
+            dry_run=True,
+            message=msg,
+            command=cmd_real,
+            command_display=cmd_disp,
+            private_key_path=str(priv_path),
+            public_key_path=str(pub_path),
+            exists_warning=exists,
+            generated_at=now_ts,
+        )
+
+    if not shutil.which("ssh-keygen"):
+        return KeyGenerationResult(
+            ok=False,
+            dry_run=False,
+            message="ssh-keygen 명령어를 찾을 수 없습니다.",
+            error_detail="OpenSSH 클라이언트 패키지(openssh-client / openssh-clients) 설치 여부를 확인해 주세요.",
+            command_display=cmd_disp,
+        )
+
+    if exists and not cfg.force:
+        return KeyGenerationResult(
+            ok=False,
+            dry_run=False,
+            message=f"기존 키 파일이 이미 존재합니다: {cfg.display_private_path()}",
+            error_detail="덮어쓰기를 방지했습니다. 다른 키 이름을 지정하거나 강제 덮어쓰기(force)를 확인해 주세요.",
+            command_display=cmd_disp,
+            private_key_path=str(priv_path),
+            public_key_path=str(pub_path),
+            exists_warning=True,
+        )
+
+    target_dir = cfg.resolved_dir()
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(target_dir, 0o700)
+        except OSError:
+            pass
+    except OSError as exc:
+        return KeyGenerationResult(
+            ok=False,
+            dry_run=False,
+            message=f"디렉토리 생성 실패: {target_dir}",
+            error_detail=str(exc),
+            command_display=cmd_disp,
+        )
+
+    if exists and cfg.force:
+        try:
+            if priv_path.exists():
+                priv_path.unlink()
+            if pub_path.exists():
+                pub_path.unlink()
+        except OSError as exc:
+            return KeyGenerationResult(
+                ok=False,
+                dry_run=False,
+                message="기존 키 파일 삭제 중 오류가 발생했습니다.",
+                error_detail=str(exc),
+                command_display=cmd_disp,
+            )
+
+    try:
+        proc = _run_cmd(cmd_real, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return KeyGenerationResult(
+            ok=False,
+            dry_run=False,
+            message="ssh-keygen 실행 중 오류가 발생했습니다.",
+            error_detail=str(exc),
+            command_display=cmd_disp,
+        )
+
+    if proc.returncode != 0:
+        return KeyGenerationResult(
+            ok=False,
+            dry_run=False,
+            message="ssh-keygen 키 생성에 실패했습니다.",
+            error_detail=(proc.stderr or proc.stdout or "").strip(),
+            command_display=cmd_disp,
+        )
+
+    try:
+        os.chmod(priv_path, 0o600)
+        if pub_path.exists():
+            os.chmod(pub_path, 0o644)
+    except OSError:
+        pass
+
+    priv_content = ""
+    pub_content = ""
+    try:
+        priv_content = priv_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        pass
+    try:
+        pub_content = pub_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+
+    fp = get_key_fingerprint(pub_path)
+    return KeyGenerationResult(
+        ok=True,
+        dry_run=False,
+        message=f"Signing Key 생성 완료: {cfg.display_private_path()}",
+        command=cmd_real,
+        command_display=cmd_disp,
+        private_key_path=str(priv_path),
+        public_key_path=str(pub_path),
+        private_key_content=priv_content,
+        public_key_content=pub_content,
+        fingerprint=fp,
+        generated_at=now_ts,
+    )
+
+
+def get_platform_key_url(cfg: SignKeyConfig) -> str:
+    """선택된 플랫폼의 SSH Signing Key 웹 등록 URL을 반환합니다."""
+    if cfg.platform == "github":
+        return "https://github.com/settings/ssh/new"
+    host = cfg.clean_host()
+    if cfg.platform == "gitlab":
+        return "https://gitlab.com/-/user_settings/ssh_keys"
+    return f"https://{host}/-/user_settings/ssh_keys"
+
+
+def build_web_guide_lines(cfg: SignKeyConfig) -> List[Tuple[str, str]]:
+    """웹 설정 등록 안내 라인 목록(text, style_role)을 생성합니다."""
+    url = get_platform_key_url(cfg)
+    title = cfg.web_title.strip() or suggest_title_from_key_name(cfg.key_name)
+    lines: List[Tuple[str, str]] = []
+
+    if cfg.platform == "github":
+        lines.extend([
+            ("■ GitHub (github.com) SSH Signing Key 등록 방법", "heading"),
+            ("", "normal"),
+            (f"  1. 브라우저에서 접속: {url}", "accent"),
+            ("     (경로: 우측 상단 프로필 → Settings → SSH and GPG keys → New SSH key)", "dim"),
+            (f"  2. Title 입력: {title}", "ok"),
+            ("  3. Key type 선택: ★ 반드시 'Signing Key' 선택!", "warn"),
+            ("     (기본값 'Authentication Key'로 등록하면 커밋이 Verified 되지 않음)", "warn"),
+            ("  4. Key 본문: [2]공개키 탭에서 복사한 '.pub' 전체 내용 붙여넣기", "normal"),
+            ("  5. 'Add SSH key' 버튼 클릭 후 비밀번호/2FA 확인 완료", "normal"),
+            ("", "normal"),
+            ("  [체크] 커밋 이메일 확인:", "heading"),
+            (f"    - GitHub Settings → Emails에 '{cfg.email or '<email>'}'이 등록·인증되어야 함", "normal"),
+            ("    - 인증된 이메일과 git config user.email이 다르면 Verified 배지 미표시", "dim"),
+        ])
+    elif cfg.platform == "gitlab":
+        lines.extend([
+            ("■ GitLab.com (SaaS) SSH Signing Key 등록 방법", "heading"),
+            ("", "normal"),
+            (f"  1. 브라우저에서 접속: {url}", "accent"),
+            ("     (경로: 좌측 프로필 → Edit profile → SSH Keys → Add new key)", "dim"),
+            ("  2. Key 본문: [2]공개키 탭에서 복사한 '.pub' 전체 내용 붙여넣기", "normal"),
+            (f"  3. Title 입력: {title}", "ok"),
+            ("  4. Usage type 선택: ★ 'Signing' 또는 'Authentication & Signing'", "warn"),
+            ("     (Authentication 전용 등록 시 커밋 서명 검증 실패)", "warn"),
+            ("  5. Expiration date: 조직 정책에 맞게 지정 (만료 전 교체 권장)", "normal"),
+            ("  6. 'Add key' 버튼 클릭 완료", "normal"),
+            ("", "normal"),
+            ("  [체크] 커밋 이메일 확인:", "heading"),
+            (f"    - GitLab Profile → Emails에 '{cfg.email or '<email>'}'이 Verified 상태여야 함", "normal"),
+        ])
+    else:
+        host = cfg.clean_host()
+        lines.extend([
+            (f"■ GitLab Self-Hosted ({host}) SSH Signing Key 등록 방법", "heading"),
+            ("", "normal"),
+            (f"  1. 최신 버전(16.x+) URL: https://{host}/-/user_settings/ssh_keys", "accent"),
+            (f"     구버전(15.x 이하) URL: https://{host}/-/profile/keys", "dim"),
+            ("     (사내 사설 인증서/HTTP 사용 시 프로토콜을 환경에 맞게 변경)", "dim"),
+            ("  2. Key 본문: [2]공개키 탭에서 복사한 '.pub' 전체 내용 붙여넣기", "normal"),
+            (f"  3. Title 입력: {title}", "ok"),
+            ("  4. Usage type 선택: ★ 'Signing' 또는 'Authentication & Signing'", "warn"),
+            ("     ※ GitLab 15.7 이상에서만 SSH 커밋 서명 검증이 공식 지원됩니다.", "dim"),
+            ("  5. Expiration date 설정 후 'Add key' 버튼 클릭", "normal"),
+            ("", "normal"),
+            ("  [참고] git 원격 주소와 host 일치 확인:", "heading"),
+            (f"    - 현재 호스트: {host}", "normal"),
+            ("    - SSH 인증용 키와 Signing Key를 분리 관리하면 회수·교체가 안전합니다.", "dim"),
+        ])
+
+    lines.extend([
+        ("", "normal"),
+        ("■ GitHub / GitLab 모두 등록 후 공통 확인 포인트", "heading"),
+        ("  - 웹 화면의 SHA256 Fingerprint가 [1]요약 탭의 지문과 일치하는지 대조", "normal"),
+        ("  - 동일 키를 Authentication/Signing 둘 다에 쓰려면 별도 등록 또는 유형 지정", "dim"),
+    ])
+    return lines
+
+
+def build_local_git_commands(cfg: SignKeyConfig) -> str:
+    """프로젝트별(Local) Git SSH 서명 설정 명령 스니펫."""
+    pub = cfg.display_public_path()
+    email = cfg.email.strip() or "your.email@example.com"
+    return "\n".join([
+        f'git config --local user.email "{email}"',
+        "git config --local gpg.format ssh",
+        f'git config --local user.signingkey "{pub}"',
+        "git config --local commit.gpgsign true",
+        "git config --local tag.gpgsign true",
+    ])
+
+
+def build_global_git_commands(cfg: SignKeyConfig) -> str:
+    """전역(Global) Git SSH 서명 설정 명령 스니펫."""
+    pub = cfg.display_public_path()
+    email = cfg.email.strip() or "your.email@example.com"
+    return "\n".join([
+        f'git config --global user.email "{email}"',
+        "git config --global gpg.format ssh",
+        f'git config --global user.signingkey "{pub}"',
+        "git config --global commit.gpgsign true",
+        "git config --global tag.gpgsign true",
+        'git config --global gpg.ssh.allowedSignersFile "~/.config/git/allowed_signers"',
+    ])
+
+
+def build_allowed_signers_entry(cfg: SignKeyConfig, pub_content: str) -> str:
+    email = cfg.email.strip() or "your.email@example.com"
+    pub_line = pub_content.strip() or f"<여기에_{cfg.key_name}.pub_내용>"
+    return f'{email} namespaces="git" {pub_line}'
+
+
+def build_includeif_snippet(cfg: SignKeyConfig) -> str:
+    """Global 충돌을 회피하기 위한 ~/.gitconfig includeIf 예시 스니펫."""
+    host = cfg.clean_host()
+    slug = re.sub(r"[^a-z0-9]+", "-", cfg.platform.lower()).strip("-")
+    if cfg.platform == "gitlab-self":
+        slug = re.sub(r"[^a-z0-9]+", "-", host.lower()).strip("-") or "gitlab-self"
+    email = cfg.email.strip() or "your.email@example.com"
+    pub = cfg.display_public_path()
+    return "\n".join([
+        f"# 1) ~/.gitconfig 에 조건부 include 추가 (추천: 다중 계정/플랫폼)",
+        f'[includeIf "hasconfig:remote.*.url:*{host}*"]',
+        f"    path = ~/.gitconfig-{slug}",
+        "# (또는 디렉토리 기반 분기)",
+        f'[includeIf "gitdir:~/dev/{slug}/"]',
+        f"    path = ~/.gitconfig-{slug}",
+        "",
+        f"# 2) ~/.gitconfig-{slug} 파일 내용",
+        "[user]",
+        f"    email = {email}",
+        f"    signingkey = {pub}",
+        "[gpg]",
+        "    format = ssh",
+        "[commit]",
+        "    gpgsign = true",
+        "[tag]",
+        "    gpgsign = true",
+    ])
+
+
+def build_claude_agent_snippet(cfg: SignKeyConfig, priv_content: str = "") -> str:
+    """AI Agent(Claude 작업공간 등)에 비밀키를 배치할 때 쓰는 쉘 명령 예시."""
+    priv_path = cfg.display_private_path()
+    pub_path = cfg.display_public_path()
+    key_body = "<[3]비밀키 탭의 [복사] 버튼으로 복사한 내용 붙여넣기>"
+    if priv_content:
+        key_body = "<복사된 비밀키 내용 붙여넣기 (보안상 예시에서는 생략)>"
+    return "\n".join([
+        "# AI Agent (Claude 작업공간 등)에서 Signing Key 배치",
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh",
+        f"cat <<'EOF' > {priv_path}",
+        key_body,
+        "EOF",
+        f"chmod 600 {priv_path}",
+        f"ssh-keygen -y -f {priv_path} > {pub_path} && chmod 644 {pub_path}",
+    ])
+
+
+def build_git_guide_lines(cfg: SignKeyConfig, conflict: GitConflictReport, pub_content: str) -> List[Tuple[str, str]]:
+    """탭 [5] Git 설정 & Global 충돌 요소 안내 라인 목록을 생성합니다."""
+    lines: List[Tuple[str, str]] = [
+        ("■ 0. 현재 환경 자동 진단 결과", "heading"),
+    ]
+    if conflict.warnings:
+        for w in conflict.warnings:
+            lines.append((f"  ! {w}", "warn"))
+    else:
+        lines.append(("  ✓ 현재 감지된 즉시 충돌 항목이 없습니다.", "ok"))
+
+    if conflict.global_signingkey or conflict.global_gpg_format or conflict.global_user_email:
+        lines.append((
+            f"  [Global 현재값] email={conflict.global_user_email or '-'} | "
+            f"format={conflict.global_gpg_format or '(미지정)'} | "
+            f"gpgsign={conflict.global_gpgsign or '-'}",
+            "dim",
+        ))
+        if conflict.global_signingkey:
+            lines.append((f"                  signingkey={conflict.global_signingkey}", "dim"))
+    if conflict.in_git_repo:
+        lines.append((f"  [현재 저장소]   {conflict.repo_root}", "dim"))
+        if conflict.local_signingkey or conflict.local_gpg_format or conflict.local_user_email:
+            lines.append((
+                f"  [Local 현재값]  email={conflict.local_user_email or '-'} | "
+                f"format={conflict.local_gpg_format or '(상속)'} | "
+                f"signingkey={conflict.local_signingkey or '(상속)'}",
+                "dim",
+            ))
+
+    lines.extend([
+        ("", "normal"),
+        ("■ 1. 프로젝트 내 설정 (--local, 권장: 다중 계정/플랫폼)", "heading"),
+    ])
+    for cmd_line in build_local_git_commands(cfg).splitlines():
+        lines.append((f"  {cmd_line}", "accent"))
+
+    lines.extend([
+        ("", "normal"),
+        ("■ 2. 전역 설정 (--global, 단일 계정 환경용)", "heading"),
+    ])
+    for cmd_line in build_global_git_commands(cfg).splitlines():
+        lines.append((f"  {cmd_line}", "normal"))
+
+    lines.extend([
+        ("", "normal"),
+        ("■ 3. 로컬 검증용 allowed_signers 등록", "heading"),
+        ("  mkdir -p ~/.config/git", "dim"),
+        (f"  {build_allowed_signers_entry(cfg, pub_content)}", "normal"),
+        ("  # 확인: git log --show-signature -1", "dim"),
+        ("", "normal"),
+        ("■ 4. 조건부 분기 설정 (includeIf — Global 충돌 해결 권장)", "heading"),
+    ])
+    for sline in build_includeif_snippet(cfg).splitlines():
+        style = "dim" if sline.startswith("#") else "normal"
+        lines.append((f"  {sline}", style))
+
+    lines.extend([
+        ("", "normal"),
+        ("■ 5. Global 설정 사용 시 주요 충돌 요소 (필독)", "heading"),
+        ("  ① 다중 계정·플랫폼 충돌: GitHub + 사내 GitLab을 같이 쓰면", "warn"),
+        ("     단일 global signingkey가 모든 저장소에 적용되어 서명 실패/미인증 발생", "normal"),
+        ("     → 해결: 저장소별 --local 설정 또는 ~/.gitconfig의 includeIf 분기 사용", "dim"),
+        ("  ② 기존 OpenPGP(GPG) 서명 충돌: gpg.format=openpgp(기본값) 상태에서", "warn"),
+        ("     SSH 키 경로를 signingkey에 넣으면 gpg가 키를 해석하지 못해 오류 발생", "normal"),
+        ("     → 해결: 반드시 gpg.format = ssh 를 함께 설정", "dim"),
+        ("  ③ 이메일 불일치: global user.email과 웹 등록 이메일이 다르면 Unverified", "warn"),
+        ("     → 해결: 서명 키와 짝을 이루는 이메일을 Local/includeIf로 함께 지정", "dim"),
+        ("  ④ AI Agent·컨테이너 환경 실패: 키 파일이 없는 작업공간에서", "warn"),
+        ("     commit.gpgsign=true 가 전역 상속되면 모든 git commit 이 차단됨", "normal"),
+        ("     → 해결: 비밀키를 복사·배치하거나 임시로 --no-gpg-sign 사용", "dim"),
+        ("  ⑤ 외부 SSH Agent 충돌: 1Password/ssh-agent가 기본 키를 대신 선택", "warn"),
+        ("     → 해결: ssh-keygen 검증 및 user.signingkey에 명시적 .pub 경로 지정", "dim"),
+    ])
+    return lines
+
+
+def copy_to_clipboard(text: str) -> Tuple[bool, str]:
+    """로컬 클립보드 유틸리티(wl-copy/xclip/xsel/pbcopy) 또는 OSC 52로 복사합니다."""
+    if not text:
+        return False, "복사할 내용이 비어 있습니다."
+    is_ssh = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+    candidates: List[List[str]] = []
+    if not is_ssh:
+        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+            candidates.append(["wl-copy"])
+        if os.environ.get("DISPLAY"):
+            if shutil.which("xclip"):
+                candidates.append(["xclip", "-selection", "clipboard"])
+            if shutil.which("xsel"):
+                candidates.append(["xsel", "--clipboard", "--input"])
+        if shutil.which("pbcopy"):
+            candidates.append(["pbcopy"])
+
+    for cmd in candidates:
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                input=text,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return True, f"클립보드에 복사했습니다 ({cmd[0]})."
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+
+    # OSC 52 폴백 (SSH / 원격 / 로컬 클립보드 도구 미설치 환경)
+    try:
+        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        seq = f"\033]52;c;{encoded}\a"
+        if os.environ.get("TMUX"):
+            seq = f"\033Ptmux;\033{seq}\033\\"
+        with open("/dev/tty", "w", encoding="ascii", errors="ignore") as tty:
+            tty.write(seq)
+            tty.flush()
+        return True, "클립보드 복사 시퀀스를 전송했습니다 (OSC 52)."
+    except OSError:
+        return False, "클립보드 도구를 찾지 못해 복사에 실패했습니다 (wl-copy/xclip/xsel/pbcopy 필요)."
+
+
+# ==============================================================================
+# [Text Width & Wrapping Helpers]
+# ==============================================================================
+
+
+def char_display_width(ch: str) -> int:
+    """단일 문자의 터미널 표시 폭(0, 1, 2)을 반환합니다."""
+    if not ch:
+        return 0
+    cat = unicodedata.category(ch)
+    if cat in ("Mn", "Me", "Cf") or unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def disp_width(text: str) -> int:
+    """ANSI 이스케이프를 제외한 문자열의 터미널 표시 폭을 반환합니다."""
+    plain = _ANSI_ESC_RE.sub("", text)
+    return sum(char_display_width(ch) for ch in plain)
+
+
+def truncate_to_width(text: str, max_w: int) -> str:
+    if max_w <= 0:
+        return ""
+    if disp_width(text) <= max_w:
+        return text
+    if max_w <= 3:
+        return "." * max_w
+    target = max_w - 3
+    out: List[str] = []
+    cur = 0
+    for ch in text:
+        cw = char_display_width(ch)
+        if cur + cw > target:
+            break
+        out.append(ch)
+        cur += cw
+    return "".join(out) + "..."
+
+
+def wrap_to_width(text: str, max_w: int) -> List[str]:
+    """전각 문자를 고려하여 문자열을 max_w 폭 단위로 줄바꿈합니다."""
+    if max_w <= 4:
+        return [text] if text else [""]
+    if not text:
+        return [""]
+    result: List[str] = []
+    for raw_line in text.splitlines() or [""]:
+        if not raw_line:
+            result.append("")
+            continue
+        cur: List[str] = []
+        cur_w = 0
+        for ch in raw_line:
+            cw = char_display_width(ch)
+            if cur and cur_w + cw > max_w:
+                result.append("".join(cur))
+                cur = [ch]
+                cur_w = cw
+            else:
+                cur.append(ch)
+                cur_w += cw
+        if cur:
+            result.append("".join(cur))
+    return result or [""]
+
+
+# ==============================================================================
+# [Direct ANSI TUI Engine (Stdlib-Only)]
+# ==============================================================================
+
+KEY_UP = -101
+KEY_DOWN = -102
+KEY_LEFT = -103
+KEY_RIGHT = -104
+KEY_HOME = -105
+KEY_END = -106
+KEY_PPAGE = -107
+KEY_NPAGE = -108
+KEY_DC = -109
+KEY_BACKSPACE = -110
+KEY_ENTER = -111
+KEY_BTAB = -112
+KEY_RESIZE = -130
+KEY_MOUSE = -131
+
+# ANSI SGR 스타일 상수 (sshctl / dockmon 일관 테마)
+S_RESET = ""
+S_BOLD = "1"
+S_DIM = "2"
+S_BAR = "1;37;44"           # 상/하단 파란 상태바
+S_ISSUES = "1;37;41"        # 상단 빨간 Issues 배지
+S_AUTHOR = "1;30;43"        # 하단 노란 제작자 배지
+S_ARROW = "33;44"           # 하단 Powerline 전환 화살표
+S_PANEL_BORDER = "36"       # 비활성 패널 테두리
+S_PANEL_ACTIVE = "1;36"     # 활성 패널 테두리
+S_TAB_ACTIVE = "1;30;46"    # 활성 탭 배지
+S_TAB_IDLE = "37;40"        # 비활성 탭
+S_FIELD_SEL = "1;37;44"     # 선택된 폼 항목
+S_FIELD_EDIT = "1;30;46"    # 편집 중인 입력칸
+S_BTN_PRIMARY = "1;30;42"   # 주요 실행 버튼 (생성/복사)
+S_BTN_IDLE = "1;37;40"      # 보조 버튼
+S_BTN_FOCUS = "1;30;43"     # 포커스된 버튼
+S_GREEN_B = "1;32"
+S_YELLOW_B = "1;33"
+S_CYAN_B = "1;36"
+S_CYAN = "36"
+S_RED_B = "1;31"
+S_WHITE_B = "1;37"
+
+
+class AnsiCanvas:
+    """h x w 2차원 셀 그리드 프레임 버퍼 (한글 전각 문자 2셀 정렬 보장)."""
+
+    def __init__(self, h: int, w: int) -> None:
+        self.h = max(1, h)
+        self.w = max(1, w)
+        self.chars: List[List[str]] = [[" "] * self.w for _ in range(self.h)]
+        self.styles: List[List[str]] = [[""] * self.w for _ in range(self.h)]
+
+    def _break_wide_at(self, y: int, x: int) -> None:
+        row_c = self.chars[y]
+        if row_c[x] == "":
+            if x > 0:
+                row_c[x - 1] = " "
+            row_c[x] = " "
+        elif x + 1 < self.w and row_c[x + 1] == "":
+            row_c[x + 1] = " "
+
+    def set_cell(self, y: int, x: int, ch: str, style: str = "") -> int:
+        if y < 0 or y >= self.h or x < 0 or x >= self.w:
+            return 0
+        cw = char_display_width(ch)
+        if cw == 0:
+            return 0
+        row_c = self.chars[y]
+        row_s = self.styles[y]
+        if cw == 2:
+            if x + 1 >= self.w:
+                self._break_wide_at(y, x)
+                row_c[x] = " "
+                row_s[x] = style
+                return 1
+            self._break_wide_at(y, x)
+            self._break_wide_at(y, x + 1)
+            row_c[x] = ch
+            row_s[x] = style
+            row_c[x + 1] = ""
+            row_s[x + 1] = style
+            return 2
+        self._break_wide_at(y, x)
+        row_c[x] = ch
+        row_s[x] = style
+        return 1
+
+    def fill_row(self, y: int, style: str = "") -> None:
+        if 0 <= y < self.h:
+            self.chars[y] = [" "] * self.w
+            self.styles[y] = [style] * self.w
+
+    def fill_rect(self, top: int, left: int, mh: int, mw: int, style: str = "") -> None:
+        y0 = max(0, top)
+        y1 = min(self.h, top + mh)
+        x0 = max(0, left)
+        x1 = min(self.w, left + mw)
+        if y0 >= y1 or x0 >= x1:
+            return
+        for y in range(y0, y1):
+            self._break_wide_at(y, x0)
+            self._break_wide_at(y, x1 - 1)
+            row_c = self.chars[y]
+            row_s = self.styles[y]
+            for x in range(x0, x1):
+                row_c[x] = " "
+                row_s[x] = style
+
+    def put_str(
+        self,
+        y: int,
+        x: int,
+        text: str,
+        style: str = "",
+        max_w: Optional[int] = None,
+    ) -> int:
+        if y < 0 or y >= self.h or x >= self.w:
+            return x
+        avail = max(0, self.w - x)
+        if max_w is not None:
+            avail = min(avail, max_w)
+        if avail <= 0:
+            return x
+        clipped = truncate_to_width(text, avail) if disp_width(text) > avail else text
+        cur_x = x
+        limit_x = min(self.w, x + avail)
+        for ch in clipped:
+            cw = char_display_width(ch)
+            if cw == 0:
+                continue
+            if cur_x + cw > limit_x:
+                break
+            cur_x += self.set_cell(y, cur_x, ch, style)
+        return cur_x
+
+    def draw_box(self, top: int, left: int, mh: int, mw: int, style: str = S_PANEL_BORDER) -> None:
+        if mh < 2 or mw < 2:
+            return
+        bottom = top + mh - 1
+        right = left + mw - 1
+        self.set_cell(top, left, "┌", style)
+        self.set_cell(top, right, "┐", style)
+        self.set_cell(bottom, left, "└", style)
+        self.set_cell(bottom, right, "┘", style)
+        for x in range(left + 1, right):
+            self.set_cell(top, x, "─", style)
+            self.set_cell(bottom, x, "─", style)
+        for y in range(top + 1, bottom):
+            self.set_cell(y, left, "│", style)
+            self.set_cell(y, right, "│", style)
+
+    def render_rows(self) -> List[str]:
+        out_rows: List[str] = []
+        for y in range(self.h):
+            row_c = self.chars[y]
+            row_s = self.styles[y]
+            parts: List[str] = []
+            cur_style = ""
+            for x in range(self.w):
+                ch = row_c[x]
+                if ch == "":
+                    continue
+                st = row_s[x]
+                if st != cur_style:
+                    parts.append(f"\x1b[0;{st}m" if st else "\x1b[0m")
+                    cur_style = st
+                parts.append(ch)
+            if cur_style:
+                parts.append("\x1b[0m")
+            out_rows.append("".join(parts))
+        return out_rows
+
+
+class AnsiTerminal:
+    """termios + Alt-Screen + Synchronized Output + UTF-8/CSI/SGR Mouse 입력 제어기."""
+
+    def __init__(self) -> None:
+        self.stdin_fd = sys.stdin.fileno()
+        self.stdout_fd = sys.stdout.fileno()
+        self._orig_termios: Optional[List[Any]] = None
+        self._orig_sigwinch: Any = None
+        self._resized = False
+        self._rx_buf = bytearray()
+        self._prev_rows: List[str] = []
+        self._prev_size: Tuple[int, int] = (0, 0)
+        self.last_mouse: Tuple[int, int, int] = (-1, -1, 0)
+
+    def _on_sigwinch(self, _signum: int, _frame: Any) -> None:
+        self._resized = True
+
+    def get_size(self) -> Tuple[int, int]:
+        for fd in (self.stdout_fd, sys.stderr.fileno(), self.stdin_fd):
+            try:
+                sz = os.get_terminal_size(fd)
+                if sz.lines > 0 and sz.columns > 0:
+                    return sz.lines, sz.columns
+            except OSError:
+                continue
+        return 24, 80
+
+    def _write_all(self, data: bytes) -> None:
+        view = memoryview(data)
+        total = 0
+        while total < len(data):
+            try:
+                written = os.write(self.stdout_fd, view[total:])
+                if written <= 0:
+                    break
+                total += written
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+
+    def enter(self) -> None:
+        try:
+            locale.setlocale(locale.LC_ALL, "")
+        except locale.Error:
+            pass
+        self._orig_termios = termios.tcgetattr(self.stdin_fd)
+        raw = termios.tcgetattr(self.stdin_fd)
+        raw[0] &= ~(termios.IXON | termios.IXOFF | termios.ICRNL | termios.INLCR | termios.IGNCR)
+        raw[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN)
+        raw[3] |= termios.ISIG
+        raw[6][termios.VMIN] = 1
+        raw[6][termios.VTIME] = 0
+        termios.tcsetattr(self.stdin_fd, termios.TCSANOW, raw)
+        try:
+            self._orig_sigwinch = signal.getsignal(signal.SIGWINCH)
+            signal.signal(signal.SIGWINCH, self._on_sigwinch)
+        except Exception:
+            self._orig_sigwinch = None
+        self._prev_rows = []
+        self._prev_size = self.get_size()
+        self._write_all(b"\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h\x1b[0m\x1b[2J\x1b[H")
+
+    def exit(self) -> None:
+        if self._orig_sigwinch is not None:
+            try:
+                signal.signal(signal.SIGWINCH, self._orig_sigwinch)
+            except Exception:
+                pass
+            self._orig_sigwinch = None
+        try:
+            self._write_all(_TERMINAL_RESTORE_SEQ.encode("ascii"))
+        except Exception:
+            pass
+        if self._orig_termios is not None:
+            try:
+                termios.tcsetattr(self.stdin_fd, termios.TCSADRAIN, self._orig_termios)
+            except Exception:
+                pass
+            self._orig_termios = None
+
+    def present(
+        self,
+        canvas: AnsiCanvas,
+        full_redraw: bool = False,
+        cursor_pos: Optional[Tuple[int, int]] = None,
+    ) -> None:
+        cur_rows = canvas.render_rows()
+        size = (canvas.h, canvas.w)
+        force = full_redraw or (size != self._prev_size) or (len(self._prev_rows) != canvas.h)
+        chunks: List[str] = ["\x1b[?2026h\x1b[?25l\x1b[?7l"]
+        if force:
+            chunks.append("\x1b[0m\x1b[2J")
+            for y, row_str in enumerate(cur_rows):
+                chunks.append(f"\x1b[{y + 1};1H{row_str}\x1b[0m\x1b[K")
+        else:
+            for y, row_str in enumerate(cur_rows):
+                if row_str != self._prev_rows[y]:
+                    chunks.append(f"\x1b[{y + 1};1H{row_str}\x1b[0m\x1b[K")
+        if cursor_pos is not None:
+            cy, cx = cursor_pos
+            cy = max(0, min(canvas.h - 1, cy))
+            cx = max(0, min(canvas.w - 1, cx))
+            chunks.append(f"\x1b[{cy + 1};{cx + 1}H\x1b[?25h")
+        chunks.append("\x1b[?7h\x1b[?2026l")
+        self._write_all("".join(chunks).encode("utf-8", errors="replace"))
+        self._prev_rows = cur_rows
+        self._prev_size = size
+
+    def poll_resized(self) -> bool:
+        live = self.get_size()
+        if self._resized or live != self._prev_size:
+            self._resized = False
+            return True
+        return False
+
+    def _read_more(self, timeout_sec: float) -> bool:
+        try:
+            r, _, _ = select.select([self.stdin_fd], [], [], max(0.0, timeout_sec))
+        except (InterruptedError, OSError):
+            return False
+        if not r:
+            return False
+        try:
+            chunk = os.read(self.stdin_fd, 4096)
+        except (InterruptedError, OSError):
+            return False
+        if chunk:
+            self._rx_buf.extend(chunk)
+            return True
+        return False
+
+    def _decode_escape(self) -> Any:
+        if len(self._rx_buf) == 1:
+            self._read_more(0.025)
+        if len(self._rx_buf) == 1:
+            del self._rx_buf[0]
+            return "\x1b"
+        b1 = self._rx_buf[1]
+        if b1 == ord("O"):
+            if len(self._rx_buf) < 3:
+                self._read_more(0.02)
+            if len(self._rx_buf) >= 3:
+                b2 = self._rx_buf[2]
+                del self._rx_buf[:3]
+                return {
+                    ord("A"): KEY_UP, ord("B"): KEY_DOWN, ord("C"): KEY_RIGHT, ord("D"): KEY_LEFT,
+                    ord("H"): KEY_HOME, ord("F"): KEY_END,
+                }.get(b2, None)
+            del self._rx_buf[:2]
+            return None
+        if b1 == ord("["):
+            if len(self._rx_buf) < 3:
+                self._read_more(0.02)
+            if len(self._rx_buf) >= 3 and self._rx_buf[2] == ord("<"):
+                for _ in range(3):
+                    m = _SGR_MOUSE_RE.match(bytes(self._rx_buf))
+                    if m:
+                        del self._rx_buf[: m.end()]
+                        btn = int(m.group(1))
+                        col = int(m.group(2)) - 1
+                        row = int(m.group(3)) - 1
+                        is_press = m.group(4) == b"M"
+                        if is_press:
+                            if btn == 64:
+                                return KEY_UP
+                            if btn == 65:
+                                return KEY_DOWN
+                            if btn == 0:
+                                self.last_mouse = (col, row, btn)
+                                return KEY_MOUSE
+                        return None
+                    if not self._read_more(0.015):
+                        break
+                del self._rx_buf[:3]
+                return None
+            if len(self._rx_buf) >= 3 and self._rx_buf[2] == ord("M"):
+                if len(self._rx_buf) < 6:
+                    self._read_more(0.02)
+                if len(self._rx_buf) >= 6:
+                    btn = self._rx_buf[3] - 32
+                    col = self._rx_buf[4] - 33
+                    row = self._rx_buf[5] - 33
+                    del self._rx_buf[:6]
+                    if btn == 64:
+                        return KEY_UP
+                    if btn == 65:
+                        return KEY_DOWN
+                    if btn == 0:
+                        self.last_mouse = (col, row, btn)
+                        return KEY_MOUSE
+                    return None
+                del self._rx_buf[:3]
+                return None
+            for _ in range(3):
+                m = _CSI_SEQ_RE.match(bytes(self._rx_buf))
+                if m:
+                    params = m.group(1).decode("ascii", errors="ignore")
+                    final = m.group(2).decode("ascii", errors="ignore")
+                    del self._rx_buf[: m.end()]
+                    if final == "A":
+                        return KEY_UP
+                    if final == "B":
+                        return KEY_DOWN
+                    if final == "C":
+                        return KEY_RIGHT
+                    if final == "D":
+                        return KEY_LEFT
+                    if final == "H":
+                        return KEY_HOME
+                    if final == "F":
+                        return KEY_END
+                    if final == "Z":
+                        return KEY_BTAB
+                    if final == "~":
+                        first_p = params.split(";")[0] if params else ""
+                        return {
+                            "1": KEY_HOME, "3": KEY_DC, "4": KEY_END,
+                            "5": KEY_PPAGE, "6": KEY_NPAGE, "7": KEY_HOME, "8": KEY_END,
+                        }.get(first_p, None)
+                    return None
+                if not self._read_more(0.015):
+                    break
+            del self._rx_buf[:2]
+            return None
+        del self._rx_buf[0]
+        return "\x1b"
+
+    def read_key(self, timeout_ms: int = 120) -> Any:
+        if self.poll_resized():
+            return KEY_RESIZE
+        if not self._rx_buf:
+            got = self._read_more(timeout_ms / 1000.0)
+            if self.poll_resized():
+                return KEY_RESIZE
+            if not got:
+                return None
+        while self._rx_buf:
+            b0 = self._rx_buf[0]
+            if b0 == 0x1B:
+                res = self._decode_escape()
+                if res is not None:
+                    return res
+                continue
+            if b0 == 0x03:
+                del self._rx_buf[0]
+                raise KeyboardInterrupt()
+            if b0 in (0x0D, 0x0A):
+                del self._rx_buf[0]
+                return KEY_ENTER
+            if b0 in (0x7F, 0x08):
+                del self._rx_buf[0]
+                return KEY_BACKSPACE
+            if b0 < 0x80:
+                del self._rx_buf[0]
+                return chr(b0)
+            if (b0 & 0xE0) == 0xC0:
+                need = 2
+            elif (b0 & 0xF0) == 0xE0:
+                need = 3
+            elif (b0 & 0xF8) == 0xF0:
+                need = 4
+            else:
+                del self._rx_buf[0]
+                continue
+            while len(self._rx_buf) < need:
+                if not self._read_more(0.02):
+                    break
+            if len(self._rx_buf) < need:
+                del self._rx_buf[0]
+                continue
+            raw_ch = bytes(self._rx_buf[:need])
+            del self._rx_buf[:need]
+            try:
+                return raw_ch.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+        return None
+
+
+# ==============================================================================
+# [Split-Pane TUI Application]
+# ==============================================================================
+
+FORM_ITEMS = (
+    "platform",
+    "host",
+    "key_name",
+    "web_title",
+    "email",
+    "key_dir",
+    "key_type",
+    "passphrase",
+    "dry_run",
+    "btn_generate",
+    "btn_reset",
+)
+
+RIGHT_TABS = (
+    (0, "1", "요약"),
+    (1, "2", "공개키"),
+    (2, "3", "비밀키"),
+    (3, "4", "웹등록"),
+    (4, "5", "Git"),
+)
+
+
+class HitRegion:
+    """마우스 클릭 감지용 사각 영역."""
+
+    def __init__(self, y: int, x0: int, x1: int, action: str, payload: Any = None) -> None:
+        self.y = y
+        self.x0 = x0
+        self.x1 = x1
+        self.action = action
+        self.payload = payload
+
+    def contains(self, y: int, x: int) -> bool:
+        return self.y == y and self.x0 <= x < self.x1
+
+
+class SignKeyTUI:
+    """좌우 분할 SSH Signing Key 생성·확인·복사 TUI 애플리케이션."""
+
+    def __init__(self, initial_cfg: SignKeyConfig) -> None:
+        self.cfg = SignKeyConfig(
+            platform=initial_cfg.platform,
+            host=initial_cfg.host,
+            key_name=initial_cfg.key_name,
+            web_title=initial_cfg.web_title,
+            email=initial_cfg.email,
+            key_dir=initial_cfg.key_dir,
+            key_type=initial_cfg.key_type,
+            passphrase=initial_cfg.passphrase,
+            dry_run=initial_cfg.dry_run,
+            force=initial_cfg.force,
+        )
+        self.initial_cfg = SignKeyConfig(
+            platform=initial_cfg.platform,
+            host=initial_cfg.host,
+            key_name=initial_cfg.key_name,
+            web_title=initial_cfg.web_title,
+            email=initial_cfg.email,
+            key_dir=initial_cfg.key_dir,
+            key_type=initial_cfg.key_type,
+            passphrase=initial_cfg.passphrase,
+            dry_run=initial_cfg.dry_run,
+            force=initial_cfg.force,
+        )
+        # 사용자가 web_title을 직접 수정하지 않았다면 키 이름 변경 시 자동 제안 동기화
+        auto_t = suggest_title_from_key_name(self.cfg.key_name)
+        self.title_manual = bool(self.cfg.web_title and self.cfg.web_title != auto_t)
+
+        self.active_pane = "left"   # "left" | "right"
+        self.form_idx = 0
+        self.editing = False
+        self.edit_buf = ""
+        self.edit_cursor = 0
+        self.active_tab = 0         # 0..4
+        self.right_scroll = 0
+        self.show_private_key = False
+        self.result: Optional[KeyGenerationResult] = None
+        self.conflict_report: GitConflictReport = inspect_git_conflicts(self.cfg)
+        self.status_msg = "좌측 입력란을 채운 뒤 [▶ 키 생성] 또는 [g]를 누르세요."
+        self.status_style = S_CYAN
+        self.modal: Optional[str] = None   # None | "issues" | "confirm_overwrite"
+        self._hits: List[HitRegion] = []
+        self._last_max_scroll = 0
+        self._running = True
+        self._left_split_x = 0
+
+    def _set_status(self, msg: str, style: str = S_CYAN) -> None:
+        self.status_msg = msg
+        self.status_style = style
+
+    def _field_value(self, field_id: str) -> str:
+        if field_id == "platform":
+            return PLATFORM_LABELS.get(self.cfg.platform, self.cfg.platform)
+        if field_id == "host":
+            return self.cfg.clean_host()
+        if field_id == "key_name":
+            return self.cfg.key_name
+        if field_id == "web_title":
+            return self.cfg.web_title
+        if field_id == "email":
+            return self.cfg.email
+        if field_id == "key_dir":
+            return self.cfg.key_dir
+        if field_id == "key_type":
+            return KEY_TYPE_LABELS.get(self.cfg.key_type, self.cfg.key_type)
+        if field_id == "passphrase":
+            return "•" * len(self.cfg.passphrase) if self.cfg.passphrase else "(없음 - AI/자동화용)"
+        if field_id == "dry_run":
+            return "[x] 활성화 (미리보기만 수행)" if self.cfg.dry_run else "[ ] 비활성화 (실제 키 생성)"
+        return ""
+
+    def _begin_edit(self, field_id: str) -> None:
+        if field_id == "platform":
+            idx = SUPPORTED_PLATFORMS.index(self.cfg.platform) if self.cfg.platform in SUPPORTED_PLATFORMS else 0
+            new_plat = SUPPORTED_PLATFORMS[(idx + 1) % len(SUPPORTED_PLATFORMS)]
+            old_default = default_host_for_platform(self.cfg.platform)
+            self.cfg.platform = new_plat
+            if not self.cfg.host or self.cfg.host == old_default:
+                self.cfg.host = default_host_for_platform(new_plat)
+            self.conflict_report = inspect_git_conflicts(self.cfg)
+            self._set_status(f"플랫폼 변경: {PLATFORM_LABELS[new_plat]}", S_CYAN_B)
+            return
+        if field_id == "key_type":
+            idx = SUPPORTED_KEY_TYPES.index(self.cfg.key_type) if self.cfg.key_type in SUPPORTED_KEY_TYPES else 0
+            self.cfg.key_type = SUPPORTED_KEY_TYPES[(idx + 1) % len(SUPPORTED_KEY_TYPES)]
+            self._set_status(f"알고리즘 변경: {KEY_TYPE_LABELS[self.cfg.key_type]}", S_CYAN_B)
+            return
+        if field_id == "dry_run":
+            self.cfg.dry_run = not self.cfg.dry_run
+            label = "활성화 (시뮬레이션)" if self.cfg.dry_run else "비활성화 (실제 생성)"
+            self._set_status(f"Dry-Run 모드: {label}", S_YELLOW_B if self.cfg.dry_run else S_GREEN_B)
+            return
+        if field_id == "btn_generate":
+            self._trigger_generate()
+            return
+        if field_id == "btn_reset":
+            self._reset_form()
+            return
+        if field_id == "host" and self.cfg.platform in ("github", "gitlab"):
+            self._set_status("GitHub/GitLab.com은 고정 호스트입니다. 자가구축 시 플랫폼을 'GitLab (Self-Hosted)'로 변경하세요.", S_YELLOW_B)
+            return
+
+        current_map = {
+            "host": self.cfg.host,
+            "key_name": self.cfg.key_name,
+            "web_title": self.cfg.web_title,
+            "email": self.cfg.email,
+            "key_dir": self.cfg.key_dir,
+            "passphrase": self.cfg.passphrase,
+        }
+        self.edit_buf = current_map.get(field_id, "")
+        self.edit_cursor = len(self.edit_buf)
+        self.editing = True
+        self._set_status(f"편집 중: {field_id}  (Enter: 확정 / Esc: 취소)", S_CYAN_B)
+
+    def _commit_edit(self) -> None:
+        field_id = FORM_ITEMS[self.form_idx]
+        val = self.edit_buf
+        if field_id == "host":
+            self.cfg.host = normalize_host(self.cfg.platform, val)
+        elif field_id == "key_name":
+            self.cfg.key_name = val.strip()
+            if not self.title_manual:
+                self.cfg.web_title = suggest_title_from_key_name(self.cfg.key_name)
+        elif field_id == "web_title":
+            stripped = val.strip()
+            if not stripped:
+                self.title_manual = False
+                self.cfg.web_title = suggest_title_from_key_name(self.cfg.key_name)
+            else:
+                self.cfg.web_title = stripped
+                self.title_manual = (stripped != suggest_title_from_key_name(self.cfg.key_name))
+        elif field_id == "email":
+            self.cfg.email = val.strip()
+        elif field_id == "key_dir":
+            self.cfg.key_dir = val.strip() or DEFAULT_KEY_DIR
+        elif field_id == "passphrase":
+            self.cfg.passphrase = val
+        self.editing = False
+        self.conflict_report = inspect_git_conflicts(self.cfg)
+        self._set_status(f"저장됨: {field_id}", S_GREEN_B)
+
+    def _reset_form(self) -> None:
+        self.cfg = SignKeyConfig(
+            platform=self.initial_cfg.platform,
+            host=self.initial_cfg.host,
+            key_name=self.initial_cfg.key_name,
+            web_title=self.initial_cfg.web_title,
+            email=self.initial_cfg.email,
+            key_dir=self.initial_cfg.key_dir,
+            key_type=self.initial_cfg.key_type,
+            passphrase=self.initial_cfg.passphrase,
+            dry_run=self.initial_cfg.dry_run,
+            force=self.initial_cfg.force,
+        )
+        self.title_manual = False
+        self.editing = False
+        self.show_private_key = False
+        self.result = None
+        self.right_scroll = 0
+        self.conflict_report = inspect_git_conflicts(self.cfg)
+        self._set_status("입력 폼을 초기 상태로 되돌렸습니다.", S_CYAN_B)
+
+    def _trigger_generate(self, force_override: bool = False) -> None:
+        errors = validate_config(self.cfg)
+        if errors:
+            self._set_status(f"입력 오류: {errors[0]}", S_RED_B)
+            return
+        if not self.cfg.dry_run and not force_override and not self.cfg.force:
+            if self.cfg.private_key_path().exists() or self.cfg.public_key_path().exists():
+                self.modal = "confirm_overwrite"
+                return
+        saved_force = self.cfg.force
+        if force_override:
+            self.cfg.force = True
+        try:
+            res = generate_signing_key(self.cfg)
+        finally:
+            self.cfg.force = saved_force
+        self.result = res
+        self.conflict_report = inspect_git_conflicts(self.cfg)
+        self.active_tab = 0
+        self.right_scroll = 0
+        if res.ok:
+            style = S_YELLOW_B if res.dry_run else S_GREEN_B
+            self._set_status(res.message, style)
+        else:
+            self._set_status(f"실패: {res.message}", S_RED_B)
+
+    def _copy_action(self, action: str) -> None:
+        if action == "copy_title":
+            ok, msg = copy_to_clipboard(self.cfg.web_title or suggest_title_from_key_name(self.cfg.key_name))
+        elif action == "copy_pub":
+            content = self.result.public_key_content if (self.result and self.result.public_key_content) else ""
+            if not content and self.cfg.public_key_path().is_file():
+                try:
+                    content = self.cfg.public_key_path().read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    content = ""
+            if not content:
+                self._set_status("공개키 내용이 아직 없습니다. 먼저 키를 생성하세요.", S_YELLOW_B)
+                return
+            ok, msg = copy_to_clipboard(content)
+        elif action == "copy_priv":
+            content = self.result.private_key_content if (self.result and self.result.private_key_content) else ""
+            if not content and self.cfg.private_key_path().is_file():
+                try:
+                    content = self.cfg.private_key_path().read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    content = ""
+            if not content:
+                self._set_status("비밀키 내용이 아직 없습니다. 먼저 키를 생성하세요.", S_YELLOW_B)
+                return
+            ok, msg = copy_to_clipboard(content)
+        elif action == "copy_url":
+            ok, msg = copy_to_clipboard(get_platform_key_url(self.cfg))
+        elif action == "copy_cmd":
+            cmd = self.result.command_display if (self.result and self.result.command_display) else format_command_display(build_ssh_keygen_command(self.cfg, for_display=True))
+            ok, msg = copy_to_clipboard(cmd)
+        elif action == "copy_local_git":
+            ok, msg = copy_to_clipboard(build_local_git_commands(self.cfg))
+        elif action == "copy_global_git":
+            ok, msg = copy_to_clipboard(build_global_git_commands(self.cfg))
+        elif action == "copy_includeif":
+            ok, msg = copy_to_clipboard(build_includeif_snippet(self.cfg))
+        elif action == "copy_allowed_signers":
+            pub = self.result.public_key_content if self.result else ""
+            ok, msg = copy_to_clipboard(build_allowed_signers_entry(self.cfg, pub))
+        elif action == "copy_claude":
+            ok, msg = copy_to_clipboard(build_claude_agent_snippet(self.cfg))
+        elif action == "copy_issues":
+            ok, msg = copy_to_clipboard(ISSUES_URL)
+        else:
+            return
+        self._set_status(msg, S_GREEN_B if ok else S_RED_B)
+
+    def _current_pub_content(self) -> str:
+        if self.result and self.result.public_key_content:
+            return self.result.public_key_content
+        p = self.cfg.public_key_path()
+        if p.is_file():
+            try:
+                return p.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                return ""
+        return ""
+
+    def _current_priv_content(self) -> str:
+        if self.result and self.result.private_key_content:
+            return self.result.private_key_content
+        p = self.cfg.private_key_path()
+        if p.is_file():
+            try:
+                return p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return ""
+        return ""
+
+    def _context_copy(self) -> None:
+        if self.active_tab == 0:
+            self._copy_action("copy_pub" if self._current_pub_content() else "copy_title")
+        elif self.active_tab == 1:
+            self._copy_action("copy_pub")
+        elif self.active_tab == 2:
+            self._copy_action("copy_priv")
+        elif self.active_tab == 3:
+            self._copy_action("copy_url")
+        elif self.active_tab == 4:
+            self._copy_action("copy_local_git")
+
+    def _role_to_style(self, role: str) -> str:
+        return {
+            "heading": S_CYAN_B,
+            "accent": S_CYAN,
+            "ok": S_GREEN_B,
+            "warn": S_YELLOW_B,
+            "err": S_RED_B,
+            "dim": S_DIM,
+            "bold": S_WHITE_B,
+        }.get(role, S_RESET)
+
+    def _build_right_tab_content(self) -> Tuple[List[Tuple[str, str]], List[Tuple[str, str]]]:
+        """(본문 라인[(text, role)], 하단 복사 버튼[(label, action)]) 반환."""
+        pub_txt = self._current_pub_content()
+        priv_txt = self._current_priv_content()
+        title_val = self.cfg.web_title.strip() or suggest_title_from_key_name(self.cfg.key_name)
+        cmd_disp = (
+            self.result.command_display
+            if (self.result and self.result.command_display)
+            else format_command_display(build_ssh_keygen_command(self.cfg, for_display=True))
+        )
+
+        if self.active_tab == 0:
+            lines: List[Tuple[str, str]] = [
+                ("■ SSH Signing Key 구성 요약", "heading"),
+                (f"  플랫폼      : {PLATFORM_LABELS.get(self.cfg.platform, self.cfg.platform)}", "normal"),
+                (f"  호스트      : {self.cfg.clean_host()}", "normal"),
+                (f"  키 이름     : {self.cfg.key_name}", "accent"),
+                (f"  웹 Title    : {title_val}", "ok"),
+                (f"  이메일      : {self.cfg.email or '(미입력)'}", "normal"),
+                (f"  알고리즘    : {KEY_TYPE_LABELS.get(self.cfg.key_type, self.cfg.key_type)}", "normal"),
+                (f"  비밀키 경로 : {self.cfg.display_private_path()}  (권한 0600)", "normal"),
+                (f"  공개키 경로 : {self.cfg.display_public_path()}  (권한 0644)", "normal"),
+                (f"  실행 모드   : {'DRY-RUN (시뮬레이션)' if self.cfg.dry_run else '실제 키 생성'}", "warn" if self.cfg.dry_run else "ok"),
+                ("", "normal"),
+            ]
+            if self.result is None:
+                exists_now = self.cfg.private_key_path().exists() or self.cfg.public_key_path().exists()
+                lines.append(("■ 상태: 생성 대기 중", "heading"))
+                if exists_now:
+                    lines.append(("  ! 주의: 동일 경로에 기존 키 파일이 이미 존재합니다.", "warn"))
+                lines.append(("  좌측 [▶ 키 생성] 또는 [g] 단축키로 실행하세요.", "dim"))
+            elif self.result.ok and self.result.dry_run:
+                lines.append(("■ 상태: Dry-Run 완료 (파일 미생성)", "warn"))
+                if self.result.exists_warning:
+                    lines.append(("  ! 주의: 실제 실행 시 기존 파일과 충돌합니다.", "warn"))
+                lines.append((f"  시각: {self.result.generated_at}", "dim"))
+            elif self.result.ok:
+                lines.append(("■ 상태: 실제 키 생성 완료 ✓", "ok"))
+                lines.append((f"  지문: {self.result.fingerprint or '(조회 불가)'}", "accent"))
+                lines.append((f"  시각: {self.result.generated_at}", "dim"))
+            else:
+                lines.append((f"■ 상태: 실행 실패 — {self.result.message}", "err"))
+                if self.result.error_detail:
+                    for el in self.result.error_detail.splitlines():
+                        lines.append((f"  {el}", "warn"))
+
+            lines.extend([
+                ("", "normal"),
+                ("■ 실행 예정/완료 ssh-keygen 명령", "heading"),
+                (f"  {cmd_disp}", "dim"),
+            ])
+            buttons = [
+                ("📋 Title", "copy_title"),
+                ("📋 공개키", "copy_pub"),
+                ("📋 비밀키", "copy_priv"),
+                ("📋 명령", "copy_cmd"),
+            ]
+            return lines, buttons
+
+        if self.active_tab == 1:
+            lines = [
+                ("■ 공개키 (Public Key — GitHub/GitLab 웹 등록용)", "heading"),
+                (f"  경로: {self.cfg.display_public_path()}", "dim"),
+                ("", "normal"),
+            ]
+            if pub_txt:
+                lines.append((pub_txt, "ok"))
+                fp = (self.result.fingerprint if (self.result and self.result.fingerprint) else get_key_fingerprint(self.cfg.public_key_path()))
+                if fp:
+                    lines.extend([("", "normal"), (f"  SHA256 Fingerprint: {fp}", "accent")])
+            else:
+                lines.extend([
+                    ("  (아직 생성된 공개키가 없습니다.)", "warn"),
+                    ("  Dry-Run을 해제한 뒤 [▶ 키 생성]을 실행하거나, 기존 키 이름을 입력하세요.", "dim"),
+                ])
+            lines.extend([
+                ("", "normal"),
+                ("■ allowed_signers 등록 한 줄 포맷", "heading"),
+                (f"  {build_allowed_signers_entry(self.cfg, pub_txt)}", "normal"),
+            ])
+            buttons = [
+                ("📋 공개키 복사", "copy_pub"),
+                ("📋 Title 복사", "copy_title"),
+                ("📋 allowed_signers", "copy_allowed_signers"),
+            ]
+            return lines, buttons
+
+        if self.active_tab == 2:
+            lines = [
+                ("■ 비밀키 (Private Key — 외부 유출 절대 주의!)", "heading"),
+                (f"  경로: {self.cfg.display_private_path()}  (권한 0600)", "dim"),
+                ("", "normal"),
+            ]
+            if priv_txt:
+                if self.show_private_key:
+                    lines.append(("  [평문 표시 중] 다시 [v]를 눌러 가릴 수 있습니다.", "warn"))
+                    lines.append(("", "normal"))
+                    for pl in priv_txt.splitlines():
+                        lines.append((pl, "normal"))
+                else:
+                    lines.append(("  • • • • • •  보안을 위해 비밀키 본문이 마스킹되어 있습니다.  • • • • • •", "warn"))
+                    lines.append(("  - 내용 확인: [v] 키 또는 아래 [👁 보기] 버튼 클릭", "dim"))
+                    lines.append(("  - 클립보드 복사: [c] 키 또는 아래 [📋 비밀키 복사] 버튼 클릭 (노출 없이 복사 가능)", "dim"))
+            else:
+                lines.extend([
+                    ("  (아직 생성된 비밀키가 없습니다.)", "warn"),
+                    ("  Dry-Run을 해제한 뒤 [▶ 키 생성]을 실행하거나, 기존 키 이름을 입력하세요.", "dim"),
+                ])
+            lines.extend([
+                ("", "normal"),
+                ("■ AI Agent (Claude 작업공간 등) 비밀키 붙여넣기 안내", "heading"),
+            ])
+            for cl in build_claude_agent_snippet(self.cfg, priv_txt).splitlines():
+                lines.append((f"  {cl}", "dim" if cl.startswith("#") else "accent"))
+            buttons = [
+                ("👁 숨기기" if self.show_private_key else "👁 보기", "toggle_priv"),
+                ("📋 비밀키 복사", "copy_priv"),
+                ("📋 Claude 안내 복사", "copy_claude"),
+            ]
+            return lines, buttons
+
+        if self.active_tab == 3:
+            buttons = [
+                ("📋 Title 복사", "copy_title"),
+                ("📋 공개키 복사", "copy_pub"),
+                ("📋 등록 URL 복사", "copy_url"),
+            ]
+            return build_web_guide_lines(self.cfg), buttons
+
+        # active_tab == 4
+        buttons = [
+            ("📋 Local 설정", "copy_local_git"),
+            ("📋 Global 설정", "copy_global_git"),
+            ("📋 includeIf", "copy_includeif"),
+        ]
+        return build_git_guide_lines(self.cfg, self.conflict_report, pub_txt), buttons
+
+    def _draw_top_bar(self, canvas: AnsiCanvas, w: int) -> None:
+        canvas.fill_row(0, S_BAR)
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+        clock_part = f" | {now_str} "
+        issues_badge = " Issues "
+        right_w = disp_width(issues_badge) + disp_width(clock_part)
+        mode_tag = "DRY-RUN" if self.cfg.dry_run else "CREATE"
+        plat_tag = PLATFORM_SHORT_LABELS.get(self.cfg.platform, self.cfg.platform)
+        left_txt = f" {TOOL_NAME} v{SCRIPT_FILE_VERSION} | {mode_tag} | {plat_tag} "
+        if w > right_w + 14:
+            canvas.put_str(0, 0, left_txt, S_BAR, max_w=w - right_w - 1)
+            issues_x = w - right_w
+            clock_x = issues_x + disp_width(issues_badge)
+            canvas.put_str(0, issues_x, issues_badge, S_ISSUES)
+            canvas.put_str(0, clock_x, clock_part, S_BAR)
+            self._hits.append(HitRegion(0, issues_x, issues_x + disp_width(issues_badge), "open_issues"))
+        else:
+            canvas.put_str(0, 0, left_txt, S_BAR)
+
+    def _draw_bottom_bar(self, canvas: AnsiCanvas, h: int, w: int) -> None:
+        canvas.fill_row(h - 1, S_BAR)
+        hints = " [Tab]패널 [↑/↓]이동 [Enter]편집 [1-5]탭 [g]생성 [c]복사 [q]종료 "
+        arrow_ch = "◀"
+        author_badge = f" ✦ {AUTHOR_EMAIL} "
+        badge_w = disp_width(arrow_ch) + disp_width(author_badge)
+        if w > badge_w + 10:
+            canvas.put_str(h - 1, 0, hints, S_BAR, max_w=w - badge_w - 1)
+            ax = w - badge_w
+            canvas.put_str(h - 1, ax, arrow_ch, S_ARROW)
+            canvas.put_str(h - 1, ax + disp_width(arrow_ch), author_badge, S_AUTHOR)
+        else:
+            canvas.put_str(h - 1, 0, hints, S_BAR)
+
+    def _draw_left_pane(self, canvas: AnsiCanvas, top: int, left: int, mh: int, mw: int) -> Optional[Tuple[int, int]]:
+        border_st = S_PANEL_ACTIVE if self.active_pane == "left" else S_PANEL_BORDER
+        canvas.draw_box(top, left, mh, mw, border_st)
+        title = " 입력 폼 (Form) "
+        canvas.put_str(top, left + 2, title, S_CYAN_B if self.active_pane == "left" else S_DIM)
+        inner_w = max(4, mw - 4)
+        label_w = 10
+        val_w = max(4, inner_w - label_w - 3)
+        cursor_pos: Optional[Tuple[int, int]] = None
+
+        labels = {
+            "platform": "플랫폼",
+            "host": "호스트",
+            "key_name": "키 이름",
+            "web_title": "웹 Title",
+            "email": "이메일",
+            "key_dir": "저장 경로",
+            "key_type": "알고리즘",
+            "passphrase": "암호문구",
+            "dry_run": "Dry-Run",
+        }
+        field_order = [
+            "platform", "host", "key_name", "web_title",
+            "email", "key_dir", "key_type", "passphrase", "dry_run",
+        ]
+
+        row_y = top + 2
+        for fid in field_order:
+            if row_y >= top + mh - 3:
+                break
+            idx = FORM_ITEMS.index(fid)
+            selected = (self.active_pane == "left" and self.form_idx == idx)
+            lbl = labels[fid]
+            lbl_pad = lbl + (" " * max(0, label_w - disp_width(lbl)))
+            canvas.put_str(row_y, left + 2, f"{lbl_pad}:", S_CYAN_B if selected else S_RESET)
+
+            vx = left + 2 + label_w + 2
+            if selected and self.editing:
+                shown = ("•" * len(self.edit_buf)) if fid == "passphrase" else self.edit_buf
+                # 커서가 보이도록 우측 슬라이스
+                if disp_width(shown) > val_w:
+                    head_slice = shown[: self.edit_cursor]
+                    if disp_width(head_slice) >= val_w:
+                        kept = ""
+                        for ch in reversed(head_slice):
+                            if disp_width(ch + kept) >= val_w:
+                                break
+                            kept = ch + kept
+                        shown = kept
+                        cursor_offset = disp_width(kept)
+                    else:
+                        shown = truncate_to_width(shown, val_w)
+                        cursor_offset = disp_width(head_slice)
+                else:
+                    cursor_offset = disp_width(shown[: self.edit_cursor])
+                canvas.fill_rect(row_y, vx, 1, val_w, S_FIELD_EDIT)
+                canvas.put_str(row_y, vx, shown, S_FIELD_EDIT, max_w=val_w)
+                cursor_pos = (row_y, min(vx + val_w - 1, vx + cursor_offset))
+            else:
+                val = self._field_value(fid)
+                st = S_FIELD_SEL if selected else (S_DIM if (fid == "host" and self.cfg.platform != "gitlab-self") else S_RESET)
+                if selected:
+                    canvas.fill_rect(row_y, vx, 1, val_w, S_FIELD_SEL)
+                if fid in ("platform", "key_type"):
+                    disp_v = f"< {val} >"
+                else:
+                    disp_v = val
+                canvas.put_str(row_y, vx, disp_v, st, max_w=val_w)
+
+            self._hits.append(HitRegion(row_y, left + 1, left + mw - 1, "select_field", idx))
+            row_y += 1
+
+        # 웹 Title 자동/수동 힌트
+        if row_y < top + mh - 3:
+            mode_txt = "수동" if self.title_manual else "자동 제안"
+            hint_line = f"Title 모드: {mode_txt} (빈칸 확정 시 자동 복구)"
+            canvas.put_str(row_y, left + 2, hint_line, S_DIM, max_w=inner_w)
+
+        # 하단 액션 버튼 영역
+        btn_y = top + mh - 2
+        if btn_y > top + 2:
+            gen_idx = FORM_ITEMS.index("btn_generate")
+            rst_idx = FORM_ITEMS.index("btn_reset")
+            gen_lbl = " ▶ 키 생성(Dry-Run) " if self.cfg.dry_run else " ▶ SSH 키 생성 "
+            rst_lbl = " ↺ 초기화 "
+            gen_st = S_BTN_FOCUS if (self.active_pane == "left" and self.form_idx == gen_idx) else S_BTN_PRIMARY
+            rst_st = S_BTN_FOCUS if (self.active_pane == "left" and self.form_idx == rst_idx) else S_BTN_IDLE
+            gx = left + 2
+            gw = disp_width(gen_lbl)
+            canvas.put_str(btn_y, gx, gen_lbl, gen_st, max_w=inner_w)
+            self._hits.append(HitRegion(btn_y, gx, gx + gw, "btn_generate"))
+            rx = gx + gw + 2
+            rw = disp_width(rst_lbl)
+            if rx + rw < left + mw - 1:
+                canvas.put_str(btn_y, rx, rst_lbl, rst_st)
+                self._hits.append(HitRegion(btn_y, rx, rx + rw, "btn_reset"))
+
+        return cursor_pos
+
+    def _draw_right_pane(self, canvas: AnsiCanvas, top: int, left: int, mh: int, mw: int) -> None:
+        border_st = S_PANEL_ACTIVE if self.active_pane == "right" else S_PANEL_BORDER
+        canvas.draw_box(top, left, mh, mw, border_st)
+        inner_w = max(4, mw - 4)
+
+        # 탭 바 (상단 내부 1행)
+        tab_y = top + 1
+        tx = left + 2
+        for tid, key_num, label in RIGHT_TABS:
+            tab_txt = f"[{key_num}]{label}"
+            tw = disp_width(tab_txt)
+            if tx + tw >= left + mw - 1:
+                break
+            st = S_TAB_ACTIVE if self.active_tab == tid else S_TAB_IDLE
+            canvas.put_str(tab_y, tx, tab_txt, st)
+            self._hits.append(HitRegion(tab_y, tx, tx + tw, "select_tab", tid))
+            tx += tw + 1
+
+        # 탭 구분선
+        sep_y = top + 2
+        for x in range(left + 1, left + mw - 1):
+            canvas.set_cell(sep_y, x, "─", border_st)
+
+        # 본문 + 하단 버튼 생성
+        raw_lines, buttons = self._build_right_tab_content()
+        wrapped: List[Tuple[str, str]] = []
+        for text, role in raw_lines:
+            style = self._role_to_style(role)
+            for wl in wrap_to_width(text, inner_w):
+                wrapped.append((wl, style))
+
+        body_top = top + 3
+        body_bottom = top + mh - 3
+        view_h = max(1, body_bottom - body_top + 1)
+        max_scroll = max(0, len(wrapped) - view_h)
+        self._last_max_scroll = max_scroll
+        if self.right_scroll > max_scroll:
+            self.right_scroll = max_scroll
+        if self.right_scroll < 0:
+            self.right_scroll = 0
+
+        for i in range(view_h):
+            li = self.right_scroll + i
+            if li >= len(wrapped):
+                break
+            txt, st = wrapped[li]
+            canvas.put_str(body_top + i, left + 2, txt, st, max_w=inner_w)
+
+        # 스크롤 표시기
+        if max_scroll > 0:
+            ind = f" {self.right_scroll + 1}-{min(len(wrapped), self.right_scroll + view_h)}/{len(wrapped)} "
+            canvas.put_str(top, left + mw - disp_width(ind) - 2, ind, S_DIM)
+
+        # 하단 복사/토글 버튼 바
+        btn_y = top + mh - 2
+        bx = left + 2
+        for label, action in buttons:
+            btn_txt = f" {label} "
+            bw = disp_width(btn_txt)
+            if bx + bw >= left + mw - 1:
+                break
+            st = S_BTN_PRIMARY if action.startswith("copy_") else S_BTN_IDLE
+            canvas.put_str(btn_y, bx, btn_txt, st)
+            self._hits.append(HitRegion(btn_y, bx, bx + bw, "right_btn", action))
+            bx += bw + 1
+
+    def _draw_modal(self, canvas: AnsiCanvas, h: int, w: int) -> None:
+        if self.modal == "issues":
+            mw = min(w - 6, 68)
+            mh = 9
+            top = max(1, (h - mh) // 2)
+            left = max(1, (w - mw) // 2)
+            canvas.fill_rect(top, left, mh, mw, S_RESET)
+            canvas.draw_box(top, left, mh, mw, S_CYAN_B)
+            canvas.put_str(top, left + 2, " Issues / 버그 리포트 ", S_ISSUES)
+            canvas.put_str(top + 2, left + 3, "문제 발생 또는 개선 제안은 아래 저장소로 등록해 주세요.", S_RESET, max_w=mw - 6)
+            canvas.put_str(top + 4, left + 3, ISSUES_URL, S_CYAN_B, max_w=mw - 6)
+            canvas.put_str(top + 6, left + 3, "[c] URL 복사    [Enter / Esc] 닫기", S_YELLOW_B, max_w=mw - 6)
+        elif self.modal == "confirm_overwrite":
+            mw = min(w - 6, 68)
+            mh = 10
+            top = max(1, (h - mh) // 2)
+            left = max(1, (w - mw) // 2)
+            canvas.fill_rect(top, left, mh, mw, S_RESET)
+            canvas.draw_box(top, left, mh, mw, S_RED_B)
+            canvas.put_str(top, left + 2, " 기존 키 파일 덮어쓰기 확인 ", S_ISSUES)
+            canvas.put_str(top + 2, left + 3, "동일한 경로의 SSH 키 파일이 이미 존재합니다:", S_YELLOW_B, max_w=mw - 6)
+            canvas.put_str(top + 4, left + 3, self.cfg.display_private_path(), S_WHITE_B, max_w=mw - 6)
+            canvas.put_str(top + 5, left + 3, "덮어쓰면 기존 키로 서명/인증할 수 없게 됩니다.", S_DIM, max_w=mw - 6)
+            canvas.put_str(top + 7, left + 3, "[y] 덮어쓰기 생성    [n / Esc] 취소", S_RED_B, max_w=mw - 6)
+
+    def render(self, h: int, w: int) -> Tuple[AnsiCanvas, Optional[Tuple[int, int]]]:
+        self._hits = []
+        canvas = AnsiCanvas(h, w)
+        if h < 14 or w < 60:
+            canvas.put_str(0, 0, f"{TOOL_NAME}: 터미널이 너무 작습니다 ({w}x{h}, 최소 60x14).", S_YELLOW_B)
+            canvas.put_str(1, 0, "창을 넓히거나 [q]로 종료하세요.", S_RESET)
+            return canvas, None
+
+        self._draw_top_bar(canvas, w)
+        # Row 1: 상태 / 안내 토스트 줄
+        canvas.fill_row(1, S_RESET)
+        canvas.put_str(1, 1, f"▸ {self.status_msg}", self.status_style, max_w=w - 2)
+
+        pane_top = 2
+        pane_h = h - 3
+        left_w = max(36, min(52, int(w * 0.42)))
+        right_left = left_w
+        right_w = max(24, w - left_w)
+        self._left_split_x = left_w
+
+        cursor_pos = self._draw_left_pane(canvas, pane_top, 0, pane_h, left_w)
+        self._draw_right_pane(canvas, pane_top, right_left, pane_h, right_w)
+        self._draw_bottom_bar(canvas, h, w)
+
+        if self.modal is not None:
+            self._draw_modal(canvas, h, w)
+            cursor_pos = None
+
+        return canvas, cursor_pos
+
+    def _normalize_shortcut(self, key: Any) -> Any:
+        if isinstance(key, str) and key in _NON_ASCII_SHORTCUT_TO_ASCII:
+            return _NON_ASCII_SHORTCUT_TO_ASCII[key]
+        return key
+
+    def _handle_mouse(self, col: int, row: int) -> None:
+        if self.modal == "issues":
+            self.modal = None
+            return
+        if self.modal == "confirm_overwrite":
+            return
+        for hit in self._hits:
+            if hit.contains(row, col):
+                if hit.action == "open_issues":
+                    self.modal = "issues"
+                elif hit.action == "select_field":
+                    if self.editing:
+                        self._commit_edit()
+                    self.active_pane = "left"
+                    self.form_idx = int(hit.payload)
+                    fid = FORM_ITEMS[self.form_idx]
+                    self._begin_edit(fid)
+                elif hit.action == "btn_generate":
+                    if self.editing:
+                        self._commit_edit()
+                    self.active_pane = "left"
+                    self.form_idx = FORM_ITEMS.index("btn_generate")
+                    self._trigger_generate()
+                elif hit.action == "btn_reset":
+                    self._reset_form()
+                elif hit.action == "select_tab":
+                    if self.editing:
+                        self._commit_edit()
+                    self.active_pane = "right"
+                    self.active_tab = int(hit.payload)
+                    self.right_scroll = 0
+                elif hit.action == "right_btn":
+                    if hit.payload == "toggle_priv":
+                        self.show_private_key = not self.show_private_key
+                        self._set_status(
+                            "비밀키 평문을 표시했습니다." if self.show_private_key else "비밀키를 다시 마스킹했습니다.",
+                            S_YELLOW_B if self.show_private_key else S_CYAN,
+                        )
+                    else:
+                        self._copy_action(str(hit.payload))
+                return
+        # 빈 영역 클릭 시 패널 포커스 전환
+        if col < self._left_split_x:
+            self.active_pane = "left"
+        else:
+            self.active_pane = "right"
+
+    def handle_key(self, raw_key: Any, mouse_pos: Tuple[int, int, int] = (-1, -1, 0)) -> None:
+        if raw_key is None or raw_key == KEY_RESIZE:
+            return
+        if raw_key == KEY_MOUSE:
+            self._handle_mouse(mouse_pos[0], mouse_pos[1])
+            return
+
+        # 모달 상태 처리
+        if self.modal == "issues":
+            k = self._normalize_shortcut(raw_key)
+            if isinstance(k, str) and k.lower() == "c":
+                self._copy_action("copy_issues")
+                self.modal = None
+            elif raw_key in (KEY_ENTER, "\x1b", "q", "Q"):
+                self.modal = None
+            return
+        if self.modal == "confirm_overwrite":
+            k = self._normalize_shortcut(raw_key)
+            if isinstance(k, str) and k.lower() == "y":
+                self.modal = None
+                self._trigger_generate(force_override=True)
+            elif k in ("n", "N", "\x1b", "q", "Q"):
+                self.modal = None
+                self._set_status("덮어쓰기를 취소했습니다.", S_CYAN)
+            return
+
+        # 텍스트 입력 편집 모드
+        if self.editing:
+            if raw_key == KEY_ENTER:
+                self._commit_edit()
+            elif raw_key == "\x1b":
+                self.editing = False
+                self._set_status("편집을 취소했습니다.", S_DIM)
+            elif raw_key == KEY_BACKSPACE:
+                if self.edit_cursor > 0:
+                    self.edit_buf = self.edit_buf[: self.edit_cursor - 1] + self.edit_buf[self.edit_cursor:]
+                    self.edit_cursor -= 1
+            elif raw_key == KEY_DC:
+                if self.edit_cursor < len(self.edit_buf):
+                    self.edit_buf = self.edit_buf[: self.edit_cursor] + self.edit_buf[self.edit_cursor + 1:]
+            elif raw_key == KEY_LEFT:
+                self.edit_cursor = max(0, self.edit_cursor - 1)
+            elif raw_key == KEY_RIGHT:
+                self.edit_cursor = min(len(self.edit_buf), self.edit_cursor + 1)
+            elif raw_key == KEY_HOME or raw_key == "\x01":
+                self.edit_cursor = 0
+            elif raw_key == KEY_END or raw_key == "\x05":
+                self.edit_cursor = len(self.edit_buf)
+            elif raw_key == "\x15":  # Ctrl+U
+                self.edit_buf = self.edit_buf[self.edit_cursor:]
+                self.edit_cursor = 0
+            elif raw_key == "\x0b":  # Ctrl+K
+                self.edit_buf = self.edit_buf[: self.edit_cursor]
+            elif isinstance(raw_key, str) and len(raw_key) == 1 and ord(raw_key) >= 32:
+                self.edit_buf = self.edit_buf[: self.edit_cursor] + raw_key + self.edit_buf[self.edit_cursor:]
+                self.edit_cursor += 1
+            return
+
+        k = self._normalize_shortcut(raw_key)
+
+        # 전역 단축키
+        if k in ("q", "Q"):
+            self._running = False
+            return
+        if raw_key == "\t" or raw_key == KEY_BTAB:
+            self.active_pane = "right" if self.active_pane == "left" else "left"
+            return
+        if isinstance(k, str) and k in ("1", "2", "3", "4", "5"):
+            self.active_tab = int(k) - 1
+            self.right_scroll = 0
+            return
+        if isinstance(k, str) and k.lower() == "g":
+            self._trigger_generate()
+            return
+        if isinstance(k, str) and k.lower() == "c":
+            self._context_copy()
+            return
+        if isinstance(k, str) and k.lower() == "v":
+            self.show_private_key = not self.show_private_key
+            self.active_tab = 2
+            self.right_scroll = 0
+            self._set_status(
+                "비밀키 평문을 표시했습니다." if self.show_private_key else "비밀키를 다시 마스킹했습니다.",
+                S_YELLOW_B if self.show_private_key else S_CYAN,
+            )
+            return
+        if isinstance(k, str) and k.lower() == "r":
+            self.conflict_report = inspect_git_conflicts(self.cfg)
+            self._set_status("Git Global/Local 설정 충돌 상태를 다시 진단했습니다.", S_CYAN_B)
+            return
+
+        # 패널별 탐색
+        if self.active_pane == "left":
+            if raw_key == KEY_UP:
+                self.form_idx = (self.form_idx - 1) % len(FORM_ITEMS)
+            elif raw_key == KEY_DOWN:
+                self.form_idx = (self.form_idx + 1) % len(FORM_ITEMS)
+            elif raw_key in (KEY_LEFT, KEY_RIGHT):
+                fid = FORM_ITEMS[self.form_idx]
+                if fid in ("platform", "key_type", "dry_run"):
+                    self._begin_edit(fid)
+            elif raw_key in (KEY_ENTER, " "):
+                self._begin_edit(FORM_ITEMS[self.form_idx])
+        else:
+            if raw_key == KEY_UP:
+                self.right_scroll = max(0, self.right_scroll - 1)
+            elif raw_key == KEY_DOWN:
+                self.right_scroll = min(self._last_max_scroll, self.right_scroll + 1)
+            elif raw_key == KEY_PPAGE:
+                self.right_scroll = max(0, self.right_scroll - 8)
+            elif raw_key == KEY_NPAGE:
+                self.right_scroll = min(self._last_max_scroll, self.right_scroll + 8)
+            elif raw_key == KEY_LEFT:
+                self.active_tab = (self.active_tab - 1) % len(RIGHT_TABS)
+                self.right_scroll = 0
+            elif raw_key == KEY_RIGHT:
+                self.active_tab = (self.active_tab + 1) % len(RIGHT_TABS)
+                self.right_scroll = 0
+
+    def run(self) -> int:
+        term = AnsiTerminal()
+        try:
+            term.enter()
+            first = True
+            while self._running:
+                h, w = term.get_size()
+                canvas, cursor_pos = self.render(h, w)
+                term.present(canvas, full_redraw=first, cursor_pos=cursor_pos)
+                first = False
+                key = term.read_key(timeout_ms=250)
+                if key == KEY_RESIZE:
+                    first = True
+                    continue
+                if key is not None:
+                    self.handle_key(key, term.last_mouse)
+        except KeyboardInterrupt:
+            return 0
+        finally:
+            term.exit()
+        return 0
+
+
+# ==============================================================================
+# [CLI Help & Non-Interactive Execution]
+# ==============================================================================
+
+
+def print_help() -> None:
+    help_text = f"""\
+사용법 (Usage):
+  {TOOL_NAME} [OPTIONS]
+
+설명:
+  GitHub / GitLab.com / 자가구축 GitLab 커밋·태그 서명용 SSH Signing Key를 생성하고,
+  웹 등록용 Title 자동 제안, 키 내용 확인·클립보드 복사, 웹 등록 안내 및
+  Git Global/Local 설정·충돌 요소를 제공하는 Python 3 표준 라이브러리 전용 TUI/CLI 도구입니다.
+
+  인자 없이 실행하면 좌우 분할 대화형 TUI 화면이 열립니다.
+
+옵션 (Long Option 전용):
+  --dry-run                 실제 키 파일을 생성하지 않고 실행 예정 명령과 안내만 시뮬레이션합니다.
+  --platform <값>           대상 플랫폼 선택: github | gitlab | gitlab-self (기본값: github)
+  --host <호스트>           GitLab 자가구축 도메인 또는 URL (예: gitlab.company.co.kr)
+  --name <키이름>           생성할 SSH 키 파일 이름 (기본값: {DEFAULT_KEY_NAME})
+  --title <제목>            웹 등록용 Title (생략 시 키 이름 기반으로 자동 제안)
+  --email <이메일>          키 코멘트 및 Git 서명 이메일 (생략 시 git config user.email 감지)
+  --dir <디렉토리>          SSH 키 저장 경로 (기본값: {DEFAULT_KEY_DIR})
+  --type <알고리즘>         키 알고리즘 선택: ed25519 | rsa | ecdsa (기본값: {DEFAULT_KEY_TYPE})
+  --passphrase <문구>       개인키 암호문구 (생략 시 빈 값 — AI Agent/자동화 환경용)
+  --force                   동일 이름의 키 파일이 이미 존재할 경우 덮어씁니다.
+  --non-interactive         TUI 없이 CLI 모드로 즉시 생성(또는 Dry-Run) 및 안내를 출력합니다.
+  --version                 버전 정보를 출력하고 종료합니다.
+  --help                    이 도움말을 출력하고 종료합니다.
+
+예시:
+  {TOOL_NAME}
+  {TOOL_NAME} --dry-run --platform github --name antigravity-github-signing-key
+  {TOOL_NAME} --non-interactive --dry-run --platform gitlab-self --host gitlab.company.co.kr \\
+      --name work-gitlab-signing-key --email dev@company.co.kr
+
+Issues: {ISSUES_URL}
+Author: {AUTHOR_EMAIL}
+"""
+    print(help_text, end="")
+
+
+def run_non_interactive(cfg: SignKeyConfig) -> int:
+    res = generate_signing_key(cfg)
+    conflict = inspect_git_conflicts(cfg)
+
+    print(f"=== {TOOL_NAME} v{SCRIPT_FILE_VERSION} ===")
+    print(f"상태       : {'OK' if res.ok else 'ERROR'} ({'DRY-RUN' if res.dry_run else 'CREATE'})")
+    print(f"메시지     : {res.message}")
+    print(f"플랫폼     : {PLATFORM_LABELS.get(cfg.platform, cfg.platform)}")
+    print(f"호스트     : {cfg.clean_host()}")
+    print(f"키 이름    : {cfg.key_name}")
+    print(f"웹 Title   : {cfg.web_title}")
+    print(f"이메일     : {cfg.email}")
+    print(f"비밀키 경로: {cfg.display_private_path()}")
+    print(f"공개키 경로: {cfg.display_public_path()}")
+    if res.command_display:
+        print(f"실행 명령  : {res.command_display}")
+    if res.fingerprint:
+        print(f"지문       : {res.fingerprint}")
+    if res.error_detail:
+        print(f"\n[상세]\n{res.error_detail}", file=sys.stderr)
+    if res.public_key_content:
+        print(f"\n--- 공개키 ({cfg.display_public_path()}) ---\n{res.public_key_content}")
+
+    print("\n--- 웹 등록 안내 ---")
+    for line, _role in build_web_guide_lines(cfg):
+        print(line)
+
+    print("\n--- Git 설정 및 충돌 분석 ---")
+    for line, _role in build_git_guide_lines(cfg, conflict, res.public_key_content):
+        print(line)
+
+    return 0 if res.ok else 1
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--dry-run", action="store_true", default=False)
+    parser.add_argument("--platform", default="github")
+    parser.add_argument("--host", default="")
+    parser.add_argument("--name", dest="key_name", default=DEFAULT_KEY_NAME)
+    parser.add_argument("--title", dest="web_title", default="")
+    parser.add_argument("--email", default="")
+    parser.add_argument("--dir", dest="key_dir", default=DEFAULT_KEY_DIR)
+    parser.add_argument("--type", dest="key_type", default=DEFAULT_KEY_TYPE)
+    parser.add_argument("--passphrase", default="")
+    parser.add_argument("--force", action="store_true", default=False)
+    parser.add_argument("--non-interactive", action="store_true", default=False)
+    parser.add_argument("--version", action="store_true", default=False)
+    parser.add_argument("--help", action="store_true", default=False)
+
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        print(f"[ERROR] 알 수 없는 옵션입니다: {' '.join(unknown)}", file=sys.stderr)
+        print(f"도움말은 '{TOOL_NAME} --help'를 실행해 주세요.", file=sys.stderr)
+        sys.exit(1)
+    return args
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    if args.help:
+        print_help()
+        return 0
+    if args.version:
+        print(f"{TOOL_NAME} {SCRIPT_FILE_VERSION}")
+        return 0
+
+    if args.platform not in SUPPORTED_PLATFORMS:
+        print(
+            f"[ERROR] 지원하지 않는 플랫폼입니다: {args.platform} (허용: {', '.join(SUPPORTED_PLATFORMS)})",
+            file=sys.stderr,
+        )
+        return 1
+    if args.key_type not in SUPPORTED_KEY_TYPES:
+        print(
+            f"[ERROR] 지원하지 않는 알고리즘입니다: {args.key_type} (허용: {', '.join(SUPPORTED_KEY_TYPES)})",
+            file=sys.stderr,
+        )
+        return 1
+
+    detected_email = args.email.strip() or detect_git_user_email()
+    host = args.host.strip() or default_host_for_platform(args.platform)
+    web_title = args.web_title.strip() or suggest_title_from_key_name(args.key_name)
+
+    cfg = SignKeyConfig(
+        platform=args.platform,
+        host=host,
+        key_name=args.key_name.strip(),
+        web_title=web_title,
+        email=detected_email,
+        key_dir=args.key_dir.strip() or DEFAULT_KEY_DIR,
+        key_type=args.key_type,
+        passphrase=args.passphrase,
+        dry_run=bool(args.dry_run),
+        force=bool(args.force),
+    )
+
+    if args.non_interactive or not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return run_non_interactive(cfg)
+
+    app = SignKeyTUI(cfg)
+    return app.run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
