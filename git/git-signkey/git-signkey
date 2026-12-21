@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import unicodedata
 
 
-SCRIPT_FILE_VERSION = "2026.12.21.1"
+SCRIPT_FILE_VERSION = "2026.12.21.2"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 TOOL_NAME = "git-signkey"
@@ -792,14 +792,164 @@ def build_git_guide_lines(cfg: SignKeyConfig, conflict: GitConflictReport, pub_c
     return lines
 
 
+_CLIPBOARD_HOLDER_PROC: Optional[subprocess.Popen] = None
+
+# tkinter 백그라운드 클립보드 홀더 코드 (비밀키는 argv/디스크 없이 stdin 파이프로만 수신)
+_TK_CLIPBOARD_HOLDER_CODE = r"""
+import signal
+import sys
+import tkinter as tk
+
+text = sys.stdin.read()
+if not text:
+    sys.stderr.write("empty stdin\n")
+    sys.stderr.flush()
+    raise SystemExit(1)
+
+root = tk.Tk()
+root.withdraw()
+root.title("git-signkey-clipboard-holder")
+root.clipboard_clear()
+root.clipboard_append(text)
+root.update_idletasks()
+root.update()
+
+# 부모 프로세스(git-signkey)에 클립보드 준비 완료 신호 전달
+sys.stdout.write("READY\n")
+sys.stdout.flush()
+
+def _shutdown(*_args):
+    try:
+        root.destroy()
+    except Exception:
+        pass
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, _shutdown)
+signal.signal(signal.SIGINT, _shutdown)
+
+# 최대 10분간 유지 후 자동 종료 (TUI 종료 후에도 붙여넣기 가능)
+root.after(600000, _shutdown)
+
+# 다른 앱이 클립보드를 덮어쓰면 즉시 자동 종료하여 리소스 반환
+def _check_owner():
+    try:
+        owner = root.tk.call("selection", "own", "-selection", "CLIPBOARD")
+        if str(owner) != str(root):
+            _shutdown()
+            return
+    except Exception:
+        _shutdown()
+        return
+    root.after(1500, _check_owner)
+
+root.after(1500, _check_owner)
+root.mainloop()
+"""
+
+
+def _terminate_clipboard_holder() -> None:
+    """이전 tkinter 클립보드 홀더 프로세스를 안전하게 종료합니다."""
+    global _CLIPBOARD_HOLDER_PROC
+    proc = _CLIPBOARD_HOLDER_PROC
+    if proc is None:
+        return
+    _CLIPBOARD_HOLDER_PROC = None
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+    except OSError:
+        pass
+
+
+def _send_osc52(text: str) -> bool:
+    """SSH/원격 또는 터미널 통합용 OSC 52 이스케이프 시퀀스를 전송합니다."""
+    try:
+        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        seq = f"\033]52;c;{encoded}\a"
+        if os.environ.get("TMUX"):
+            seq = f"\033Ptmux;\033{seq}\033\\"
+        with open("/dev/tty", "w", encoding="ascii", errors="ignore") as tty:
+            tty.write(seq)
+            tty.flush()
+        return True
+    except OSError:
+        return False
+
+
+def _copy_via_tkinter_holder(text: str) -> Tuple[bool, str]:
+    """외부 CLI(wl-copy/xclip/xsel) 미설치 시 Python 내장 tkinter 백그라운드 홀더로 복사합니다."""
+    global _CLIPBOARD_HOLDER_PROC
+    if not os.environ.get("DISPLAY"):
+        return False, "DISPLAY 미설정"
+    try:
+        import importlib.util
+        if importlib.util.find_spec("tkinter") is None:
+            return False, "tkinter 미설치"
+    except (ImportError, ValueError):
+        return False, "tkinter 조회 실패"
+
+    _terminate_clipboard_holder()
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", _TK_CLIPBOARD_HOLDER_CODE],
+            shell=False,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return False, f"tkinter 실행 실패: {exc}"
+
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        proc.stdin.write(text)
+        proc.stdin.close()
+        # READY 신호 대기 (최대 3초)
+        ready_r, _, _ = select.select([proc.stdout], [], [], 3.0)
+        if not ready_r:
+            proc.terminate()
+            return False, "tkinter 클립보드 응답 시간 초과"
+        line = proc.stdout.readline().strip()
+        if line != "READY":
+            err_msg = ""
+            if proc.stderr is not None:
+                try:
+                    err_msg = proc.stderr.read().strip()
+                except OSError:
+                    pass
+            proc.terminate()
+            return False, err_msg or "tkinter 클립보드 초기화 실패"
+        # stdout/stderr 파이프 닫기 (홀더가 백그라운드에서 계속 안전 실행되도록)
+        proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        _CLIPBOARD_HOLDER_PROC = proc
+        return True, "tkinter"
+    except (OSError, ValueError) as exc:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        return False, f"tkinter 파이프 오류: {exc}"
+
+
 def copy_to_clipboard(text: str) -> Tuple[bool, str]:
-    """로컬 클립보드 유틸리티(wl-copy/xclip/xsel/pbcopy) 또는 OSC 52로 복사합니다."""
+    """다단계 클립보드 복사: 로컬 CLI -> tkinter 백그라운드 홀더 -> OSC 52 폴백."""
     if not text:
         return False, "복사할 내용이 비어 있습니다."
     is_ssh = bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+    is_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
     candidates: List[List[str]] = []
     if not is_ssh:
-        if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        if is_wayland and shutil.which("wl-copy"):
             candidates.append(["wl-copy"])
         if os.environ.get("DISPLAY"):
             if shutil.which("xclip"):
@@ -822,22 +972,30 @@ def copy_to_clipboard(text: str) -> Tuple[bool, str]:
                 check=False,
             )
             if proc.returncode == 0:
+                _terminate_clipboard_holder()
                 return True, f"클립보드에 복사했습니다 ({cmd[0]})."
         except (OSError, subprocess.TimeoutExpired):
             continue
 
-    # OSC 52 폴백 (SSH / 원격 / 로컬 클립보드 도구 미설치 환경)
-    try:
-        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-        seq = f"\033]52;c;{encoded}\a"
-        if os.environ.get("TMUX"):
-            seq = f"\033Ptmux;\033{seq}\033\\"
-        with open("/dev/tty", "w", encoding="ascii", errors="ignore") as tty:
-            tty.write(seq)
-            tty.flush()
-        return True, "클립보드 복사 시퀀스를 전송했습니다 (OSC 52)."
-    except OSError:
-        return False, "클립보드 도구를 찾지 못해 복사에 실패했습니다 (wl-copy/xclip/xsel/pbcopy 필요)."
+    # 2순위: 로컬 GUI(X11/XWayland) 환경에서 외부 CLI 도구가 없을 때 tkinter 백그라운드 홀더 사용
+    if not is_ssh and os.environ.get("DISPLAY"):
+        tk_ok, tk_info = _copy_via_tkinter_holder(text)
+        if tk_ok:
+            # Wayland 세션에서는 네이티브 터미널/앱 호환을 위해 OSC 52도 조용히 병행 전송
+            if is_wayland:
+                _send_osc52(text)
+                return True, "클립보드에 복사했습니다 (tkinter·10분 유지 / 권장: wl-clipboard 설치)."
+            return True, "클립보드에 복사했습니다 (tkinter·10분 유지)."
+
+    # 3순위: OSC 52 폴백 (SSH / 원격 / GUI 미연결 환경)
+    if _send_osc52(text):
+        if is_ssh:
+            return True, "OSC 52 복사 시퀀스를 전송했습니다 (터미널의 OSC 52 허용 설정 필요)."
+        hint = "wl-clipboard 설치 권장" if is_wayland else "xclip 또는 xsel 설치 권장"
+        return False, f"로컬 복사 도구 없음 — OSC 52만 전송됨 ({hint})."
+
+    hint = "wl-clipboard" if is_wayland else "xclip/xsel"
+    return False, f"클립보드 복사에 실패했습니다 ({hint} 설치 필요)."
 
 
 # ==============================================================================
@@ -1788,7 +1946,7 @@ class SignKeyTUI:
                         lines.append((pl, "normal"))
                 else:
                     lines.append(("  • • • • • •  보안을 위해 비밀키 본문이 마스킹되어 있습니다.  • • • • • •", "warn"))
-                    lines.append(("  - 내용 확인: [v] 키 또는 아래 [👁 보기] 버튼 클릭", "dim"))
+                    lines.append(("  - 내용 확인: [v] 키 또는 아래 [보기] 버튼 클릭", "dim"))
                     lines.append(("  - 클립보드 복사: [c] 키 또는 아래 [📋 비밀키 복사] 버튼 클릭 (노출 없이 복사 가능)", "dim"))
             else:
                 lines.extend([
@@ -1802,7 +1960,7 @@ class SignKeyTUI:
             for cl in build_claude_agent_snippet(self.cfg, priv_txt).splitlines():
                 lines.append((f"  {cl}", "dim" if cl.startswith("#") else "accent"))
             buttons = [
-                ("👁 숨기기" if self.show_private_key else "👁 보기", "toggle_priv"),
+                ("숨김" if self.show_private_key else "보기", "toggle_priv"),
                 ("📋 비밀키 복사", "copy_priv"),
                 ("📋 Claude 안내 복사", "copy_claude"),
             ]
