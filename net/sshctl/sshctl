@@ -36,7 +36,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import unicodedata
 
 
-SCRIPT_FILE_VERSION = "2026.12.17.6"
+SCRIPT_FILE_VERSION = "2026.12.21.1"
 CONFIG_SCHEMA_VERSION = "1.0"
 MASKED_CREDENTIAL = "****************"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
@@ -54,6 +54,8 @@ _IPV4_RE = re.compile(r"^([0-9]{1,3}\.){3}[0-9]{1,3}$")
 _DOMAIN_RE = re.compile(r"^[A-Za-z0-9.-]+$")
 _VAR_BARE_RE = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)")
 _VAR_BRACED_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_FOREIGN_HOME_LINUX_RE = re.compile(r"^(?:/System/Volumes/Data)?/home/([^/]+)(?:/(.*))?$")
+_FOREIGN_HOME_MACOS_RE = re.compile(r"^/Users/([^/]+)(?:/(.*))?$")
 
 # Direct ANSI TUI 종료 직후 마우스 추적·Synchronized Update 해제, Auto-Wrap/커서/속성 및 Alt-Screen 완전 복구 시퀀스
 _TERMINAL_RESTORE_SEQ = (
@@ -239,8 +241,8 @@ class UserSettings:
             pass
         payload = json.dumps(
             {
-                "config_file": self.config_file,
-                "masterkey_file": self.masterkey_file,
+                "config_file": _normalize_portable_home_path(self.config_file),
+                "masterkey_file": _normalize_portable_home_path(self.masterkey_file),
                 "show_credential": self.show_credential,
             },
             ensure_ascii=False,
@@ -502,7 +504,93 @@ def _short_home_path(p: Path) -> str:
     return s
 
 
+def _normalize_portable_home_path(path_str: str) -> str:
+    """현재 사용자 $HOME 하위 경로를 OS 독립적인 '~/' 포터블 표기로 정규화합니다."""
+    s = (path_str or "").strip()
+    if not s:
+        return ""
+    if s == "~" or s.startswith("~/") or s == "$HOME" or s.startswith("$HOME/") or s.startswith("${HOME}/"):
+        return s
+    home = str(Path.home())
+    if s == home:
+        return "~"
+    if s.startswith(home + os.sep):
+        return "~" + s[len(home) :]
+    try:
+        resolved_home = str(Path.home().resolve())
+        if resolved_home != home:
+            if s == resolved_home:
+                return "~"
+            if s.startswith(resolved_home + os.sep):
+                return "~" + s[len(resolved_home) :]
+    except OSError:
+        pass
+    return s
+
+
+def _expand_home_vars(path_str: str) -> str:
+    """경로 문자열의 ~ 및 $HOME / ${HOME} 표현을 현재 사용자 홈으로 확장합니다."""
+    s = (path_str or "").strip()
+    if not s:
+        return ""
+    home = str(Path.home())
+    if s == "$HOME" or s == "${HOME}":
+        return home
+    if s.startswith("$HOME/"):
+        s = home + s[5:]
+    elif s.startswith("${HOME}/"):
+        s = home + s[7:]
+    return os.path.expanduser(s)
+
+
+def _relocate_cross_os_home_path(
+    path_str: str,
+    require_target_exists: bool = False,
+) -> Tuple[str, bool]:
+    """Linux(/home/<user>) <-> macOS(/Users/<user>) 간 동기화된 타 OS 홈 경로를 현재 OS 홈으로 재배치합니다."""
+    expanded = _expand_home_vars(path_str)
+    if not expanded:
+        return "", False
+    if os.path.exists(expanded):
+        return expanded, False
+
+    cur_home = Path.home()
+    cur_home_str = str(cur_home)
+    cur_user = cur_home.name
+
+    matched_user: Optional[str] = None
+    rel_part: Optional[str] = None
+
+    m_linux = _FOREIGN_HOME_LINUX_RE.match(expanded)
+    if m_linux and not cur_home_str.startswith("/home/"):
+        matched_user = m_linux.group(1)
+        rel_part = m_linux.group(2) or ""
+    else:
+        m_mac = _FOREIGN_HOME_MACOS_RE.match(expanded)
+        if m_mac and not cur_home_str.startswith("/Users/"):
+            matched_user = m_mac.group(1)
+            rel_part = m_mac.group(2) or ""
+
+    if matched_user is None:
+        return expanded, False
+
+    candidate = (cur_home / rel_part) if rel_part else cur_home
+    if require_target_exists:
+        if candidate.exists():
+            return str(candidate), True
+        return expanded, False
+
+    if matched_user == cur_user or candidate.exists() or candidate.parent.exists():
+        return str(candidate), True
+    return expanded, False
+
+
 def _detect_os_pretty_name() -> str:
+    if platform.system() == "Darwin":
+        mac_ver = platform.mac_ver()[0]
+        if mac_ver:
+            return f"macOS {mac_ver} (darwin/{platform.machine()})"
+        return f"macOS ({platform.release()}, darwin/{platform.machine()})"
     os_release = Path("/etc/os-release")
     if os_release.is_file():
         try:
@@ -989,10 +1077,13 @@ def filter_and_sort_connections(config: ConfigData, query: str) -> List[IndexedC
 # ==============================================================================
 
 
-def resolve_path_abs(path_str: str) -> Path:
+def resolve_path_abs(path_str: str, allow_cross_os_relocate: bool = False) -> Path:
     if not path_str:
         return Path("")
-    expanded = os.path.expanduser(path_str)
+    if allow_cross_os_relocate:
+        expanded, _ = _relocate_cross_os_home_path(path_str, require_target_exists=False)
+    else:
+        expanded = _expand_home_vars(path_str)
     p = Path(expanded)
     if not p.is_absolute():
         p = Path.cwd() / p
@@ -1083,6 +1174,10 @@ def expand_key_path_runtime(path_str: str) -> str:
         p = str(Path.home())
     elif p.startswith("~/"):
         p = str(Path.home()) + p[1:]
+    if p and not os.path.isfile(p):
+        relocated, changed = _relocate_cross_os_home_path(p, require_target_exists=True)
+        if changed and os.path.isfile(relocated):
+            return relocated
     return p
 
 
@@ -1202,20 +1297,23 @@ class ConfigRepository:
 
     def ensure_exists(self, masterkey_path: Path) -> None:
         config_dir = self.config_path.parent
-        if not config_dir.exists():
-            config_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                os.chmod(config_dir, 0o700)
-            except OSError:
-                pass
-        if not self.config_path.exists():
-            mk_md5 = calc_file_md5(masterkey_path) if masterkey_path.is_file() else ""
-            self.save(ConfigData(version=CONFIG_SCHEMA_VERSION, masterkey_md5=mk_md5, connections=[]))
-        else:
-            try:
-                os.chmod(self.config_path, 0o600)
-            except OSError:
-                pass
+        try:
+            if not config_dir.exists():
+                config_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.chmod(config_dir, 0o700)
+                except OSError:
+                    pass
+            if not self.config_path.exists():
+                mk_md5 = calc_file_md5(masterkey_path) if masterkey_path.is_file() else ""
+                self.save(ConfigData(version=CONFIG_SCHEMA_VERSION, masterkey_md5=mk_md5, connections=[]))
+            else:
+                try:
+                    os.chmod(self.config_path, 0o600)
+                except OSError:
+                    pass
+        except OSError as exc:
+            raise RuntimeError(f"설정 디렉토리/파일을 생성할 수 없습니다 ({self.config_path}): {exc}") from exc
 
     def load(self) -> ConfigData:
         try:
@@ -2053,6 +2151,142 @@ class AnsiTerminal:
         return None
 
 
+class TextInputState:
+    """유니코드·한글 전각(폭 2)을 정확히 지원하는 단일행 텍스트 입력 편집기입니다.
+
+    키보드 좌/우 이동(←/→), Home/End(Ctrl+A/E), Backspace/Delete, 커서 위치 삽입,
+    Ctrl+K/U 및 마우스 클릭 표시 열 기반 커서 위치 지정(click_at)을 지원합니다.
+    """
+
+    def __init__(self, text: str = "") -> None:
+        self.text: str = text
+        self.cursor: int = len(text)
+        self.scroll_cols: int = 0
+
+    def set_text(self, text: str, cursor_at_end: bool = True) -> None:
+        self.text = text
+        self.cursor = len(text) if cursor_at_end else min(self.cursor, len(text))
+        if self.cursor == 0:
+            self.scroll_cols = 0
+
+    def _display_chars(self, masked: bool = False) -> List[str]:
+        if masked:
+            return ["*"] * len(self.text)
+        return [" " if unicodedata.category(ch).startswith("C") else ch for ch in self.text]
+
+    def _col_offsets(self, disp_chars: Sequence[str]) -> List[int]:
+        offsets = [0]
+        acc = 0
+        for ch in disp_chars:
+            acc += char_display_width(ch)
+            offsets.append(acc)
+        return offsets
+
+    def move_left(self) -> None:
+        if self.cursor > 0:
+            self.cursor -= 1
+
+    def move_right(self) -> None:
+        if self.cursor < len(self.text):
+            self.cursor += 1
+
+    def move_home(self) -> None:
+        self.cursor = 0
+
+    def move_end(self) -> None:
+        self.cursor = len(self.text)
+
+    def insert(self, s: str) -> None:
+        if not s:
+            return
+        self.text = self.text[: self.cursor] + s + self.text[self.cursor :]
+        self.cursor += len(s)
+
+    def backspace(self) -> None:
+        if self.cursor > 0:
+            self.text = self.text[: self.cursor - 1] + self.text[self.cursor :]
+            self.cursor -= 1
+
+    def delete(self) -> None:
+        if self.cursor < len(self.text):
+            self.text = self.text[: self.cursor] + self.text[self.cursor + 1 :]
+
+    def clear(self) -> None:
+        self.text = ""
+        self.cursor = 0
+        self.scroll_cols = 0
+
+    def kill_to_end(self) -> None:
+        self.text = self.text[: self.cursor]
+
+    def handle_key(self, key: Any) -> bool:
+        """텍스트 편집 키를 처리하고 처리 여부를 반환합니다."""
+        if key == KEY_LEFT:
+            self.move_left()
+            return True
+        if key == KEY_RIGHT:
+            self.move_right()
+            return True
+        if key in (KEY_HOME, "\x01"):  # Home / Ctrl+A
+            self.move_home()
+            return True
+        if key in (KEY_END, "\x05"):  # End / Ctrl+E
+            self.move_end()
+            return True
+        if key == KEY_BACKSPACE:
+            self.backspace()
+            return True
+        if key == KEY_DC:
+            self.delete()
+            return True
+        if key == "\x15":  # Ctrl+U: 전체 지우기
+            self.clear()
+            return True
+        if key == "\x0b":  # Ctrl+K: 커서 이후 지우기
+            self.kill_to_end()
+            return True
+        if isinstance(key, str) and key.isprintable():
+            self.insert(key)
+            return True
+        return False
+
+    def render_view(self, input_w: int, masked: bool = False) -> Tuple[str, int]:
+        """input_w 폭에 맞는 가시 문자열과 커서의 상대 화면 열(0..input_w-1)을 반환합니다."""
+        if input_w <= 0:
+            return "", 0
+        self.cursor = max(0, min(self.cursor, len(self.text)))
+        disp_chars = self._display_chars(masked=masked)
+        offsets = self._col_offsets(disp_chars)
+        cur_col = offsets[self.cursor]
+        view_w = max(1, input_w - 1)
+
+        if cur_col < self.scroll_cols:
+            self.scroll_cols = cur_col
+        elif cur_col > self.scroll_cols + view_w:
+            self.scroll_cols = cur_col - view_w
+        if self.scroll_cols < 0:
+            self.scroll_cols = 0
+
+        # 전체 표시 폭이 input_w - 1 이하이면 항상 0부터 표시
+        if offsets[-1] <= view_w:
+            self.scroll_cols = 0
+
+        vis = slice_display_window("".join(disp_chars), self.scroll_cols, input_w)
+        cursor_screen_x = max(0, min(input_w - 1, cur_col - self.scroll_cols))
+        return vis, cursor_screen_x
+
+    def click_at(self, rel_col: int, masked: bool = False) -> None:
+        """입력칸 시작점 기준 상대 열(rel_col) 클릭 시 해당 문자 위치로 커서를 이동합니다."""
+        target_col = max(0, self.scroll_cols + max(0, rel_col))
+        disp_chars = self._display_chars(masked=masked)
+        offsets = self._col_offsets(disp_chars)
+        for idx in range(len(disp_chars)):
+            if target_col < offsets[idx + 1]:
+                self.cursor = idx
+                return
+        self.cursor = len(disp_chars)
+
+
 # ==============================================================================
 # [Pure TUI Application (SshctlTUI — Direct ANSI Cell-Grid)]
 # ==============================================================================
@@ -2075,8 +2309,9 @@ class SshctlTUI:
         self.crypto = crypto
         self.settings = settings
         self.show_credential = show_credential
-        self.filter_text = initial_query
+        self.filter_input = TextInputState(initial_query)
         self.filter_mode = False
+        self._filter_cursor_x = 0
         self.jump_digits = ""
         self.cursor = 0
         self.scroll_top = 0
@@ -2094,6 +2329,14 @@ class SshctlTUI:
         self.filtered_items: List[IndexedConnection] = []
 
         self._reload_items_from_config(preferred_group="ALL")
+
+    @property
+    def filter_text(self) -> str:
+        return self.filter_input.text
+
+    @filter_text.setter
+    def filter_text(self, value: str) -> None:
+        self.filter_input.set_text(value)
 
     def _reload_items_from_config(
         self,
@@ -2372,9 +2615,16 @@ class SshctlTUI:
             c = existing.conn
             cur_user = existing.username_plain if existing.username_plain is not None else self.crypto.decrypt_if_needed(c.username)
             cur_cred = existing.credential_plain if existing.credential_plain is not None else self.crypto.decrypt_if_needed(c.credential)
-            values = [c.group, c.name, c.host_type, c.host, str(c.port), cur_user, c.auth_type, cur_cred]
+            init_vals = [c.group, c.name, c.host_type, c.host, str(c.port), cur_user, c.auth_type, cur_cred]
         else:
-            values = ["default", "", "ipv4", "", "22", "", "password", ""]
+            init_vals = ["default", "", "ipv4", "", "22", "", "password", ""]
+
+        inputs: Dict[int, TextInputState] = {
+            idx: TextInputState(init_vals[idx])
+            for idx in (0, 1, 3, 4, 5, 7)
+        }
+        host_type_val = init_vals[2]
+        auth_type_val = init_vals[6]
 
         labels = [
             "group",
@@ -2394,23 +2644,23 @@ class SshctlTUI:
         force_full = True
 
         def try_split_host_port() -> None:
-            if values[2] != "ipv6":
-                m = _HOST_PORT_RE.match(values[3].strip())
+            if host_type_val != "ipv6":
+                m = _HOST_PORT_RE.match(inputs[3].text.strip())
                 if m:
-                    values[3] = m.group(1)
-                    values[4] = m.group(2)
+                    inputs[3].set_text(m.group(1))
+                    inputs[4].set_text(m.group(2))
 
         def try_save() -> bool:
             nonlocal focus, err_msg
             try_split_host_port()
-            grp = values[0].strip()
-            nm = values[1].strip()
-            ht = values[2].strip()
-            hst = values[3].strip()
-            prt = values[4].strip()
-            usr = values[5].strip()
-            at = values[6].strip()
-            crd = normalize_key_path_for_save(values[7].strip()) if at == "key" else values[7]
+            grp = inputs[0].text.strip()
+            nm = inputs[1].text.strip()
+            ht = host_type_val.strip()
+            hst = inputs[3].text.strip()
+            prt = inputs[4].text.strip()
+            usr = inputs[5].text.strip()
+            at = auth_type_val.strip()
+            crd = normalize_key_path_for_save(inputs[7].text.strip()) if at == "key" else inputs[7].text
 
             bad_idx, msg = validate_connection_fields(grp, nm, ht, hst, prt, usr, at, crd)
             if bad_idx is not None:
@@ -2446,6 +2696,16 @@ class SshctlTUI:
             self.status_msg = toast
             return True
 
+        def _hit_test_option(opts: Sequence[str], cur_val: str, rel_x: int) -> Optional[str]:
+            pos = 0
+            for opt in opts:
+                tok = f"[{opt.upper()}]" if opt == cur_val else f" {opt} "
+                tw = disp_width(tok)
+                if pos <= rel_x < pos + tw:
+                    return opt
+                pos += tw + 2
+            return None
+
         while True:
             h, w = term.get_size()
             mh = 18
@@ -2472,7 +2732,7 @@ class SshctlTUI:
                 ry = 2 + idx
                 lbl = labels[idx]
                 if idx == 7:
-                    lbl = "password" if values[6] == "password" else "key path"
+                    lbl = "password" if auth_type_val == "password" else "key path"
                 is_f = idx == focus
                 prefix = "▸ " if is_f else "  "
                 lbl_style = S_CYAN_B if is_f else S_BOLD
@@ -2480,38 +2740,34 @@ class SshctlTUI:
 
                 if idx == 2:
                     opts_str = "  ".join(
-                        f"[{opt.upper()}]" if opt == values[2] else f" {opt} "
+                        f"[{opt.upper()}]" if opt == host_type_val else f" {opt} "
                         for opt in host_types
                     )
                     val_style = S_BADGE_CYAN if is_f else S_GREEN
                     view.put(ry, input_x, pad_right_width(opts_str, input_w), val_style, max_w=input_w)
                 elif idx == 6:
                     opts_str = "  ".join(
-                        f"[{opt.upper()}]" if opt == values[6] else f" {opt} "
+                        f"[{opt.upper()}]" if opt == auth_type_val else f" {opt} "
                         for opt in auth_types
                     )
                     val_style = S_BADGE_CYAN if is_f else S_YELLOW
                     view.put(ry, input_x, pad_right_width(opts_str, input_w), val_style, max_w=input_w)
                 else:
-                    raw_val = values[idx]
-                    if idx == 7 and values[6] == "password" and not reveal_pw:
-                        shown = "*" * len(raw_val)
-                    else:
-                        shown = sanitize_display_text(raw_val)
-                    clipped = truncate_left_to_width(shown, input_w - 1)
+                    is_masked = idx == 7 and auth_type_val == "password" and not reveal_pw
+                    vis_str, cur_off = inputs[idx].render_view(input_w, masked=is_masked)
                     val_style = S_BADGE_CYAN if is_f else S_RESET
-                    view.put(ry, input_x, pad_right_width(clipped, input_w), val_style, max_w=input_w)
+                    view.put(ry, input_x, pad_right_width(vis_str, input_w), val_style, max_w=input_w)
                     if is_f:
-                        cursor_pos = view.to_global(ry, min(mw - 2, input_x + disp_width(clipped)))
+                        cursor_pos = view.to_global(ry, min(mw - 2, input_x + cur_off))
 
             if focus in (2, 6):
-                ctx_hint = "Space 또는 ←/→ 키로 옵션을 전환하세요."
-            elif focus == 7 and values[6] == "key":
-                ctx_hint = "[F4] 또는 [Ctrl+O]로 키 파일 탐색기를 열 수 있습니다. (~는 $HOME으로 자동 저장)"
-            elif focus == 7 and values[6] == "password":
-                ctx_hint = f"[F3] 비밀번호 미리보기 토글 (현재: {'표시' if reveal_pw else '마스킹'})"
+                ctx_hint = "Space, ←/→ 키 또는 마우스 클릭으로 옵션을 전환하세요."
+            elif focus == 7 and auth_type_val == "key":
+                ctx_hint = "[F4]/[Ctrl+O] 파일 탐색기 | ←/→·Home/End·클릭: 커서 이동 | ~는 $HOME 자동 저장"
+            elif focus == 7 and auth_type_val == "password":
+                ctx_hint = f"[F3] 비밀번호 보기 토글 ({'표시' if reveal_pw else '마스킹'}) | ←/→·Home/End·클릭: 커서 이동"
             else:
-                ctx_hint = "한글/영문 자유 입력 | Ctrl+U: 현재 칸 지우기"
+                ctx_hint = "←/→·Home/End·클릭: 커서 이동 | Del/BS: 삭제 | Ctrl+K: 끝삭제 | Ctrl+U: 비우기"
             view.put(11, 2, ctx_hint, S_CYAN)
 
             if err_msg:
@@ -2521,7 +2777,7 @@ class SshctlTUI:
             view.put(
                 mh - 2,
                 2,
-                "[↑/↓/Tab] 이동  [Ctrl+S / 끝칸 Enter] 저장  [F4] 파일찾기  [Esc] 취소",
+                "[↑/↓/Tab] 항목이동  [←/→/클릭] 커서  [Ctrl+S/끝칸 Enter] 저장  [Esc] 취소",
                 S_DIM,
             )
 
@@ -2540,6 +2796,25 @@ class SshctlTUI:
                 force_full = True
                 continue
             if key == KEY_MOUSE:
+                mx, my, _btn = term.last_mouse
+                if top + 2 <= my <= top + 9 and left < mx < left + mw - 1:
+                    clicked_idx = my - (top + 2)
+                    if focus == 3 and clicked_idx != 3:
+                        try_split_host_port()
+                    focus = clicked_idx
+                    rel_x = mx - (left + input_x)
+                    if clicked_idx == 2 and rel_x >= 0:
+                        picked_opt = _hit_test_option(host_types, host_type_val, rel_x)
+                        if picked_opt is not None:
+                            host_type_val = picked_opt
+                    elif clicked_idx == 6 and rel_x >= 0:
+                        picked_opt = _hit_test_option(auth_types, auth_type_val, rel_x)
+                        if picked_opt is not None:
+                            auth_type_val = picked_opt
+                    elif clicked_idx in inputs:
+                        is_masked = clicked_idx == 7 and auth_type_val == "password" and not reveal_pw
+                        if rel_x >= 0:
+                            inputs[clicked_idx].click_at(rel_x, masked=is_masked)
                 continue
             if key == "\x1b":
                 return False
@@ -2557,26 +2832,26 @@ class SshctlTUI:
                     try_split_host_port()
                 focus = (focus + 1) % 8
                 continue
-            if key == KEY_F3 and focus == 7 and values[6] == "password":
+            if key == KEY_F3 and focus == 7 and auth_type_val == "password":
                 reveal_pw = not reveal_pw
                 continue
-            if key in (KEY_F4, "\x0f") and focus == 7 and values[6] == "key":
-                start_p = expand_key_path_runtime(values[7]) if values[7].strip() else str(Path.home() / ".ssh")
+            if key in (KEY_F4, "\x0f") and focus == 7 and auth_type_val == "key":
+                start_p = expand_key_path_runtime(inputs[7].text) if inputs[7].text.strip() else str(Path.home() / ".ssh")
                 chosen_file = self._open_file_browser_modal(term, start_p, title=" SSH 키 파일 선택 ")
                 force_full = True
                 if chosen_file is not None:
-                    values[7] = normalize_key_path_for_save(str(chosen_file))
+                    inputs[7].set_text(normalize_key_path_for_save(str(chosen_file)))
                 continue
 
             if focus == 2 and key in (" ", KEY_LEFT, KEY_RIGHT):
-                cur_i = host_types.index(values[2]) if values[2] in host_types else 0
+                cur_i = host_types.index(host_type_val) if host_type_val in host_types else 0
                 step = -1 if key == KEY_LEFT else 1
-                values[2] = host_types[(cur_i + step) % len(host_types)]
+                host_type_val = host_types[(cur_i + step) % len(host_types)]
                 continue
             if focus == 6 and key in (" ", KEY_LEFT, KEY_RIGHT):
-                cur_i = auth_types.index(values[6]) if values[6] in auth_types else 0
+                cur_i = auth_types.index(auth_type_val) if auth_type_val in auth_types else 0
                 step = -1 if key == KEY_LEFT else 1
-                values[6] = auth_types[(cur_i + step) % len(auth_types)]
+                auth_type_val = auth_types[(cur_i + step) % len(auth_types)]
                 continue
 
             if key == KEY_ENTER:
@@ -2589,13 +2864,8 @@ class SshctlTUI:
                         return True
                 continue
 
-            if focus not in (2, 6):
-                if key == KEY_BACKSPACE:
-                    values[focus] = values[focus][:-1]
-                elif key == "\x15":  # Ctrl+U
-                    values[focus] = ""
-                elif isinstance(key, str) and key.isprintable():
-                    values[focus] += key
+            if focus in inputs:
+                inputs[focus].handle_key(key)
 
     def _confirm_delete_modal(self, term: AnsiTerminal, item: IndexedConnection) -> bool:
         c = item.conn
@@ -2701,16 +2971,16 @@ class SshctlTUI:
 
     def _open_settings_modal(self, term: AnsiTerminal) -> None:
         """[F2] 설정 모달: 설정 파일, RSA/Masterkey 경로(파일 탐색기 포함), 비밀번호/키 표시 토글."""
-        cfg_val = str(self.repo.config_path)
-        mk_val = str(self.crypto.masterkey_path)
+        cfg_input = TextInputState(_normalize_portable_home_path(str(self.repo.config_path)))
+        mk_input = TextInputState(_normalize_portable_home_path(str(self.crypto.masterkey_path)))
         show_cred = self.show_credential
         focus = 0
         err_msg = ""
         force_full = True
 
         def inspect_md5_status(cfg_s: str, mk_s: str) -> Tuple[str, str]:
-            cp = resolve_path_abs(cfg_s) if cfg_s.strip() else Path("")
-            mp = resolve_path_abs(mk_s) if mk_s.strip() else Path("")
+            cp = resolve_path_abs(cfg_s, allow_cross_os_relocate=True) if cfg_s.strip() else Path("")
+            mp = resolve_path_abs(mk_s, allow_cross_os_relocate=True) if mk_s.strip() else Path("")
             if not mp.is_file():
                 return "✗ 마스터키 파일이 존재하지 않습니다.", S_RED_B
             if not cp.is_file():
@@ -2729,16 +2999,18 @@ class SshctlTUI:
 
         def try_apply() -> bool:
             nonlocal focus, err_msg
-            if not cfg_val.strip():
+            cfg_val = cfg_input.text.strip()
+            mk_val = mk_input.text.strip()
+            if not cfg_val:
                 focus = 0
                 err_msg = "설정 파일 경로를 입력하세요."
                 return False
-            if not mk_val.strip():
+            if not mk_val:
                 focus = 1
                 err_msg = "RSA/Masterkey 파일 경로를 입력하세요."
                 return False
-            new_cp = resolve_path_abs(cfg_val.strip())
-            new_mp = resolve_path_abs(mk_val.strip())
+            new_cp = resolve_path_abs(cfg_val, allow_cross_os_relocate=True)
+            new_mp = resolve_path_abs(mk_val, allow_cross_os_relocate=True)
             if not new_mp.is_file():
                 focus = 1
                 err_msg = f"마스터키(RSA/OpenSSH) 파일을 찾을 수 없습니다: {new_mp}"
@@ -2778,8 +3050,8 @@ class SshctlTUI:
             self.config = new_cfg
             self.crypto = new_crypto
             self.show_credential = show_cred
-            self.settings.config_file = str(new_cp)
-            self.settings.masterkey_file = str(new_mp)
+            self.settings.config_file = _normalize_portable_home_path(str(new_cp))
+            self.settings.masterkey_file = _normalize_portable_home_path(str(new_mp))
             self.settings.show_credential = show_cred
             try:
                 self.settings.save()
@@ -2811,19 +3083,19 @@ class SshctlTUI:
 
             p0 = "▸ " if focus == 0 else "  "
             view.put(2, 2, pad_right_width(p0 + "설정 파일 (Config)", lbl_w - 2) + ":", S_CYAN_B if focus == 0 else S_BOLD)
-            c0 = truncate_left_to_width(cfg_val, iw - 1)
+            c0, c0_cur = cfg_input.render_view(iw)
             view.put(2, ix, pad_right_width(c0, iw), S_BADGE_CYAN if focus == 0 else S_RESET, max_w=iw)
             if focus == 0:
-                cursor_pos = view.to_global(2, min(mw - 2, ix + disp_width(c0)))
+                cursor_pos = view.to_global(2, min(mw - 2, ix + c0_cur))
 
             p1 = "▸ " if focus == 1 else "  "
             view.put(4, 2, pad_right_width(p1 + "RSA/Masterkey 파일", lbl_w - 2) + ":", S_CYAN_B if focus == 1 else S_BOLD)
-            c1 = truncate_left_to_width(mk_val, iw - 1)
+            c1, c1_cur = mk_input.render_view(iw)
             view.put(4, ix, pad_right_width(c1, iw), S_BADGE_CYAN if focus == 1 else S_RESET, max_w=iw)
             if focus == 1:
-                cursor_pos = view.to_global(4, min(mw - 2, ix + disp_width(c1)))
+                cursor_pos = view.to_global(4, min(mw - 2, ix + c1_cur))
 
-            md5_txt, md5_style = inspect_md5_status(cfg_val, mk_val)
+            md5_txt, md5_style = inspect_md5_status(cfg_input.text, mk_input.text)
             view.put(5, ix, md5_txt, md5_style, max_w=iw)
 
             p2 = "▸ " if focus == 2 else "  "
@@ -2837,16 +3109,16 @@ class SshctlTUI:
             view.put(7, ix, pad_right_width(cred_opts, iw), f2_style, max_w=iw)
 
             if focus in (0, 1):
-                hint = "[F4] 또는 [Ctrl+O] 파일 탐색기로 직접 찾기 | Ctrl+U: 비우기"
+                hint = "[F4]/[Ctrl+O] 파일 탐색기 | ←/→·Home/End·클릭: 커서 이동 | Ctrl+U: 비우기"
             else:
-                hint = "[Space / ← / →] 비밀번호·키 경로 표시 여부 전환"
+                hint = "[Space / ← / → / 클릭] 비밀번호·키 경로 표시 여부 전환"
             view.put(9, 2, hint, S_CYAN)
 
             if err_msg:
                 view.put(10, 2, f"[!] {err_msg}", S_RED_B)
 
             view.put(mh - 3, 2, "─" * max(0, mw - 4), S_DIM)
-            view.put(mh - 2, 2, "[↑/↓/Tab] 이동  [F4] 파일찾기  [Ctrl+S / 적용 Enter] 저장  [Esc] 취소", S_DIM)
+            view.put(mh - 2, 2, "[↑/↓/Tab] 항목이동  [←/→/클릭] 커서  [F4] 파일찾기  [Ctrl+S] 저장  [Esc] 취소", S_DIM)
 
             term.present(canvas, full_redraw=force_full, cursor_pos=cursor_pos)
             force_full = False
@@ -2863,6 +3135,21 @@ class SshctlTUI:
                 force_full = True
                 continue
             if key == KEY_MOUSE:
+                mx, my, _btn = term.last_mouse
+                if left < mx < left + mw - 1:
+                    rel_x = mx - (left + ix)
+                    if my == top + 2:
+                        focus = 0
+                        if rel_x >= 0:
+                            cfg_input.click_at(rel_x)
+                    elif my == top + 4:
+                        focus = 1
+                        if rel_x >= 0:
+                            mk_input.click_at(rel_x)
+                    elif my == top + 7:
+                        focus = 2
+                        if rel_x >= 0:
+                            show_cred = rel_x >= 20
                 continue
             if key == "\x1b":
                 return
@@ -2877,15 +3164,16 @@ class SshctlTUI:
                 focus = (focus + 1) % 3
                 continue
             if key in (KEY_F4, "\x0f") and focus in (0, 1):
-                start_p = cfg_val if focus == 0 else mk_val
+                start_p = cfg_input.text if focus == 0 else mk_input.text
                 b_title = " 설정 파일 선택 " if focus == 0 else " RSA/Masterkey 파일 선택 "
                 picked = self._open_file_browser_modal(term, start_p, title=b_title)
                 force_full = True
                 if picked is not None:
+                    norm_picked = _normalize_portable_home_path(str(picked))
                     if focus == 0:
-                        cfg_val = str(picked)
+                        cfg_input.set_text(norm_picked)
                     else:
-                        mk_val = str(picked)
+                        mk_input.set_text(norm_picked)
                 continue
 
             if focus == 2 and key in (" ", KEY_LEFT, KEY_RIGHT):
@@ -2900,22 +3188,10 @@ class SshctlTUI:
                         return
                 continue
 
-            if focus in (0, 1):
-                if key == KEY_BACKSPACE:
-                    if focus == 0:
-                        cfg_val = cfg_val[:-1]
-                    else:
-                        mk_val = mk_val[:-1]
-                elif key == "\x15":
-                    if focus == 0:
-                        cfg_val = ""
-                    else:
-                        mk_val = ""
-                elif isinstance(key, str) and key.isprintable():
-                    if focus == 0:
-                        cfg_val += key
-                    else:
-                        mk_val += key
+            if focus == 0:
+                cfg_input.handle_key(key)
+            elif focus == 1:
+                mk_input.handle_key(key)
 
     def _open_issues_modal(self, term: AnsiTerminal) -> None:
         """상단 우측 Issues 배지 클릭 또는 [F1]/[?] 키로 여는 dockmon 스타일 이슈/버그 리포트 모달."""
@@ -3003,8 +3279,7 @@ class SshctlTUI:
                 canvas = self._render_main_canvas(h, w)
                 cursor_pos: Optional[Tuple[int, int]] = None
                 if self.filter_mode and h >= 8 and w >= 50:
-                    cx = min(w - 1, disp_width(f" [/] 검색식 입력> {self.filter_text}"))
-                    cursor_pos = (1, cx)
+                    cursor_pos = (1, min(w - 1, self._filter_cursor_x))
                 term.present(canvas, full_redraw=force_full_clear, cursor_pos=cursor_pos)
                 needs_redraw = False
                 force_full_clear = False
@@ -3025,7 +3300,11 @@ class SshctlTUI:
             if ch == KEY_MOUSE:
                 mx, my, _btn = term.last_mouse
                 ix0, ix1 = self._issues_x_range
-                if my == 0 and ix0 <= mx < ix1:
+                if self.filter_mode and my == 1:
+                    prefix_w = disp_width(" [/] 검색식 입력> ")
+                    self.filter_input.click_at(max(0, mx - prefix_w))
+                    needs_redraw = True
+                elif my == 0 and ix0 <= mx < ix1:
                     self._open_issues_modal(term)
                     needs_redraw = True
                     force_full_clear = True
@@ -3043,23 +3322,18 @@ class SshctlTUI:
             needs_redraw = True
             self.status_msg = ""
 
-            # 검색 입력 모드 ('/') — 한글 원문 유지
+            # 검색 입력 모드 ('/') — 한글 원문 유지, 좌/우·Home/End·클릭 커서 이동 지원
             if self.filter_mode:
                 if ch == KEY_ENTER:
                     self.filter_mode = False
                 elif ch == "\x1b":
                     self.filter_mode = False
-                    self.filter_text = ""
+                    self.filter_input.clear()
                     self._apply_filter()
-                elif ch == KEY_BACKSPACE:
-                    self.filter_text = self.filter_text[:-1]
-                    self._apply_filter()
-                elif ch == "\x15":
-                    self.filter_text = ""
-                    self._apply_filter()
-                elif isinstance(ch, str) and ch.isprintable():
-                    self.filter_text += ch
-                    self._apply_filter()
+                else:
+                    prev_text = self.filter_input.text
+                    if self.filter_input.handle_key(ch) and self.filter_input.text != prev_text:
+                        self._apply_filter()
                 continue
 
             # 일반 모드 — 한글 2벌식·전각·비영어 자판 단축키 정규화
@@ -3346,7 +3620,12 @@ class SshctlTUI:
 
         # Row 1: Filter / Number-Jump / Status Toast bar
         if self.filter_mode:
-            canvas.put_str(1, 0, f" [/] 검색식 입력> {self.filter_text}", S_YELLOW_B, exact_right=True)
+            flt_prefix = " [/] 검색식 입력> "
+            prefix_w = disp_width(flt_prefix)
+            flt_avail = max(1, w - prefix_w)
+            flt_vis, flt_cur = self.filter_input.render_view(flt_avail)
+            self._filter_cursor_x = min(w - 1, prefix_w + flt_cur)
+            canvas.put_str(1, 0, flt_prefix + flt_vis, S_YELLOW_B, exact_right=True)
         elif self.jump_digits:
             canvas.put_str(
                 1,
@@ -3659,34 +3938,75 @@ def main(argv: Sequence[str]) -> int:
 
     ensure_dependencies()
     user_settings = UserSettings.load()
+    settings_healed = False
 
     # CONFIG_FILE 우선순위: --config > SSH_CMD_CONFIG > settings.json > DEFAULT_CONFIG_FILE
+    cfg_from_settings = False
     if args.config_file:
         config_path = resolve_path_abs(args.config_file)
     elif os.environ.get("SSH_CMD_CONFIG"):
-        config_path = resolve_path_abs(os.environ["SSH_CMD_CONFIG"])
+        config_path = resolve_path_abs(os.environ["SSH_CMD_CONFIG"], allow_cross_os_relocate=True)
     elif user_settings.config_file:
-        config_path = resolve_path_abs(user_settings.config_file)
+        cfg_from_settings = True
+        rel_cfg, cfg_relocated = _relocate_cross_os_home_path(user_settings.config_file, require_target_exists=False)
+        config_path = resolve_path_abs(rel_cfg)
+        if cfg_relocated:
+            user_settings.config_file = _normalize_portable_home_path(str(config_path))
+            settings_healed = True
     else:
         config_path = DEFAULT_CONFIG_FILE
 
     # MASTERKEY_FILE 우선순위: --masterkey > SSH_CMD_MASTERKEY > SSM_CMD_MASTERKEY > settings.json > DEFAULT_MASTERKEY_FILE
+    mk_from_settings = False
     if args.masterkey_file:
         masterkey_path = resolve_path_abs(args.masterkey_file)
     elif os.environ.get("SSH_CMD_MASTERKEY"):
-        masterkey_path = resolve_path_abs(os.environ["SSH_CMD_MASTERKEY"])
+        masterkey_path = resolve_path_abs(os.environ["SSH_CMD_MASTERKEY"], allow_cross_os_relocate=True)
     elif os.environ.get("SSM_CMD_MASTERKEY"):
-        masterkey_path = resolve_path_abs(os.environ["SSM_CMD_MASTERKEY"])
+        masterkey_path = resolve_path_abs(os.environ["SSM_CMD_MASTERKEY"], allow_cross_os_relocate=True)
     elif user_settings.masterkey_file:
-        masterkey_path = resolve_path_abs(user_settings.masterkey_file)
+        mk_from_settings = True
+        rel_mk, mk_relocated = _relocate_cross_os_home_path(user_settings.masterkey_file, require_target_exists=False)
+        masterkey_path = resolve_path_abs(rel_mk)
+        if mk_relocated:
+            user_settings.masterkey_file = _normalize_portable_home_path(str(masterkey_path))
+            settings_healed = True
     else:
         masterkey_path = DEFAULT_MASTERKEY_FILE
+
+    if mk_from_settings and not masterkey_path.is_file() and DEFAULT_MASTERKEY_FILE.is_file():
+        log_msg(
+            "WARN",
+            f"settings.json의 마스터키 경로에 접근할 수 없어 기본 경로로 폴백합니다: {masterkey_path} -> {DEFAULT_MASTERKEY_FILE}",
+        )
+        masterkey_path = DEFAULT_MASTERKEY_FILE
+        user_settings.masterkey_file = _normalize_portable_home_path(str(DEFAULT_MASTERKEY_FILE))
+        settings_healed = True
 
     show_cred = args.show_credential if args.show_credential is not None else user_settings.show_credential
 
     repo = ConfigRepository(config_path)
     try:
-        repo.ensure_exists(masterkey_path)
+        try:
+            repo.ensure_exists(masterkey_path)
+        except RuntimeError as exc:
+            if cfg_from_settings and config_path != DEFAULT_CONFIG_FILE:
+                log_msg(
+                    "WARN",
+                    f"settings.json의 설정 경로를 사용할 수 없어 기본 경로로 폴백합니다 ({exc}): {DEFAULT_CONFIG_FILE}",
+                )
+                config_path = DEFAULT_CONFIG_FILE
+                repo = ConfigRepository(config_path)
+                user_settings.config_file = _normalize_portable_home_path(str(DEFAULT_CONFIG_FILE))
+                settings_healed = True
+                repo.ensure_exists(masterkey_path)
+            else:
+                raise
+        if settings_healed:
+            try:
+                user_settings.save()
+            except OSError:
+                pass
         masterkey_path = ensure_masterkey_md5(repo, masterkey_path)
         config = repo.load()
     except RuntimeError as exc:
