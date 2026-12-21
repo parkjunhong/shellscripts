@@ -7,7 +7,7 @@ Google Antigravity 공식 저장소에서 사용 가능한 **Antigravity Core/CL
 ## ✨ 주요 특징
 
 1. **크로스 플랫폼(Linux & macOS) 자동 감지 및 맞춤형 설치**
-   * **Linux**: `tar.gz` 아카이브 다운로드, `/opt/antigravity` 설치, `app.asar` 정밀 파싱 기반 앱 아이콘 복원, XDG 데스크톱 엔트리(`antigravity.desktop`) 및 샌드박스 보안 권한(`chrome-sandbox`) 자동 구성.
+   * **Linux**: `tar.gz` 아카이브 다운로드, `/opt/antigravity` 설치, 실행 바이너리 자동 탐색(`antigravity-app` 우선 / 구버전 `antigravity` 하위 호환) 기반 `/usr/local/bin/antigravity` 심볼릭 링크 등록, `app.asar` 정밀 파싱 기반 앱 아이콘 복원, XDG 데스크톱 엔트리(`antigravity.desktop`) 및 샌드박스 보안 권한(`chrome-sandbox`) 자동 구성.
    * **macOS (Apple Silicon & Intel)**: `dmg` 디스크 이미지 다운로드, `hdiutil attach` 마운트 후 `ditto`를 통한 `/Applications/Antigravity.app` 안전 복사, Gatekeeper 격리 속성 해제(`xattr -cr`), `/usr/local/bin/antigravity` 및 `/usr/local/bin/agy` CLI 심볼릭 링크 자동 생성.
 2. **설치 버전 자동 감지 및 합리적 버전 목록 필터링**
    * 현재 시스템에 설치된 버전(Linux: `app.asar`, macOS: `Info.plist`/`app.asar`)을 정밀 자동 감지합니다.
