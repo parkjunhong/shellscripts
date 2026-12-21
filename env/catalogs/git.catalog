@@ -37,6 +37,7 @@ TOOLS=\
   git/git-pull-all, \
   git/git-push-after-sync, \
   git/git-push-all, \
+  git/git-signkey, \
   git/git-status-all, \
   git/git-tags
 
