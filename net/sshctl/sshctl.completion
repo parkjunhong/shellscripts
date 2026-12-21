@@ -7,7 +7,7 @@
 # @desc         : support Python 3.8+, RHEL 7+/8+/9+, Oracle Linux 7+/8+, Ubuntu 20.04+/22.04+/24.04+, CentOS 7+, macOS
 # @installation : sciectl install --tool net/sshctl --target local
 # ==============================================================================
-# readonly SCRIPT_FILE_VERSION="2026.12.17.6"
+# readonly SCRIPT_FILE_VERSION="2026.12.21.1"
 
 # ------------------------------------------------------------------------------
 # Bash Completion Parameter Description:
@@ -53,12 +53,35 @@ _sshctl_resolve_config_file() {
 
   if [[ -z "$config_file" && -r "${HOME}/.sshctl/settings.json" ]] && command -v python3 >/dev/null 2>&1; then
     config_file="$(python3 -c '
-import json, sys
+import json, os, re, sys
+from pathlib import Path
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
         data = json.load(f)
-    if isinstance(data, dict) and isinstance(data.get("config_file"), str):
-        print(data["config_file"].strip())
+    if not isinstance(data, dict) or not isinstance(data.get("config_file"), str):
+        raise SystemExit(0)
+    raw = data["config_file"].strip()
+    if not raw:
+        raise SystemExit(0)
+    home = str(Path.home())
+    if raw in ("$HOME", "${HOME}"):
+        p = home
+    elif raw.startswith("$HOME/"):
+        p = home + raw[5:]
+    elif raw.startswith("${HOME}/"):
+        p = home + raw[7:]
+    else:
+        p = os.path.expanduser(raw)
+    if not os.path.isfile(p):
+        m = re.match(r"^(?:/System/Volumes/Data)?/home/([^/]+)(?:/(.*))?$", p)
+        if m and not home.startswith("/home/"):
+            p = os.path.join(home, m.group(2) or "")
+        else:
+            m2 = re.match(r"^/Users/([^/]+)(?:/(.*))?$", p)
+            if m2 and not home.startswith("/Users/"):
+                p = os.path.join(home, m2.group(2) or "")
+    if os.path.isfile(p):
+        print(p)
 except Exception:
     pass
 ' "${HOME}/.sshctl/settings.json" 2>/dev/null)"
@@ -70,6 +93,10 @@ except Exception:
 
   if [[ "$config_file" == "~/"* ]]; then
     config_file="${HOME}${config_file:1}"
+  elif [[ "$config_file" == '$HOME/'* ]]; then
+    config_file="${HOME}${config_file:5}"
+  elif [[ "$config_file" == '${HOME}/'* ]]; then
+    config_file="${HOME}${config_file:7}"
   fi
   printf '%s' "$config_file"
 }
