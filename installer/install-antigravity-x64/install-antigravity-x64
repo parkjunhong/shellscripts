@@ -10,7 +10,7 @@
 # 2. copy the above file to /etc/bash_completion.d/ or insert 'source <path>/install-antigravity-x64' into '/etc/bashrc' or '/usr/share/bash-completion/completions/' for all users.
 # =======================================
 
-readonly SCRIPT_FILE_VERSION="2026.11.04.1"
+readonly SCRIPT_FILE_VERSION="2026.12.21.1"
 
 set -Eeuo pipefail
 
@@ -356,6 +356,32 @@ install_new_antigravity() {
 }
 
 ##
+# Linux 설치 경로(/opt/antigravity)에서 Antigravity 실행 바이너리를 탐색합니다.
+# 최신 버전(2.42.0+)의 'antigravity-app'을 우선 탐색하고, 없으면 구버전 'antigravity'를 확인합니다.
+#
+# @param $1 {string} 설치 루트 디렉토리 경로 (기본값: /opt/antigravity)
+#
+# @return 0: 탐색 성공 (stdout에 실행 파일 절대 경로 출력), 1: 미발견
+##
+resolve_linux_exec_bin() {
+  local install_dir="${1:-/opt/antigravity}"
+  local candidates=(
+    "${install_dir}/antigravity-app"
+    "${install_dir}/antigravity"
+  )
+  local candidate=""
+
+  for candidate in "${candidates[@]}"; do
+    if [[ -f "$candidate" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+##
 # 무결성이 검증된 아이콘을 설정하고 전역 심볼릭 링크 및 데스크톱 환경(Linux: XDG, macOS: LaunchServices)을 구성합니다.
 #
 # @param 없음
@@ -386,18 +412,24 @@ configure_antigravity_env() {
   fi
 
   # Linux 환경 설정
-  local exec_bin="/opt/antigravity/antigravity"
-  local asar_file="/opt/antigravity/resources/app.asar"
-  local icon_file="/opt/antigravity/icon.png"
+  local install_dir="/opt/antigravity"
+  local exec_bin=""
+  local asar_file="${install_dir}/resources/app.asar"
+  local icon_file="${install_dir}/icon.png"
 
-  if [ "$DRY_RUN" = true ] || [ -f "$exec_bin" ]; then
-    if [ "$DRY_RUN" = true ]; then
-      echo "[DRY-RUN] sudo ln -sf $exec_bin /usr/local/bin/antigravity"
-    else
-      sudo ln -sf "$exec_bin" /usr/local/bin/antigravity
-    fi
+  if [ "$DRY_RUN" = true ]; then
+    echo "[DRY-RUN] # 실행 파일 탐색 순서: ${install_dir}/antigravity-app -> ${install_dir}/antigravity"
+    echo "[DRY-RUN] sudo ln -sf ${install_dir}/antigravity-app /usr/local/bin/antigravity"
   else
-    echo "경고: 실행 파일($exec_bin)을 찾을 수 없어 심볼릭 링크 생성을 건너뜁니다."
+    if exec_bin="$(resolve_linux_exec_bin "$install_dir")"; then
+      sudo ln -sf "$exec_bin" /usr/local/bin/antigravity
+      echo ">> 실행 파일 심볼릭 링크 생성 완료: /usr/local/bin/antigravity -> $exec_bin"
+    else
+      echo "❌ [오류] Antigravity 실행 파일을 찾을 수 없습니다." >&2
+      echo "   - 확인 경로: ${install_dir}/antigravity-app, ${install_dir}/antigravity" >&2
+      help "실행 바이너리 미발견으로 심볼릭 링크 및 데스크톱 등록을 중단합니다." "$LINENO"
+      exit 1
+    fi
   fi
 
   if [ "$DRY_RUN" = true ]; then
