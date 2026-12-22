@@ -1,0 +1,73 @@
+# =======================================
+# @author : parkjunhong77@gmail.com
+# @title : install-claude-desktop bash completion.
+# @license : Apache License 2.0
+# @since : 2026-12-22
+# @desc : support Ubuntu, Debian, RHEL, Oracle Linux, RockyOS, CentOS, Fedora, Arch Linux, macOS
+# @installation :
+# 1. `sciectl install --tool installer/install-claude-desktop --target local` 또는 `--target global` 명령으로 설치하십시오.
+# =======================================
+# Global Reserved Variables
+# 1. COMP_WORDS: an array, contains all arguments
+# 2. COMP_CWORD: a index of a cursor
+# 3. COMP_LINE: all command string
+# 4. COMPREPLY: an array, contains suggested words. words are sorted and unique.
+#
+# Arguments of a function
+# 1. $1: command
+# 2. $2: current
+# 3. $3: previous
+#
+# e.g.: mycmd arg1 arg2 arg3 arg4[tab]
+# - $1: mycmd
+# - $2: arg4
+# - $3: arg3
+# =======================================
+# readonly SCRIPT_FILE_VERSION="2026.12.22.1"
+
+##
+# install-claude-desktop 명령어에 대한 자동완성(Auto-completion) 지원 함수입니다.
+# Auto-completion function for install-claude-desktop command.
+##
+_install_claude_desktop_completion() {
+  local cur prev opts available_opts opt is_used word i
+  COMPREPLY=()
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+  # 지원하는 Long 옵션 목록 정의 (단축 옵션 완전 배제) / Define supported long options list
+  opts="--version --version-matched --unlimited --dry-run --help"
+
+  # 이전 인자 컨텍스트에 따른 동적 자동완성 제어 / Dynamic completion based on previous context
+  case "${prev}" in
+    --version)
+      local common_versions="19 19.39161 19.39161.7"
+      COMPREPLY=( $(compgen -W "${common_versions}" -- "${cur}") )
+      return 0
+      ;;
+    *)
+      ;;
+  esac
+
+  # 이미 입력된 단일 사용 옵션 필터링 / Filter out already entered options
+  available_opts=""
+  for opt in $opts; do
+    is_used=0
+    for (( i=1; i<COMP_CWORD; i++ )); do
+      word="${COMP_WORDS[i]}"
+      if [[ "$word" == "$opt" ]]; then
+        is_used=1
+        break
+      fi
+    done
+    if [[ $is_used -eq 0 ]]; then
+      available_opts="$available_opts $opt"
+    fi
+  done
+
+  # 커서에 '-' 또는 '--' 입력 여부와 무관하게 TAB 입력 시 사용 가능한 옵션 즉시 제안
+  COMPREPLY=( $(compgen -W "${available_opts}" -- "${cur}") )
+}
+
+# 스크립트 실행파일명과 자동완성 함수 바인딩
+complete -F _install_claude_desktop_completion install-claude-desktop
