@@ -32,7 +32,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import unicodedata
 
 
-SCRIPT_FILE_VERSION = "2026.12.21.2"
+SCRIPT_FILE_VERSION = "2026.12.21.3"
 AUTHOR_EMAIL = "parkjunhong77@gmail.com"
 ISSUES_URL = "https://github.com/parkjunhong/shellscripts/issues"
 TOOL_NAME = "git-signkey"
@@ -99,8 +99,9 @@ _TERMINAL_RESTORE_SEQ = (
     "\x1b[?7h\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l"
 )
 
-# 한글 2벌식 / 자모 단축키 -> ASCII 매핑
+# 한글 2벌식 호환 자모 · 조합용 자모(NFD) · 러시아어(ЙЦУКЕН) · 그리스어 QWERTY 물리 위치 -> ASCII 매핑
 _NON_ASCII_SHORTCUT_TO_ASCII: Dict[str, str] = {
+    # 한글 2벌식 호환 자모 (Compatibility Jamo U+3131~U+3163)
     "ㅂ": "q", "ㅃ": "Q",
     "ㅈ": "w", "ㅉ": "W",
     "ㄷ": "e", "ㄸ": "E",
@@ -111,6 +112,7 @@ _NON_ASCII_SHORTCUT_TO_ASCII: Dict[str, str] = {
     "ㅛ": "y", "ㅕ": "u", "ㅑ": "i", "ㅐ": "o", "ㅒ": "O", "ㅔ": "p", "ㅖ": "P",
     "ㅗ": "h", "ㅓ": "j", "ㅏ": "k", "ㅣ": "l",
     "ㅠ": "b", "ㅜ": "n", "ㅡ": "m",
+    # 한글 조합용 초성/중성 자모 (Hangul Jamo U+1100~U+1175, macOS NFD / IBus 등 대응)
     "\u1100": "r", "\u1101": "R", "\u1102": "s", "\u1103": "e", "\u1104": "E",
     "\u1105": "f", "\u1106": "a", "\u1107": "q", "\u1108": "Q", "\u1109": "t",
     "\u110a": "T", "\u110b": "d", "\u110c": "w", "\u110d": "W", "\u110e": "c",
@@ -118,7 +120,45 @@ _NON_ASCII_SHORTCUT_TO_ASCII: Dict[str, str] = {
     "\u1161": "k", "\u1162": "o", "\u1163": "i", "\u1164": "O", "\u1165": "j",
     "\u1166": "p", "\u1167": "u", "\u1168": "P", "\u1169": "h", "\u116d": "y",
     "\u116e": "n", "\u1172": "b", "\u1173": "m", "\u1175": "l",
+    # 러시아어(ЙЦУКЕН) QWERTY 물리 위치 대응
+    "й": "q", "Й": "Q", "ц": "w", "Ц": "W", "у": "e", "У": "E",
+    "к": "r", "К": "R", "е": "t", "Е": "T", "н": "y", "Н": "Y",
+    "г": "u", "Г": "U", "ш": "i", "Ш": "I", "щ": "o", "Щ": "O",
+    "з": "p", "З": "P", "ф": "a", "Ф": "A", "ы": "s", "Ы": "S",
+    "в": "d", "В": "D", "а": "f", "А": "F", "п": "g", "П": "G",
+    "р": "h", "Р": "H", "о": "j", "О": "J", "л": "k", "Л": "K",
+    "д": "l", "Д": "L", "я": "z", "Я": "Z", "ч": "x", "Ч": "X",
+    "с": "c", "С": "C", "м": "v", "М": "V", "и": "b", "И": "B",
+    "т": "n", "Т": "N", "ь": "m", "Ь": "M",
+    # 그리스어 QWERTY 물리 위치 대응
+    "α": "a", "Α": "A", "β": "b", "Β": "B", "ψ": "c", "Ψ": "C",
+    "δ": "d", "Δ": "D", "ε": "e", "Ε": "E", "φ": "f", "Φ": "F",
+    "γ": "g", "Γ": "G", "η": "h", "Η": "H", "ι": "i", "Ι": "I",
+    "ξ": "j", "Ξ": "J", "κ": "k", "Κ": "K", "λ": "l", "Λ": "L",
+    "μ": "m", "Μ": "M", "ν": "n", "Ν": "N", "ο": "o", "Ο": "O",
+    "π": "p", "Π": "P", "ρ": "r", "Ρ": "R", "σ": "s", "Σ": "S",
+    "τ": "t", "Τ": "T", "θ": "u", "Θ": "U", "ω": "v", "Ω": "V",
+    "ς": "w", "χ": "x", "Χ": "X", "υ": "y", "Υ": "Y", "ζ": "z", "Ζ": "Z",
 }
+
+
+def normalize_shortcut_key(ch: Any) -> Tuple[Any, Optional[str]]:
+    """한글 자모·전각 영숫자/기호·러시아어/그리스어 자판을 영문 단축키로 정규화합니다."""
+    if not isinstance(ch, str) or len(ch) != 1:
+        return ch, None
+    cp = ord(ch)
+    if cp < 128:
+        return ch, None
+    mapped = _NON_ASCII_SHORTCUT_TO_ASCII.get(ch)
+    if mapped is not None:
+        return mapped, None
+    if 0xFF01 <= cp <= 0xFF5E:
+        return chr(cp - 0xFEE0), None
+    if cp == 0x3000:
+        return " ", None
+    if 0xAC00 <= cp <= 0xD7A3:
+        return None, f"[i] 한글 조합 입력('{ch}')은 단축키로 실행되지 않습니다 (단일 자모 또는 한/영 전환 권장)"
+    return ch, None
 
 
 # ==============================================================================
@@ -981,10 +1021,10 @@ def copy_to_clipboard(text: str) -> Tuple[bool, str]:
     if not is_ssh and os.environ.get("DISPLAY"):
         tk_ok, tk_info = _copy_via_tkinter_holder(text)
         if tk_ok:
-            # Wayland 세션에서는 네이티브 터미널/앱 호환을 위해 OSC 52도 조용히 병행 전송
+            # Wayland 세션에서는 네이티브 Wayland 앱(GNOME Terminal/Terminator)에 X11 클립보드가 미동기화됨을 정확히 안내
             if is_wayland:
                 _send_osc52(text)
-                return True, "클립보드에 복사했습니다 (tkinter·10분 유지 / 권장: wl-clipboard 설치)."
+                return True, "X11 앱(antigravity 등)에 복사됨 — GNOME Terminal/Terminator는 wl-clipboard 필요 (sudo apt install wl-clipboard)."
             return True, "클립보드에 복사했습니다 (tkinter·10분 유지)."
 
     # 3순위: OSC 52 폴백 (SSH / 원격 / GUI 미연결 환경)
@@ -2235,10 +2275,8 @@ class SignKeyTUI:
 
         return canvas, cursor_pos
 
-    def _normalize_shortcut(self, key: Any) -> Any:
-        if isinstance(key, str) and key in _NON_ASCII_SHORTCUT_TO_ASCII:
-            return _NON_ASCII_SHORTCUT_TO_ASCII[key]
-        return key
+    def _normalize_shortcut(self, key: Any) -> Tuple[Any, Optional[str]]:
+        return normalize_shortcut_key(key)
 
     def _handle_mouse(self, col: int, row: int) -> None:
         if self.modal == "issues":
@@ -2296,19 +2334,19 @@ class SignKeyTUI:
 
         # 모달 상태 처리
         if self.modal == "issues":
-            k = self._normalize_shortcut(raw_key)
+            k, _note = self._normalize_shortcut(raw_key)
             if isinstance(k, str) and k.lower() == "c":
                 self._copy_action("copy_issues")
                 self.modal = None
-            elif raw_key in (KEY_ENTER, "\x1b", "q", "Q"):
+            elif raw_key in (KEY_ENTER, "\x1b") or (isinstance(k, str) and k.lower() == "q"):
                 self.modal = None
             return
         if self.modal == "confirm_overwrite":
-            k = self._normalize_shortcut(raw_key)
+            k, _note = self._normalize_shortcut(raw_key)
             if isinstance(k, str) and k.lower() == "y":
                 self.modal = None
                 self._trigger_generate(force_override=True)
-            elif k in ("n", "N", "\x1b", "q", "Q"):
+            elif raw_key == "\x1b" or (isinstance(k, str) and k.lower() in ("n", "q")):
                 self.modal = None
                 self._set_status("덮어쓰기를 취소했습니다.", S_CYAN)
             return
@@ -2345,10 +2383,13 @@ class SignKeyTUI:
                 self.edit_cursor += 1
             return
 
-        k = self._normalize_shortcut(raw_key)
+        k, shortcut_note = self._normalize_shortcut(raw_key)
+        if shortcut_note:
+            self._set_status(shortcut_note, S_YELLOW_B)
+            return
 
         # 전역 단축키
-        if k in ("q", "Q"):
+        if isinstance(k, str) and k.lower() == "q":
             self._running = False
             return
         if raw_key == "\t" or raw_key == KEY_BTAB:
@@ -2388,7 +2429,7 @@ class SignKeyTUI:
                 fid = FORM_ITEMS[self.form_idx]
                 if fid in ("platform", "key_type", "dry_run"):
                     self._begin_edit(fid)
-            elif raw_key in (KEY_ENTER, " "):
+            elif raw_key == KEY_ENTER or k == " ":
                 self._begin_edit(FORM_ITEMS[self.form_idx])
         else:
             if raw_key == KEY_UP:

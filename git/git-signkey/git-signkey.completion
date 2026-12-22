@@ -7,7 +7,7 @@
 # @desc         : support Python 3.8+, RHEL 7+/8+/9+, Oracle Linux 7+/8+, Ubuntu 20.04+/22.04+/24.04+, CentOS 7+, macOS
 # @installation : sciectl install --tool git/git-signkey --target local
 # ==============================================================================
-# readonly SCRIPT_FILE_VERSION="2026.12.21.2"
+# readonly SCRIPT_FILE_VERSION="2026.12.21.3"
 
 # ------------------------------------------------------------------------------
 # Bash Completion Parameter Description:
