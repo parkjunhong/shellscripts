@@ -8,7 +8,7 @@
 # 1. insert 'source <path>/asr-cli.completion' into ~/.bashrc or ~/.bash_profile for a personal usage.
 # 2. copy the completion file to /usr/share/bash-completion/completions/asr-cli (1st) or /etc/bash_completion.d/asr-cli.completion (2nd) for all users.
 # =======================================
-# readonly SCRIPT_FILE_VERSION="2026.12.01.2"
+# readonly SCRIPT_FILE_VERSION="2026.12.22.1"
 
 # =======================================
 # [Bash Completion Parameter Description]
@@ -40,7 +40,7 @@ _asr_cli_normalize_words() {
 
   local total="${#COMP_WORDS[@]}"
   local i=0
-  local tok next_tok val_tok
+  local tok val_tok
 
   while (( i < total )); do
     tok="${COMP_WORDS[i]}"
@@ -119,10 +119,67 @@ _asr_cli_get_base_home() {
 }
 
 ##
-# 현재 커맨드 라인에 명시적으로 지정된 '--agent' 값을 확인하여 정규화된 에이전트 이름(antigravity | claude | codex)을 반환합니다.
-# '--agent'가 아직 입력되지 않은 경우 빈 문자열을 반환합니다.
+# 정규화된 에이전트 이름을 디렉토리 접두사(agy | claude | codex)로 변환합니다.
 #
-# @return 정규화된 에이전트 디렉토리명 (antigravity | claude | codex), 미지정 시 빈 문자열, 잘못된 값이면 "INVALID"
+# @param $1 {string} 에이전트 이름 (antigravity | agy | claude | codex)
+#
+# @return 접두사 (agy | claude | codex)
+##
+_asr_cli_get_agent_prefix() {
+  local agent="$1"
+  case "$agent" in
+    antigravity|agy)
+      printf "agy\n"
+      ;;
+    claude)
+      printf "claude\n"
+      ;;
+    codex)
+      printf "codex\n"
+      ;;
+  esac
+}
+
+##
+# 에이전트별 스킬 하위 상대 경로를 반환합니다. (공통 .agents/skills)
+#
+# @return .agents/skills
+##
+_asr_cli_get_skills_subpath() {
+  printf ".agents/skills\n"
+}
+
+##
+# 입력된 카테고리명에서 <prefix>-<kind>- 또는 <kind>- 접두사를 제거하여 논리 카테고리명을 반환합니다.
+#
+# @param $1 {string} 정규화된 에이전트 이름
+# @param $2 {string} 대상 종류 (skill | rule)
+# @param $3 {string} 입력 문자열
+#
+# @return 논리 카테고리명
+##
+_asr_cli_normalize_category() {
+  local agent="$1"
+  local kind="$2"
+  local raw="$3"
+  local prefix
+  prefix="$(_asr_cli_get_agent_prefix "$agent")"
+
+  if [[ "$raw" == "${prefix}-${kind}-"* ]]; then
+    printf "%s\n" "${raw#${prefix}-${kind}-}"
+  elif [[ "$kind" == "skill" && "$raw" == skill-* ]]; then
+    printf "%s\n" "${raw#skill-}"
+  elif [[ "$kind" == "rule" && "$raw" == rule-* ]]; then
+    printf "%s\n" "${raw#rule-}"
+  else
+    printf "%s\n" "$raw"
+  fi
+}
+
+##
+# 현재 커맨드 라인에 명시적으로 지정된 '--agent' 값을 확인하여 정규화된 에이전트 이름(antigravity | claude | codex)을 반환합니다.
+#
+# @return 정규화된 에이전트 식별자, 미지정 시 빈 문자열, 잘못된 값이면 "INVALID"
 ##
 _asr_cli_get_explicit_agent() {
   local -a words=()
@@ -171,12 +228,8 @@ _asr_cli_get_explicit_agent() {
 
 ##
 # 서브커맨드 문맥에 따라 탐색 대상 에이전트 목록을 반환합니다.
-# - '--agent'가 명시된 경우: 해당 에이전트만 반환
-# - '--agent'가 생략된 경우:
-#   * list 명령어: 존재하는 모든 에이전트(antigravity, claude, codex) 반환
-#   * create / remove / add 명령어: 기본값 'antigravity' 반환
 #
-# @param $1 {string} 서브커맨드 이름 (add | create | list | remove)
+# @param $1 {string} 서브커맨드 이름 (add | create | edit | list | remove)
 #
 # @return 줄바꿈으로 구분된 에이전트 이름 목록
 ##
@@ -196,62 +249,26 @@ _asr_cli_get_target_agents() {
     local base_home
     base_home="$(_asr_cli_get_base_home)"
     [[ -n "$base_home" && -d "$base_home" ]] || return 0
-    local ag
+    local ag prefix dir
     for ag in antigravity claude codex; do
-      if [[ -d "${base_home}/${ag}" ]]; then
-        printf "%s\n" "$ag"
-      fi
+      prefix="$(_asr_cli_get_agent_prefix "$ag")"
+      for dir in "${base_home}/${prefix}-skill-"* "${base_home}/${prefix}-rule-"*; do
+        if [[ -d "$dir" ]]; then
+          printf "%s\n" "$ag"
+          break
+        fi
+      done
     done
-  else
-    printf "antigravity\n"
   fi
 }
 
 ##
-# 에이전트별 스킬 하위 상대 경로를 반환합니다.
-#
-# @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
-#
-# @return .agents/skills | .claude/skills
-##
-_asr_cli_get_skills_subpath() {
-  local agent="$1"
-  if [[ "$agent" == "claude" ]]; then
-    printf ".claude/skills\n"
-  else
-    printf ".agents/skills\n"
-  fi
-}
-
-##
-# 에이전트별 규칙 하위 상대 경로를 반환합니다.
-#
-# @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
-#
-# @return .agents/rules | .claude/rules | "" (codex)
-##
-_asr_cli_get_rules_subpath() {
-  local agent="$1"
-  case "$agent" in
-    antigravity)
-      printf ".agents/rules\n"
-      ;;
-    claude)
-      printf ".claude/rules\n"
-      ;;
-    codex)
-      printf "\n"
-      ;;
-  esac
-}
-
-##
-# 지정된 대상(skill | rule)에 존재하는 카테고리 이름 목록을 'skill-', 'rule-' 접두사를 제외하고 조회합니다.
+# 지정된 대상(skill | rule)에 존재하는 논리 카테고리 이름 목록을 조회합니다.
 #
 # @param $1 {string} 대상 종류 (skill | rule | all)
-# @param $2 {string} 서브커맨드 이름 (add | create | list | remove)
+# @param $2 {string} 서브커맨드 이름 (add | create | edit | list | remove)
 #
-# @return 줄바꿈으로 구분된 논리 카테고리 이름 목록 (예: my-category)
+# @return 줄바꿈으로 구분된 논리 카테고리 이름 목록
 ##
 _asr_cli_get_categories() {
   local target="${1:-all}"
@@ -261,31 +278,26 @@ _asr_cli_get_categories() {
   [[ -n "$base_home" && -d "$base_home" ]] || return 0
 
   local -a cats=()
-  local agent agent_home dir bname
+  local agent prefix dir bname
 
   while IFS= read -r agent; do
     [[ -n "$agent" ]] || continue
-    agent_home="${base_home}/${agent}"
-    [[ -d "$agent_home" ]] || continue
+    prefix="$(_asr_cli_get_agent_prefix "$agent")"
 
     if [[ "$target" == "skill" || "$target" == "all" ]]; then
-      if [[ -d "${agent_home}/skills" ]]; then
-        for dir in "${agent_home}/skills"/*; do
-          [[ -d "$dir" ]] || continue
-          bname="$(basename "$dir")"
-          cats+=("${bname#skill-}")
-        done
-      fi
+      for dir in "${base_home}/${prefix}-skill-"*; do
+        [[ -d "$dir" ]] || continue
+        bname="$(basename "$dir")"
+        cats+=("${bname#${prefix}-skill-}")
+      done
     fi
 
     if [[ "$target" == "rule" || "$target" == "all" ]]; then
-      if [[ -d "${agent_home}/rules" ]]; then
-        for dir in "${agent_home}/rules"/*; do
-          [[ -d "$dir" ]] || continue
-          bname="$(basename "$dir")"
-          cats+=("${bname#rule-}")
-        done
-      fi
+      for dir in "${base_home}/${prefix}-rule-"*; do
+        [[ -d "$dir" ]] || continue
+        bname="$(basename "$dir")"
+        cats+=("${bname#${prefix}-rule-}")
+      done
     fi
   done < <(_asr_cli_get_target_agents "$subcmd")
 
@@ -295,74 +307,35 @@ _asr_cli_get_categories() {
 }
 
 ##
-# 특정 카테고리 내에 존재하는 스킬 또는 규칙의 이름 목록을 조회합니다. (remove, list 용)
+# 특정 스킬 카테고리 내에 존재하는 스킬 이름 목록을 조회합니다. (skill 전용)
 #
-# @param $1 {string} 대상 종류 (skill | rule)
-# @param $2 {string} 논리 카테고리 이름 (예: my-category)
-# @param $3 {string} 서브커맨드 이름 (remove | list)
+# @param $1 {string} 논리 카테고리 이름
+# @param $2 {string} 서브커맨드 이름 (edit | remove | list)
 #
-# @return 줄바꿈으로 구분된 스킬/규칙 이름 목록
+# @return 줄바꿈으로 구분된 스킬 이름 목록
 ##
-_asr_cli_get_names_in_category() {
-  local target="$1"
-  local category="$2"
-  local subcmd="${3:-}"
+_asr_cli_get_skills_in_category() {
+  local category="$1"
+  local subcmd="${2:-}"
   local base_home
   base_home="$(_asr_cli_get_base_home)"
   [[ -n "$base_home" && -d "$base_home" && -n "$category" ]] || return 0
 
   local -a names=()
-  local agent agent_home entry bname
+  local agent prefix logical_cat skills_subpath skills_dir entry
 
   while IFS= read -r agent; do
     [[ -n "$agent" ]] || continue
-    agent_home="${base_home}/${agent}"
-    [[ -d "$agent_home" ]] || continue
+    prefix="$(_asr_cli_get_agent_prefix "$agent")"
+    logical_cat="$(_asr_cli_normalize_category "$agent" "skill" "$category")"
+    skills_subpath="$(_asr_cli_get_skills_subpath)"
+    skills_dir="${base_home}/${prefix}-skill-${logical_cat}/${skills_subpath}"
 
-    if [[ "$target" == "skill" ]]; then
-      local skills_subpath
-      skills_subpath="$(_asr_cli_get_skills_subpath "$agent")"
-      local logical_cat="${category#skill-}"
-      local skills_dir="${agent_home}/skills/skill-${logical_cat}/${skills_subpath}"
-      if [[ ! -d "$skills_dir" && -d "${agent_home}/skills/${logical_cat}/${skills_subpath}" ]]; then
-        skills_dir="${agent_home}/skills/${logical_cat}/${skills_subpath}"
-      fi
-      if [[ -d "$skills_dir" ]]; then
-        for entry in "${skills_dir}"/*; do
-          [[ -e "$entry" || -L "$entry" ]] || continue
-          names+=("$(basename "$entry")")
-        done
-      fi
-    elif [[ "$target" == "rule" ]]; then
-      local logical_cat="${category#rule-}"
-      local cat_dir="${agent_home}/rules/rule-${logical_cat}"
-      if [[ ! -d "$cat_dir" && -d "${agent_home}/rules/${logical_cat}" ]]; then
-        cat_dir="${agent_home}/rules/${logical_cat}"
-      fi
-
-      if [[ "$agent" == "codex" ]]; then
-        if [[ -d "$cat_dir" ]]; then
-          for entry in "${cat_dir}"/*; do
-            [[ -d "$entry" || -L "$entry" ]] || continue
-            names+=("$(basename "$entry")")
-          done
-        fi
-      else
-        local rules_subpath
-        rules_subpath="$(_asr_cli_get_rules_subpath "$agent")"
-        local rules_dir="${cat_dir}/${rules_subpath}"
-        if [[ -d "$rules_dir" ]]; then
-          for entry in "${rules_dir}"/*; do
-            [[ -e "$entry" || -L "$entry" ]] || continue
-            bname="$(basename "$entry")"
-            if [[ "$bname" == *.md ]]; then
-              names+=("${bname%.md}")
-            elif [[ "$bname" == *.MD ]]; then
-              names+=("${bname%.MD}")
-            fi
-          done
-        fi
-      fi
+    if [[ -d "$skills_dir" ]]; then
+      for entry in "${skills_dir}"/*; do
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        names+=("$(basename "$entry")")
+      done
     fi
   done < <(_asr_cli_get_target_agents "$subcmd")
 
@@ -372,8 +345,7 @@ _asr_cli_get_names_in_category() {
 }
 
 ##
-# 특정 에이전트(또는 탐색 대상 에이전트들) 내에 존재하는 모든 스킬 이름 목록을 반환합니다.
-# 하나의 에이전트 내에서는 스킬 이름이 고유하므로, 카테고리와 무관하게 전체 스킬 목록을 추출합니다.
+# 탐색 대상 에이전트 내에 존재하는 모든 스킬 이름 목록을 반환합니다.
 #
 # @return 줄바꿈으로 구분된 고유 스킬 이름 목록
 ##
@@ -383,18 +355,14 @@ _asr_cli_get_all_skills() {
   [[ -n "$base_home" && -d "$base_home" ]] || return 0
 
   local -a skills=()
-  local agent agent_home skills_subpath skills_root cat_dir entry
+  local agent prefix skills_subpath cat_dir entry
 
   while IFS= read -r agent; do
     [[ -n "$agent" ]] || continue
-    agent_home="${base_home}/${agent}"
-    [[ -d "$agent_home" ]] || continue
+    prefix="$(_asr_cli_get_agent_prefix "$agent")"
+    skills_subpath="$(_asr_cli_get_skills_subpath)"
 
-    skills_subpath="$(_asr_cli_get_skills_subpath "$agent")"
-    skills_root="${agent_home}/skills"
-    [[ -d "$skills_root" ]] || continue
-
-    for cat_dir in "${skills_root}"/*; do
+    for cat_dir in "${base_home}/${prefix}-skill-"*; do
       [[ -d "$cat_dir" && -d "${cat_dir}/${skills_subpath}" ]] || continue
       for entry in "${cat_dir}/${skills_subpath}"/*; do
         [[ -e "$entry" || -L "$entry" ]] || continue
@@ -409,63 +377,20 @@ _asr_cli_get_all_skills() {
 }
 
 ##
-# 특정 에이전트(또는 탐색 대상 에이전트들) 내에 존재하는 모든 규칙 이름 목록을 반환합니다.
+# 탐색 대상 에이전트 내에 존재하는 모든 규칙 카테고리 이름 목록을 반환합니다. ('edit rule --file' 호환)
 #
-# @return 줄바꿈으로 구분된 고유 규칙 이름 목록
+# @return 줄바꿈으로 구분된 고유 규칙 카테고리 이름 목록
 ##
 _asr_cli_get_all_rules() {
-  local base_home
-  base_home="$(_asr_cli_get_base_home)"
-  [[ -n "$base_home" && -d "$base_home" ]] || return 0
-
-  local -a rules=()
-  local agent agent_home rules_root cat_dir entry bname rules_subpath
-
-  while IFS= read -r agent; do
-    [[ -n "$agent" ]] || continue
-    agent_home="${base_home}/${agent}"
-    [[ -d "$agent_home" ]] || continue
-
-    rules_root="${agent_home}/rules"
-    [[ -d "$rules_root" ]] || continue
-
-    if [[ "$agent" == "codex" ]]; then
-      for cat_dir in "${rules_root}"/*; do
-        [[ -d "$cat_dir" ]] || continue
-        for entry in "${cat_dir}"/*; do
-          [[ -d "$entry" || -L "$entry" ]] || continue
-          rules+=("$(basename "$entry")")
-        done
-      done
-    else
-      rules_subpath="$(_asr_cli_get_rules_subpath "$agent")"
-      for cat_dir in "${rules_root}"/*; do
-        [[ -d "$cat_dir" && -d "${cat_dir}/${rules_subpath}" ]] || continue
-        for entry in "${cat_dir}/${rules_subpath}"/*; do
-          [[ -e "$entry" || -L "$entry" ]] || continue
-          bname="$(basename "$entry")"
-          if [[ "$bname" == *.md ]]; then
-            rules+=("${bname%.md}")
-          elif [[ "$bname" == *.MD ]]; then
-            rules+=("${bname%.MD}")
-          fi
-        done
-      done
-    fi
-  done < <(_asr_cli_get_target_agents "edit")
-
-  if (( ${#rules[@]} > 0 )); then
-    printf "%s\n" "${rules[@]}" | sort -u
-  fi
+  _asr_cli_get_categories "rule" "edit"
 }
 
 ##
 # 콤마(,)로 구분된 다중 입력('<입력>,<입력>') 자동완성을 수행합니다.
-# 이미 앞부분에 입력된 항목은 추천 목록에서 자동으로 제외합니다.
 #
 # @param $1 {string} 줄바꿈으로 구분된 전체 후보 목록 문자열
-# @param $2 {string} 현재 입력 중인 값 ($cur 또는 값 부분)
-# @param $3 {string} 접두사 (기본값: '', '--category=*' 등 인라인 완성 시 사용)
+# @param $2 {string} 현재 입력 중인 값
+# @param $3 {string} 접두사 (기본값: '', '--category=*' 인라인 완성 시 사용)
 #
 # @return COMPREPLY 배열 설정
 ##
@@ -476,7 +401,6 @@ _asr_cli_complete_csv() {
 
   [[ -n "$candidates_str" ]] || return 0
 
-  # 콤마로 연결 가능한 다중 값 옵션이므로 자동 공백 추가 방지
   compopt -o nospace 2>/dev/null || true
 
   local candidate
@@ -515,12 +439,12 @@ _asr_cli_complete_csv() {
 
 ##
 # 'add' 명령어의 '--name' 자동완성을 처리합니다.
-# - 후보 추천은 'skill-', 'rule-' 접두사가 제외된 '{category}/{name}' 형태로 표시합니다. (현재 대상 카테고리는 제외)
-# - 후보가 1개로 확정(선택)되면 해당 항목의 **전체 파일/디렉토리 경로**로 COMPREPLY를 설정합니다.
+# - skill: '{category}/{skill}' 추천 및 단일 확정 시 전체 디렉토리 경로로 치환
+# - rule : '{category}' 추천 및 단일 확정 시 전체 규칙 저장공간 경로로 치환
 #
 # @param $1 {string} 대상 종류 (skill | rule)
-# @param $2 {string} 심볼릭 링크가 생성될 대상 카테고리 (자기 자신 제외용)
-# @param $3 {string} 현재 입력 중인 단어 ($cur 또는 값 부분)
+# @param $2 {string} 대상 카테고리 (자기 자신 제외용)
+# @param $3 {string} 현재 입력 중인 단어
 # @param $4 {string} 접두사 (기본값: '', '--name=*' 형태일 때 '--name=')
 #
 # @return COMPREPLY 배열 설정
@@ -537,84 +461,48 @@ _asr_cli_complete_add_name() {
   agent="$(_asr_cli_get_target_agents "add")"
   [[ -n "$base_home" && -n "$agent" ]] || return 0
 
-  local agent_home="${base_home}/${agent}"
-  [[ -d "$agent_home" ]] || return 0
+  local ag_prefix
+  ag_prefix="$(_asr_cli_get_agent_prefix "$agent")"
 
   local -a short_keys=()
   local -a full_paths=()
-  local cat_dir dir_bname src_logical_cat entry bname rule_name
+  local cat_dir dir_bname src_logical_cat entry bname exclude_logical
 
   if [[ "$target" == "skill" ]]; then
     local skills_subpath
-    skills_subpath="$(_asr_cli_get_skills_subpath "$agent")"
-    local exclude_logical="${exclude_cat#skill-}"
-    local skills_root="${agent_home}/skills"
-    if [[ -d "$skills_root" ]]; then
-      for cat_dir in "${skills_root}"/*; do
-        [[ -d "$cat_dir" ]] || continue
-        dir_bname="$(basename "$cat_dir")"
-        src_logical_cat="${dir_bname#skill-}"
-        [[ "$src_logical_cat" != "$exclude_logical" ]] || continue
-        [[ -d "${cat_dir}/${skills_subpath}" ]] || continue
+    skills_subpath="$(_asr_cli_get_skills_subpath)"
+    exclude_logical="$(_asr_cli_normalize_category "$agent" "skill" "$exclude_cat")"
 
-        for entry in "${cat_dir}/${skills_subpath}"/*; do
-          [[ -e "$entry" || -L "$entry" ]] || continue
-          bname="$(basename "$entry")"
-          short_keys+=("${src_logical_cat}/${bname}")
-          full_paths+=("${cat_dir}/${skills_subpath}/${bname}")
-        done
+    for cat_dir in "${base_home}/${ag_prefix}-skill-"*; do
+      [[ -d "$cat_dir" ]] || continue
+      dir_bname="$(basename "$cat_dir")"
+      src_logical_cat="${dir_bname#${ag_prefix}-skill-}"
+      [[ "$src_logical_cat" != "$exclude_logical" ]] || continue
+      [[ -d "${cat_dir}/${skills_subpath}" ]] || continue
+
+      for entry in "${cat_dir}/${skills_subpath}"/*; do
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        bname="$(basename "$entry")"
+        short_keys+=("${src_logical_cat}/${bname}")
+        full_paths+=("${cat_dir}/${skills_subpath}/${bname}")
       done
-    fi
+    done
   elif [[ "$target" == "rule" ]]; then
-    local exclude_logical="${exclude_cat#rule-}"
-    local rules_root="${agent_home}/rules"
-    if [[ -d "$rules_root" ]]; then
-      if [[ "$agent" == "codex" ]]; then
-        for cat_dir in "${rules_root}"/*; do
-          [[ -d "$cat_dir" ]] || continue
-          dir_bname="$(basename "$cat_dir")"
-          src_logical_cat="${dir_bname#rule-}"
-          [[ "$src_logical_cat" != "$exclude_logical" ]] || continue
+    exclude_logical="$(_asr_cli_normalize_category "$agent" "rule" "$exclude_cat")"
 
-          for entry in "${cat_dir}"/*; do
-            [[ -d "$entry" || -L "$entry" ]] || continue
-            bname="$(basename "$entry")"
-            short_keys+=("${src_logical_cat}/${bname}")
-            full_paths+=("${cat_dir}/${bname}")
-          done
-        done
-      else
-        local rules_subpath
-        rules_subpath="$(_asr_cli_get_rules_subpath "$agent")"
-        for cat_dir in "${rules_root}"/*; do
-          [[ -d "$cat_dir" ]] || continue
-          dir_bname="$(basename "$cat_dir")"
-          src_logical_cat="${dir_bname#rule-}"
-          [[ "$src_logical_cat" != "$exclude_logical" ]] || continue
-          [[ -d "${cat_dir}/${rules_subpath}" ]] || continue
-
-          for entry in "${cat_dir}/${rules_subpath}"/*; do
-            [[ -e "$entry" || -L "$entry" ]] || continue
-            bname="$(basename "$entry")"
-            if [[ "$bname" == *.md ]]; then
-              rule_name="${bname%.md}"
-            elif [[ "$bname" == *.MD ]]; then
-              rule_name="${bname%.MD}"
-            else
-              continue
-            fi
-            short_keys+=("${src_logical_cat}/${rule_name}")
-            full_paths+=("${cat_dir}/${rules_subpath}/${bname}")
-          done
-        done
-      fi
-    fi
+    for cat_dir in "${base_home}/${ag_prefix}-rule-"*; do
+      [[ -d "$cat_dir" ]] || continue
+      dir_bname="$(basename "$cat_dir")"
+      src_logical_cat="${dir_bname#${ag_prefix}-rule-}"
+      [[ "$src_logical_cat" != "$exclude_logical" ]] || continue
+      short_keys+=("${src_logical_cat}")
+      full_paths+=("${cat_dir}")
+    done
   fi
 
   local total="${#short_keys[@]}"
   (( total > 0 )) || return 0
 
-  # 이미 전체 경로('/...')로 치환된 상태에서 다시 <TAB>을 누른 경우 전체 경로 기준으로 매칭 유지
   if [[ "$cur_val" == /* ]]; then
     local idx
     for (( idx=0; idx < total; idx++ )); do
@@ -625,7 +513,6 @@ _asr_cli_complete_add_name() {
     return 0
   fi
 
-  # '{category}/{name}' 기준으로 현재 입력값과 매칭되는 후보 탐색
   local -a matched_indices=()
   local idx
   for (( idx=0; idx < total; idx++ )); do
@@ -635,11 +522,9 @@ _asr_cli_complete_add_name() {
   done
 
   if (( ${#matched_indices[@]} == 1 )); then
-    # 단일 후보로 선택(확정)된 경우 전체 파일/디렉토리 경로로 즉시 치환
     local sel_idx="${matched_indices[0]}"
     COMPREPLY=( "${prefix}${full_paths[sel_idx]}" )
   elif (( ${#matched_indices[@]} > 1 )); then
-    # 복수 후보가 존재하는 경우 '{category}/{name}' 형태로 추천 목록 제시
     local m_idx
     for m_idx in "${matched_indices[@]}"; do
       COMPREPLY+=("${prefix}${short_keys[m_idx]}")
@@ -648,12 +533,10 @@ _asr_cli_complete_add_name() {
 }
 
 ##
-# 디렉토리 경로 자동 완성을 수행합니다. (--home, --skill-dir, --rule-dir 옵션용)
-# 단일/복수 디렉토리 매칭 시 항상 끝에 슬래시('/')를 부여하고 공백 추가를 방지하여(nospace)
-# 플랫폼(Linux, macOS) 및 Bash 버전에 관계없이 하위 디렉토리 연속 탐색을 보장합니다.
+# 디렉토리 경로 자동 완성을 수행합니다.
 #
 # @param $1 {string} 현재 입력 중인 경로 문자열
-# @param $2 {string} 출력 접두사 (기본값: '', '--home=*' 완성 시 '--home=')
+# @param $2 {string} 출력 접두사
 #
 # @return COMPREPLY 배열 및 compopt 설정
 ##
@@ -671,11 +554,10 @@ _asr_cli_complete_dir() {
 }
 
 ##
-# 파일 경로 자동 완성을 수행합니다. (--rule-file 옵션용)
-# 디렉토리가 매칭된 경우 끝에 슬래시('/')를 부여하고 공백을 방지하여 하위 탐색을 지원합니다.
+# 파일 경로 자동 완성을 수행합니다.
 #
 # @param $1 {string} 현재 입력 중인 경로 문자열
-# @param $2 {string} 출력 접두사 (기본값: '', '--rule-file=*' 완성 시 '--rule-file=')
+# @param $2 {string} 출력 접두사
 #
 # @return COMPREPLY 배열 및 compopt 설정
 ##
@@ -700,17 +582,6 @@ _asr_cli_complete_file() {
 ##
 # asr-cli 명령어에 대한 단계별(Sequential State Machine) Bash 자동 완성 처리 함수
 #
-# 추천 순서 (단, '--agent'는 아직 입력되지 않은 경우 모든 단계의 위치에서 함께 제안됨):
-#   asr-cli <TAB>
-#     [add|create|list|remove] <TAB>
-#       [skill|rule] <TAB>
-#         --category <TAB>
-#           {카테고리 입력} <TAB>
-#             --name <TAB>
-#               {이름 입력} <TAB>
-#                 --force <TAB 지원 끝>
-#         --help <TAB 지원 끝>
-#
 # @param $1 {string} 명령어 이름 (Command name)
 # @param $2 {string} 현재 커서에서 완성 중인 단어 (Current word)
 # @param $3 {string} 직전 단어 (Previous word)
@@ -734,25 +605,18 @@ _asr_cli_completion() {
   fi
 
   local -a agents=("agy" "antigravity" "claude" "codex")
-  local -a subcommands=("add" "create" "edit" "list" "remove")
 
-  # _ASR_NORM_CWORD 이전 토큰 전체를 스캔하여 현재까지 입력된 상태 파악
   local subcmd=""
   local active_target=""
   local has_agent="false"
   local agent_val=""
   local has_file="false"
-  local file_val=""
   local has_category="false"
   local category_val=""
   local has_name="false"
-  local name_val=""
   local has_skill_dir="false"
-  local skill_dir_val=""
   local has_rule_file="false"
-  local rule_file_val=""
   local has_rule_dir="false"
-  local rule_dir_val=""
   local has_home="false"
   local has_force="false"
   local has_help="false"
@@ -793,14 +657,10 @@ _asr_cli_completion() {
         ;;
       --file)
         has_file="true"
-        if (( i + 1 < _ASR_NORM_CWORD )); then
-          file_val="${_ASR_NORM_WORDS[i+1]}"
-          ((i++)) || true
-        fi
+        ((i++)) || true
         ;;
       --file=*)
         has_file="true"
-        file_val="${tok#--file=}"
         ;;
       --category)
         has_category="true"
@@ -815,57 +675,39 @@ _asr_cli_completion() {
         ;;
       --name)
         has_name="true"
-        if (( i + 1 < _ASR_NORM_CWORD )); then
-          name_val="${_ASR_NORM_WORDS[i+1]}"
-          ((i++)) || true
-        fi
+        ((i++)) || true
         ;;
       --name=*)
         has_name="true"
-        name_val="${tok#--name=}"
         ;;
       --skill-dir)
         has_skill_dir="true"
-        if (( i + 1 < _ASR_NORM_CWORD )); then
-          skill_dir_val="${_ASR_NORM_WORDS[i+1]}"
-          ((i++)) || true
-        fi
+        ((i++)) || true
         ;;
       --skill-dir=*)
         has_skill_dir="true"
-        skill_dir_val="${tok#--skill-dir=}"
         ;;
       --rule-file)
         has_rule_file="true"
-        if (( i + 1 < _ASR_NORM_CWORD )); then
-          rule_file_val="${_ASR_NORM_WORDS[i+1]}"
-          ((i++)) || true
-        fi
+        ((i++)) || true
         ;;
       --rule-file=*)
         has_rule_file="true"
-        rule_file_val="${tok#--rule-file=}"
         ;;
       --rule-dir)
         has_rule_dir="true"
-        if (( i + 1 < _ASR_NORM_CWORD )); then
-          rule_dir_val="${_ASR_NORM_WORDS[i+1]}"
-          ((i++)) || true
-        fi
+        ((i++)) || true
         ;;
       --rule-dir=*)
         has_rule_dir="true"
-        rule_dir_val="${tok#--rule-dir=}"
         ;;
     esac
   done
 
-  # '--help' 또는 '--force'가 이미 입력된 경우: <TAB 지원 끝>
   if [[ "$has_help" == "true" || "$has_force" == "true" ]]; then
     return 0
   fi
 
-  # '--agent'가 이미 입력되었는데 유효하지 않은 에이전트 값인 경우 더 이상 제안하지 않음
   if [[ "$has_agent" == "true" && -n "$agent_val" ]]; then
     case "$agent_val" in
       agy|antigravity|claude|codex)
@@ -916,6 +758,9 @@ _asr_cli_completion() {
       ;;
     --name)
       [[ -n "$subcmd" && -n "$active_target" && -n "$category_val" ]] || return 0
+      if [[ "$active_target" == "rule" && "$subcmd" != "add" ]]; then
+        return 0
+      fi
       if [[ "$subcmd" == "edit" && "$has_file" == "true" ]]; then
         return 0
       fi
@@ -926,12 +771,12 @@ _asr_cli_completion() {
         _asr_cli_complete_add_name "$active_target" "$category_val" "$cur" ""
       elif [[ "$subcmd" == "edit" ]]; then
         local name_list
-        name_list="$(_asr_cli_get_names_in_category "$active_target" "$category_val" "$subcmd")"
+        name_list="$(_asr_cli_get_skills_in_category "$category_val" "$subcmd")"
         COMPREPLY=( $(compgen -W "$name_list" -- "$cur") )
       elif [[ "$subcmd" == "remove" || "$subcmd" == "list" ]]; then
         [[ "$category_val" != *,* ]] || return 0
         local name_list
-        name_list="$(_asr_cli_get_names_in_category "$active_target" "$category_val" "$subcmd")"
+        name_list="$(_asr_cli_get_skills_in_category "$category_val" "$subcmd")"
         _asr_cli_complete_csv "$name_list" "$cur" ""
       fi
       return 0
@@ -944,17 +789,13 @@ _asr_cli_completion() {
       ;;
     --rule-file)
       [[ "$subcmd" == "add" && "$active_target" == "rule" ]] || return 0
-      [[ "$has_name" == "false" ]] || return 0
-      local exp_ag="$(_asr_cli_get_explicit_agent)"
-      [[ "$exp_ag" != "codex" ]] || return 0
+      [[ "$has_name" == "false" && "$has_rule_dir" == "false" ]] || return 0
       _asr_cli_complete_file "$cur" ""
       return 0
       ;;
     --rule-dir)
       [[ "$subcmd" == "add" && "$active_target" == "rule" ]] || return 0
-      [[ "$has_name" == "false" ]] || return 0
-      local exp_ag="$(_asr_cli_get_explicit_agent)"
-      [[ "$exp_ag" == "codex" ]] || return 0
+      [[ "$has_name" == "false" && "$has_rule_file" == "false" ]] || return 0
       _asr_cli_complete_dir "$cur" ""
       return 0
       ;;
@@ -1020,6 +861,9 @@ _asr_cli_completion() {
       ;;
     --name=*)
       [[ -n "$subcmd" && -n "$active_target" && -n "$category_val" ]] || return 0
+      if [[ "$active_target" == "rule" && "$subcmd" != "add" ]]; then
+        return 0
+      fi
       if [[ "$subcmd" == "edit" && "$has_file" == "true" ]]; then
         return 0
       fi
@@ -1033,14 +877,14 @@ _asr_cli_completion() {
         _asr_cli_complete_add_name "$active_target" "$category_val" "$name_part" "$eq_prefix"
       elif [[ "$subcmd" == "edit" ]]; then
         local name_list candidate
-        name_list="$(_asr_cli_get_names_in_category "$active_target" "$category_val" "$subcmd")"
+        name_list="$(_asr_cli_get_skills_in_category "$category_val" "$subcmd")"
         while IFS= read -r candidate; do
           [[ -n "$candidate" ]] && COMPREPLY+=("${eq_prefix}${candidate}")
         done < <(compgen -W "$name_list" -- "$name_part")
       elif [[ "$subcmd" == "remove" || "$subcmd" == "list" ]]; then
         [[ "$category_val" != *,* ]] || return 0
         local name_list
-        name_list="$(_asr_cli_get_names_in_category "$active_target" "$category_val" "$subcmd")"
+        name_list="$(_asr_cli_get_skills_in_category "$category_val" "$subcmd")"
         _asr_cli_complete_csv "$name_list" "$name_part" "$eq_prefix"
       fi
       return 0
@@ -1055,9 +899,7 @@ _asr_cli_completion() {
       ;;
     --rule-file=*)
       [[ "$subcmd" == "add" && "$active_target" == "rule" ]] || return 0
-      [[ "$has_name" == "false" ]] || return 0
-      local exp_ag="$(_asr_cli_get_explicit_agent)"
-      [[ "$exp_ag" != "codex" ]] || return 0
+      [[ "$has_name" == "false" && "$has_rule_dir" == "false" ]] || return 0
       local eq_prefix="--rule-file="
       [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
       _asr_cli_complete_file "${cur#--rule-file=}" "$eq_prefix"
@@ -1065,9 +907,7 @@ _asr_cli_completion() {
       ;;
     --rule-dir=*)
       [[ "$subcmd" == "add" && "$active_target" == "rule" ]] || return 0
-      [[ "$has_name" == "false" ]] || return 0
-      local exp_ag="$(_asr_cli_get_explicit_agent)"
-      [[ "$exp_ag" == "codex" ]] || return 0
+      [[ "$has_name" == "false" && "$has_rule_file" == "false" ]] || return 0
       local eq_prefix="--rule-dir="
       [[ -n "$_ASR_SPLIT_EQ_PREFIX" ]] && eq_prefix=""
       _asr_cli_complete_dir "${cur#--rule-dir=}" "$eq_prefix"
@@ -1075,10 +915,10 @@ _asr_cli_completion() {
       ;;
   esac
 
-  # 3. 단계별(Step-by-Step) 위치 판단 및 후보 제안 ('--agent'는 미입력 시 모든 위치에서 함께 제안)
+  # 3. 단계별(Step-by-Step) 위치 판단 및 후보 제안
   local -a next_opts=()
 
-  # (단계 A) 아직 서브커맨드(add|create|edit|list|remove)가 입력되지 않은 상태
+  # (단계 A) 서브커맨드 미입력 상태
   if [[ -z "$subcmd" ]]; then
     if [[ "$has_agent" == "false" ]]; then
       next_opts=("--agent" "--help" "list")
@@ -1089,7 +929,7 @@ _asr_cli_completion() {
     return 0
   fi
 
-  # (edit 서브커맨드 특화) 이미 '--file'이 입력 완료된 상태인 경우: 더 이상 필수 옵션 없음 (<TAB 지원 끝>)
+  # (edit 특화) --file 입력 완료
   if [[ "$subcmd" == "edit" && "$has_file" == "true" ]]; then
     [[ "$has_agent" == "false" ]] && next_opts+=("--agent")
     if (( ${#next_opts[@]} > 0 )); then
@@ -1098,7 +938,7 @@ _asr_cli_completion() {
     return 0
   fi
 
-  # (단계 B) 서브커맨드는 입력되었으나 아직 skill|rule이 선택되지 않은 상태
+  # (단계 B) skill|rule 미선택 상태
   if [[ -z "$active_target" ]]; then
     next_opts+=("skill" "rule" "--help")
     [[ "$has_agent" == "false" ]] && next_opts+=("--agent")
@@ -1106,7 +946,7 @@ _asr_cli_completion() {
     return 0
   fi
 
-  # (단계 C) 아직 --category가 입력되지 않은 상태
+  # (단계 C) --category 미입력 상태
   if [[ "$has_category" == "false" ]]; then
     if [[ "$subcmd" == "edit" ]]; then
       next_opts+=("--file" "--category" "--help")
@@ -1115,12 +955,7 @@ _asr_cli_completion() {
       if [[ "$active_target" == "skill" ]]; then
         [[ "$has_skill_dir" == "false" ]] && next_opts+=("--skill-dir")
       elif [[ "$active_target" == "rule" ]]; then
-        local exp_ag="$(_asr_cli_get_explicit_agent)"
-        if [[ "$exp_ag" == "codex" ]]; then
-          [[ "$has_rule_dir" == "false" ]] && next_opts+=("--rule-dir")
-        else
-          [[ "$has_rule_file" == "false" ]] && next_opts+=("--rule-file")
-        fi
+        [[ "$has_rule_file" == "false" && "$has_rule_dir" == "false" ]] && next_opts+=("--rule-file" "--rule-dir")
       fi
       [[ "$has_skill_dir" == "true" || "$has_rule_file" == "true" || "$has_rule_dir" == "true" ]] && next_opts+=("--force")
       next_opts+=("--help")
@@ -1135,12 +970,26 @@ _asr_cli_completion() {
     return 0
   fi
 
-  # (단계 D) --category 입력 완료 후, 아직 대상(--name, --skill-dir, --rule-file, --rule-dir)이 입력되지 않은 상태
-  if [[ "$has_name" == "false" && "$has_skill_dir" == "false" && "$has_rule_file" == "false" && "$has_rule_dir" == "false" ]]; then
+  # (단계 D) --category 입력 완료 후
+  if [[ "$active_target" == "rule" ]]; then
+    if [[ "$subcmd" == "create" || "$subcmd" == "remove" ]]; then
+      next_opts+=("--force")
+    elif [[ "$subcmd" == "add" && "$has_name" == "false" && "$has_rule_file" == "false" && "$has_rule_dir" == "false" ]]; then
+      next_opts+=("--name" "--rule-file" "--rule-dir" "--force")
+    elif [[ "$subcmd" == "add" ]]; then
+      next_opts+=("--force")
+    fi
+    [[ "$has_agent" == "false" ]] && next_opts+=("--agent")
+    if (( ${#next_opts[@]} > 0 )); then
+      COMPREPLY=( $(compgen -W "${next_opts[*]}" -- "$cur") )
+    fi
+    return 0
+  fi
+
+  # skill 대상 단계 D: 아직 --name / --skill-dir 미입력 상태
+  if [[ "$has_name" == "false" && "$has_skill_dir" == "false" ]]; then
     if [[ "$category_val" == *,* ]]; then
-      if [[ "$subcmd" == "remove" ]]; then
-        next_opts+=("--force")
-      fi
+      [[ "$subcmd" == "remove" ]] && next_opts+=("--force")
       [[ "$has_agent" == "false" ]] && next_opts+=("--agent")
       if (( ${#next_opts[@]} > 0 )); then
         COMPREPLY=( $(compgen -W "${next_opts[*]}" -- "$cur") )
@@ -1149,18 +998,7 @@ _asr_cli_completion() {
     fi
 
     if [[ "$subcmd" == "add" ]]; then
-      next_opts+=("--name")
-      if [[ "$active_target" == "skill" ]]; then
-        next_opts+=("--skill-dir")
-      elif [[ "$active_target" == "rule" ]]; then
-        local exp_ag="$(_asr_cli_get_explicit_agent)"
-        if [[ "$exp_ag" == "codex" ]]; then
-          next_opts+=("--rule-dir")
-        else
-          next_opts+=("--rule-file")
-        fi
-      fi
-      next_opts+=("--force")
+      next_opts+=("--name" "--skill-dir" "--force")
     elif [[ "$subcmd" == "remove" ]]; then
       next_opts+=("--name" "--force")
     elif [[ "$subcmd" == "create" || "$subcmd" == "list" || "$subcmd" == "edit" ]]; then
@@ -1172,8 +1010,8 @@ _asr_cli_completion() {
     return 0
   fi
 
-  # (단계 E) 대상(--name, --skill-dir, --rule-file, --rule-dir)이 모두 입력 완료된 상태
-  if [[ "$subcmd" != "edit" ]]; then
+  # (단계 E) skill 대상 모든 인자 입력 완료
+  if [[ "$subcmd" != "edit" && "$subcmd" != "list" ]]; then
     next_opts+=("--force")
   fi
   [[ "$has_agent" == "false" ]] && next_opts+=("--agent")
