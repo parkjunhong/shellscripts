@@ -1,0 +1,125 @@
+.TH INSTALL-CLAUDE-DESKTOP 1 "2026-12-22" "install-claude-desktop 2026.12.22.1" "User Commands"
+.SH NAME
+install\-claude\-desktop \- Anthropic Claude Desktop 크로스 플랫폼(Linux / macOS) 설치 및 업그레이드 CLI 도구
+
+.SH SYNOPSIS
+.B install\-claude\-desktop
+[\fB\-\-version\fR \fIVER\fR]
+[\fB\-\-version\-matched\fR]
+[\fB\-\-unlimited\fR]
+[\fB\-\-dry\-run\fR]
+[\fB\-\-help\fR]
+
+.SH DESCRIPTION
+.B install\-claude\-desktop
+은(는) Anthropic Claude Desktop 공식 APT 저장소(\fIhttps://downloads.claude.ai/claude-desktop/apt/stable\fR)
+및 macOS용 Homebrew Cask JSON 메타데이터(\fIhttps://formulae.brew.sh/api/cask/claude.json\fR)에서
+사용 가능한 버전 목록을 조회하고, 현재 운영체제 및 CPU 아키텍처에 맞는 설치 패키지를
+설치하거나 업그레이드/다운그레이드하는 Bash CLI 도구입니다.
+
+.SH KEY FEATURES
+.IP \(bu 2
+\fB공식 APT 저장소 자동 감지 및 네이티브 업그레이드 (경로 A)\fR
+.br
+Ubuntu/Debian 환경에서 \fI/etc/apt/sources.list\fR, \fI/etc/apt/sources.list.d/*.list\fR,
+\fI*.sources\fR(DEB822)에 공식 Claude Desktop 저장소가 등록된 경우,
+별도 \fI.deb\fR 다운로드 없이 해당 저장소 인덱스만 선택 갱신한 뒤
+\fBapt\-get install\fR로 설치, 업그레이드(\fB\-\-only\-upgrade\fR),
+또는 지정 버전 설치(\fB\-\-allow\-downgrades\fR)를 GPG 서명 검증과 함께 수행합니다.
+로컬 APT 캐시에 선택 버전이 없으면 자동으로 직접 \fI.deb\fR 다운로드 모드로 폴백합니다.
+.IP \(bu 2
+\fB직접 .deb 다운로드·SHA\-256 검증 설치 (경로 B)\fR
+.br
+공식 APT 저장소가 미등록된 Debian/Ubuntu 환경에서는 \fI.deb\fR 패키지를 내려받아
+SHA\-256 체크섬 및 포맷 무결성을 검증한 뒤 \fBapt\-get\fR으로 설치하고,
+이후 자동 업그레이드를 위한 APT 저장소 등록 명령어를 안내합니다.
+.IP \(bu 2
+\fB비\-Debian Linux 추출 배치 지원\fR
+.br
+RHEL, Rocky Linux, CentOS, Fedora, Arch Linux 등 비\-Debian 배포판에서는
+공식 지원 대상(Ubuntu 22.04+ / Debian 12+)이 아님을 안내한 뒤
+\fI.deb\fR 내부 \fIdata.tar.*\fR를 추출하여 \fI/opt/claude\-desktop\fR에 배치하고
+\fIchrome\-sandbox\fR 권한, 아이콘, 심볼릭 링크(\fI/usr/local/bin/claude\-desktop\fR) 및
+데스크톱 엔트리(\fI/usr/share/applications/claude\-desktop.desktop\fR)를 구성합니다.
+.IP \(bu 2
+\fBmacOS Universal .zip 자동 설치\fR
+.br
+Cloudflare 차단이 적용된 \fIclaude.ai/api\fR 엔드포인트 대신 공개 Homebrew Cask API에서
+공식 \fIdownloads.claude.ai\fR Universal \fI.zip\fR URL과 SHA\-256 해시를 조회하여
+\fI/Applications/Claude.app\fR에 설치하고 Gatekeeper 격리 속성을 해제합니다.
+조회 실패 또는 구버전 요청 시 공식 웹 다운로드 페이지(\fIhttps://claude.ai/download\fR)를 안내합니다.
+.IP \(bu 2
+\fB버전 자동 감지, 구간 필터링 및 시뮬레이션 모드\fR
+.br
+\fIdpkg\-query\fR, \fIapp.asar\fR, macOS \fIInfo.plist\fR를 통해 현재 설치 버전을 감지하고
+최신 버전과의 구간별 목록(기본 최대 5개, \fB\-\-unlimited\fR로 해제)을 제공합니다.
+\fB\-\-dry\-run\fR으로 실제 변경 없이 실행될 명령어를 미리 확인할 수 있습니다.
+
+.SH OPTIONS
+단축 옵션(\fB\-v\fR, \fB\-d\fR, \fB\-h\fR 등)은 지원하지 않으며 모든 옵션은 반드시 Long Option 형식으로 지정해야 합니다.
+.TP
+.B \-\-version \fIVER\fR
+[선택] 원격 저장소에서 검색/기준으로 사용할 버전 식별자 (예: \fI19\fR, \fI19.39161\fR, \fI19.39161.7\fR).
+생략 시 설치 상태에 따라 합리적인 최신 버전 목록을 출력합니다.
+.TP
+.B \-\-version\-matched
+[선택] \fB\-\-version\fR 값과 접두사 일치(startsWith)하는 버전군만 필터링합니다. 반드시 \fB\-\-version\fR과 함께 사용해야 합니다.
+.TP
+.B \-\-unlimited
+[선택] 구간별 최대 5개 목록 제한을 해제하고 조건에 맞는 전체 버전 목록을 출력합니다.
+.TP
+.B \-\-dry\-run
+[선택] 실제 다운로드 및 시스템 변경 없이 실행될 명령과 설치 경로만 시뮬레이션 출력합니다.
+.TP
+.B \-\-help
+[선택] 도움말 메시지를 출력하고 종료합니다.
+
+.SH ENVIRONMENT
+.TP
+.B CLAUDE_DESKTOP_FORCE_OS
+시뮬레이션 시 OS를 강제 지정합니다 (예: \fILinux\fR, \fIDarwin\fR).
+.TP
+.B CLAUDE_DESKTOP_FORCE_ARCH
+시뮬레이션 시 CPU 아키텍처를 강제 지정합니다 (예: \fIx86_64\fR, \fIarm64\fR).
+.TP
+.B CLAUDE_DESKTOP_FORCE_DISTRO
+시뮬레이션 시 Linux 배포판 ID를 강제 지정합니다 (예: \fIubuntu\fR, \fIdebian\fR, \fIrocky\fR).
+.TP
+.B CLAUDE_DESKTOP_FORCE_APT_REPO
+시뮬레이션 시 공식 APT 저장소 등록 여부를 강제 지정합니다 (\fItrue\fR 또는 \fIfalse\fR).
+.TP
+.B CLAUDE_DESKTOP_FORCE_INSTALLED_VERSION
+시뮬레이션 시 현재 설치 버전을 강제 지정합니다 (예: \fI19.28495.1\fR).
+
+.SH EXAMPLES
+.nf
+  # 1) 현재 설치 버전 및 APT 저장소 상태 확인 후 대화형 설치/업그레이드
+  install\-claude\-desktop
+
+  # 2) 특정 메이저/마이너 버전군(19.39161.*)만 필터링하여 조회
+  install\-claude\-desktop \-\-version 19.39161 \-\-version\-matched
+
+  # 3) 목록 개수 제한 없이 전체 버전 목록 확인
+  install\-claude\-desktop \-\-unlimited
+
+  # 4) 실제 변경 없이 실행 계획 시뮬레이션
+  install\-claude\-desktop \-\-dry\-run
+  CLAUDE_DESKTOP_FORCE_APT_REPO=true install\-claude\-desktop \-\-dry\-run
+  CLAUDE_DESKTOP_FORCE_OS=Darwin install\-claude\-desktop \-\-dry\-run
+.fi
+.PP
+
+.SH COMPLETION
+.B install\-claude\-desktop
+은(는) Bash 자동완성 스크립트(\fIinstall\-claude\-desktop.completion\fR)를 지원한다.
+.BR scriptctl (1)
+또는
+.BR sciectl (1)
+을 통해 설치 시 시스템 표준 completion 경로에 자동으로 등록된다.
+
+.SH SEE ALSO
+.BR scriptctl (1),
+.BR sciectl (1)
+
+.SH AUTHOR
+Written by parkjunhong77 <parkjunhong77@gmail.com>.
