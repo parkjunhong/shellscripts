@@ -9,7 +9,7 @@ INCLUDES=
 # ==============================================================================
 # 1. Sudoers NOPASSWD Commands (콤마 구분)
 # ==============================================================================
-NO_PASSWORD_COMMANDS=/usr/bin/cat, /usr/bin/firewalld, /usr/bin/firewall-cmd, /usr/bin/systemctl, /usr/bin/update-alternatives, /usr/bin/watch, /usr/bin/file, /usr/bin/ls, /usr/bin/ps, /usr/bin/netstat
+NO_PASSWORD_COMMANDS=
 
 # ==============================================================================
 # 2. OS Packages (apt / dnf, 콤마 구분)
@@ -20,7 +20,8 @@ INSTALL_PACKAGES=curl, net-tools, vim, jq, firewalld, file
 # ==============================================================================
 # 3. CLI Tools (<category>/<canonical-name>, 콤마 구분)
 # ==============================================================================
-TOOLS=utils/scriptctl, ai-agent/asr-cli
+TOOLS=\
+  ai-agent/asr-cli
 
 # ==============================================================================
 # 4. Installers (env/installers/ 식별자 또는 <category>/<tool>, 콤마 구분)

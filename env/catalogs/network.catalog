@@ -20,7 +20,7 @@ INSTALL_PACKAGES=net-tools, firewalld
 # ==============================================================================
 # 3. CLI Tools (<category>/<canonical-name>, 콤마 구분)
 # ==============================================================================
-TOOLS=utils/scriptctl, net/fwc-cli, net/fwc-docker-policy, net/add-vlan-routes, net/mtr-netstat-conns, net/nicctl
+TOOLS=net/fwc-cli, net/fwc-docker-policy, net/add-vlan-routes, net/mtr-netstat-conns, net/nicctl
 
 # ==============================================================================
 # 4. Installers (env/installers/ 식별자 또는 <category>/<tool>, 콤마 구분)

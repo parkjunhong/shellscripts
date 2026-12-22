@@ -20,12 +20,25 @@ INSTALL_PACKAGES=git
 # ==============================================================================
 # 3. CLI Tools (<category>/<canonical-name>, 콤마 구분, default-server 상속 포함)
 # ==============================================================================
-TOOLS=maven/build-mvn-package, maven/update-mvn-config, git/gitctl, git/git-commit, git/git-merge, git/git-log-abbr, git/git-getpr, git/git-branch, git/git-init, build/clean-project, utils/diff-file, docker/install-docker-dev-config
+TOOLS=\
+  java/update-java-config, \
+  maven/build-mvn-package, \
+  maven/update-mvn-config, \
+  git/gitctl, \
+  git/git-commit, \
+  git/git-merge, \
+  git/git-log-abbr, \
+  git/git-getpr, \
+  git/git-branch, \
+  git/git-init, \
+  build/clean-project, \
+  utils/diff-file, \
+  docker/install-docker-dev-config
 
 # ==============================================================================
 # 4. Installers (env/installers/ 식별자 또는 <category>/<tool>, 콤마 구분)
 # ==============================================================================
-INSTALLERS=install-maven-3.9.15
+INSTALLERS=install-temurin-25-jdk,install-maven-3.9.15
 
 # ==============================================================================
 # 5. Post-Install Commands (env/commands/ 식별자, 콤마 구분)
