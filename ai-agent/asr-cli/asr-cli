@@ -13,7 +13,7 @@
 set -Eeuo pipefail
 
 readonly FILENAME="$(basename "$0")"
-readonly SCRIPT_FILE_VERSION="2026.12.01.2"
+readonly SCRIPT_FILE_VERSION="2026.12.22.1"
 readonly -a SUPPORTED_AGENTS=("antigravity" "claude" "codex")
 
 ##
@@ -52,7 +52,7 @@ print_error_box() {
 #
 # @param $1 {string} 오류 원인 메시지 (선택)
 # @param $2 {number} 오류 발생 라인 번호 (선택)
-# @param $3 {string} 서브커맨드 이름 (create | remove | add | list | empty)
+# @param $3 {string} 서브커맨드 이름 (create | remove | add | edit | list)
 #
 # @return 없음
 ##
@@ -70,32 +70,34 @@ help() {
       cat <<EOF
 
 📦 사용법 (Usage - create):
-  $FILENAME create skill --category <카테고리> --name <이름> --agent <antigravity|agy|codex|claude> [--home <경로>] [--force]
-  $FILENAME create rule  --category <카테고리> --name <이름> --agent <antigravity|agy|codex|claude> [--home <경로>] [--force]
+  $FILENAME --agent <antigravity|agy|codex|claude> create skill --category <카테고리> --name <이름> [--home <경로>] [--force]
+  $FILENAME --agent <antigravity|agy|codex|claude> create rule  --category <카테고리> [--home <경로>] [--force]
   $FILENAME create --help
 
 📝 설명 (Description):
-  지정된 AI Agent(--agent, 필수)의 카테고리에 새로운 스킬(Skill) 또는 규칙(Rule)을 생성합니다.
+  지정된 AI Agent(--agent, 필수)의 독립 저장공간 디렉토리에 새로운 스킬(Skill) 또는 규칙(Rule)을 생성합니다.
   - '--agent' 옵션은 필수이며, 명령어 앞뒤 어느 위치에서나 지정할 수 있습니다.
-  - 실제 생성되는 카테고리 디렉토리명은 식별이 용이하도록 'skill-<카테고리>' 또는 'rule-<카테고리>'가 됩니다.
-  - Skill 생성 시: 해당 에이전트의 전체 카테고리를 검사하여 동일한 스킬 이름(--name)이 이미 사용 중이면 생성을 차단하고 종료합니다.
+  - 각 카테고리 기반 스킬 및 규칙은 \${AI_AGENT_CUSTOMIZATION_HOME} 직하위의 독립 디렉토리에 생성됩니다.
+  - Skill 생성 시: '--name'이 필수이며, 해당 에이전트의 전체 스킬 저장공간(<prefix>-skill-*)을 검사하여
+    동일한 스킬 이름이 이미 사용 중이면 생성을 차단하고 종료합니다.
+  - Rule 생성 시: 1 저장공간 = 1 독립 규칙 구조이므로 '--category'만 지정합니다 ('--name' 미사용).
   - 에이전트별 생성 경로 및 규격:
     * antigravity (agy):
-      - skill : \${AI_AGENT_CUSTOMIZATION_HOME}/antigravity/skills/skill-\${CATEGORY}/.agents/skills/\${NAME}/{SKILL.md,scripts/,templates/,references/}
-      - rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/antigravity/rules/rule-\${CATEGORY}/.agents/rules/{\${NAME}.md,\${NAME}/{scripts/,templates/,references/}}
+      - skill : \${AI_AGENT_CUSTOMIZATION_HOME}/agy-skill-\${CATEGORY}/.agents/skills/\${NAME}/{SKILL.md,scripts/,templates/,references/}
+      - rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/agy-rule-\${CATEGORY}/{AGENTS.md,scripts/,templates/,references/}
     * claude (Claude Code):
-      - skill : \${AI_AGENT_CUSTOMIZATION_HOME}/claude/skills/skill-\${CATEGORY}/.claude/skills/\${NAME}/{SKILL.md,references/,scripts/,assets/}
-      - rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/claude/rules/rule-\${CATEGORY}/.claude/rules/{\${NAME}.md,\${NAME}/{references/,scripts/,assets/}}
+      - skill : \${AI_AGENT_CUSTOMIZATION_HOME}/claude-skill-\${CATEGORY}/.agents/skills/\${NAME}/{SKILL.md,references/,scripts/,assets/}
+      - rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/claude-rule-\${CATEGORY}/{CLAUDE.md,references/,scripts/,assets/}
     * codex (OpenAI Codex):
-      - skill : \${AI_AGENT_CUSTOMIZATION_HOME}/codex/skills/skill-\${CATEGORY}/.agents/skills/\${NAME}/{SKILL.md,agents/openai.yaml,references/,scripts/,assets/}
-      - rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/codex/rules/rule-\${CATEGORY}/\${NAME}/{AGENTS.md,references/,scripts/,assets/}
+      - skill : \${AI_AGENT_CUSTOMIZATION_HOME}/codex-skill-\${CATEGORY}/.agents/skills/\${NAME}/{SKILL.md,agents/openai.yaml,references/,scripts/,assets/}
+      - rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/codex-rule-\${CATEGORY}/{AGENTS.md,references/,scripts/,assets/}
 
 ⚙️  옵션 (Options):
   --agent <AGENT>           사용할 AI Agent 지정 (antigravity | agy | codex | claude, 필수)
-  --category <CATEGORY>     생성할 스킬/규칙의 논리 카테고리 이름 (필수, 'skill-'/'rule-' 접두사 제외 입력)
-  --name <NAME>             생성할 스킬/규칙의 이름 (필수, 규칙의 경우 .md 확장자 생략 가능)
+  --category <CATEGORY>     생성할 스킬/규칙의 논리 카테고리 이름 (필수, 접두사 제외 입력)
+  --name <NAME>             생성할 스킬의 이름 (skill 전용 필수, rule에서는 사용 불가)
   --home <DIR>              AI-Agent 커스터마이징 루트 경로 지정 (미지정 시 \$AI_AGENT_CUSTOMIZATION_HOME 사용)
-  --force                   동일 카테고리 내 기존 항목 덮어쓰기 (단, 다른 카테고리에 이미 존재하는 스킬 이름은 덮어쓰기 불가)
+  --force                   기존 항목 덮어쓰기 (단, 다른 카테고리에 이미 존재하는 스킬 이름은 덮어쓰기 불가)
   --help                    create 서브커맨드 도움말 출력
 
 EOF
@@ -104,25 +106,29 @@ EOF
       cat <<EOF
 
 🗑️  사용법 (Usage - remove):
-  $FILENAME remove skill --category <카테고리[,카테고리2,...]> --agent <antigravity|agy|codex|claude> [--force] [--home <경로>]
-  $FILENAME remove skill --category <카테고리> --name <이름[,이름2,...]> --agent <antigravity|agy|codex|claude> [--force] [--home <경로>]
-  $FILENAME remove rule  --category <카테고리[,카테고리2,...]> --agent <antigravity|agy|codex|claude> [--force] [--home <경로>]
-  $FILENAME remove rule  --category <카테고리> --name <이름[,이름2,...]> --agent <antigravity|agy|codex|claude> [--force] [--home <경로>]
+  $FILENAME --agent <antigravity|agy|codex|claude> remove skill --category <카테고리[,카테고리2,...]> [--force] [--home <경로>]
+  $FILENAME --agent <antigravity|agy|codex|claude> remove skill --category <카테고리> --name <이름[,이름2,...]> [--force] [--home <경로>]
+  $FILENAME --agent <antigravity|agy|codex|claude> remove rule  --category <카테고리[,카테고리2,...]> [--force] [--home <경로>]
   $FILENAME remove --help
 
 📝 설명 (Description):
-  지정된 AI Agent(--agent, 필수)의 카테고리에서 특정 스킬/규칙(--name 지정 시, 콤마 다중 지정 가능)을 삭제하거나,
-  카테고리 전체(--name 생략 시, 콤마 다중 지정 가능)를 삭제합니다.
+  지정된 AI Agent(--agent, 필수)의 독립 스킬/규칙 디렉토리를 삭제합니다.
   - '--agent' 옵션은 필수이며, 명령어 앞뒤 어느 위치에서나 지정할 수 있습니다.
-  - '--category'에는 'skill-'/'rule-' 접두사가 제외된 카테고리 이름을 입력합니다.
-  - '--category'에 여러 카테고리를 콤마(,)로 지정한 경우 '--name'은 사용할 수 없으며 카테고리들을 일괄 삭제합니다.
-  - 특정 스킬/규칙 삭제 후 해당 카테고리에 더 이상 스킬/규칙이 남아 있지 않으면 카테고리 디렉토리도 자동으로 함께 삭제합니다.
-  - 다중 입력된 삭제 대상 정보를 별도 라인으로 출력하고 [y/n] 확인을 1회 요청합니다 (--force 지정 시 즉시 삭제).
+  - '--category'에는 접두사(<prefix>-skill- / <prefix>-rule-)가 제외된 논리 카테고리 이름을 입력합니다.
+  - skill 삭제 시:
+    * '--name' 지정 시 해당 스킬(콤마 다중 지정 가능)만 삭제합니다.
+    * 삭제 후 남은 스킬이 없더라도 '.git', 'README.md', 'LICENSE', 'plugin.json' 등 저장소 메타 파일이
+      존재하는 독립 저장공간 디렉토리는 자동으로 삭제하지 않고 보존합니다.
+    * '--name' 생략 시 카테고리 디렉토리(콤마 다중 지정 가능) 전체를 삭제합니다.
+  - rule 삭제 시:
+    * 1 저장공간 = 1 독립 규칙 구조이므로 '--category'(콤마 다중 지정 가능)로 규칙 디렉토리 전체를 삭제합니다.
+    * '--name' 옵션은 사용할 수 없습니다.
+  - 삭제 대상 정보를 별도 라인으로 출력하고 [y/n] 확인을 1회 요청합니다 (--force 지정 시 즉시 삭제).
 
 ⚙️  옵션 (Options):
   --agent <AGENT>           대상 AI Agent 지정 (antigravity | agy | codex | claude, 필수)
   --category <CAT[,CAT2]>   삭제할 대상 카테고리 이름 (필수, 콤마 구분 다중 입력 지원)
-  --name <NAME[,NAME2]>     삭제할 스킬/규칙의 이름 (선택, 단일 카테고리 지정 시 콤마 구분 다중 입력 지원)
+  --name <NAME[,NAME2]>     삭제할 스킬 이름 (skill 전용 선택, 단일 카테고리 지정 시 콤마 구분 다중 입력 지원)
   --home <DIR>              AI-Agent 커스터마이징 루트 경로 지정 (미지정 시 \$AI_AGENT_CUSTOMIZATION_HOME 사용)
   --force                   삭제 확인 프롬프트([y/n]) 없이 즉시 삭제 수행
   --help                    remove 서브커맨드 도움말 출력
@@ -132,31 +138,30 @@ EOF
     add)
       cat <<EOF
 
-🔗 사용법 (Usage - add):
+📋 사용법 (Usage - add):
   $FILENAME --agent <antigravity|agy|claude|codex> add skill --category <카테고리> (--name <참조경로> | --skill-dir <외부디렉토리>) [--home <경로>] [--force]
-  $FILENAME --agent <antigravity|agy|claude>       add rule  --category <카테고리> (--name <참조경로> | --rule-file <외부파일>) [--home <경로>] [--force]
-  $FILENAME --agent codex                         add rule  --category <카테고리> (--name <참조경로> | --rule-dir <외부디렉토리>) [--home <경로>] [--force]
+  $FILENAME --agent <antigravity|agy|claude|codex> add rule  --category <카테고리> (--name <원본카테고리_또는_경로> | --rule-file <외부파일> | --rule-dir <외부디렉토리>) [--home <경로>] [--force]
   $FILENAME add --help
 
 📝 설명 (Description):
-  지정된 AI Agent(--agent, 필수)의 특정 카테고리(--category)에
-  내부 스킬/규칙(--name) 또는 외부 스킬/규칙(--skill-dir, --rule-file, --rule-dir)을 심볼릭 링크로 추가(참조)합니다.
-  - '--agent' 옵션은 필수이며, 커맨드라인 최우선 위치에 지정합니다.
-  - 스킬의 경우: '--name'과 '--skill-dir'은 상호 배타적입니다.
-  - 규칙의 경우:
-    * Antigravity / Claude : '--name'과 '--rule-file' (마크다운 파일) 지원
-    * Codex                : '--name'과 '--rule-dir' (AGENTS.md 포함 디렉토리) 지원
-  - 대상 카테고리 디렉토리('skill-<카테고리>' 또는 'rule-<카테고리>')가 존재하지 않는 경우 자동으로 생성합니다.
+  지정된 AI Agent(--agent, 필수)의 독립 저장공간(--category)에
+  내부 또는 외부 스킬/규칙 자원을 원격 저장소 독립성 원칙에 따라 복사(cp, .git 제외)하여 추가합니다.
+  - 심볼릭 링크를 생성하지 않으므로 각 디렉토리를 원격 Git 저장소에 그대로 푸시해도 참조가 깨지지 않습니다.
+  - 대상 디렉토리가 이미 존재하는 경우 '--force' 옵션으로 교체(덮어쓰기)할 수 있으며,
+    기존 대상 디렉토리의 '.git' 메타데이터는 보존됩니다.
+  - 스킬의 경우: '--name'과 '--skill-dir'은 상호 배타적이며, 동일 에이전트 내 스킬 이름 중복을 차단합니다.
+  - 규칙의 경우: '--name', '--rule-file', '--rule-dir'은 상호 배타적이며,
+    복사 시 대상 에이전트의 공식 규칙 파일명(antigravity/codex: AGENTS.md, claude: CLAUDE.md)으로 정규화됩니다.
 
 ⚙️  옵션 (Options):
   --agent <AGENT>           대상 AI Agent 지정 (antigravity | agy | codex | claude, 필수)
-  --category <CATEGORY>     심볼릭 링크가 생성될 대상 카테고리 이름 (필수, 'skill-'/'rule-' 접두사 제외 입력)
-  --name <PATH_OR_REF>      내부 스킬 디렉토리 또는 규칙 파일/폴더 경로 ('{category}/{name}' 형식 지원)
+  --category <CATEGORY>     복사본이 저장될 대상 논리 카테고리 이름 (필수, 접두사 제외 입력)
+  --name <PATH_OR_REF>      내부 스킬('{category}/{name}' 또는 경로) / 내부 규칙('{category}' 또는 경로)
   --skill-dir <DIR>         외부 스킬 디렉토리 경로 (SKILL.md 필수, skill 대상 전용)
-  --rule-file <FILE>        외부 마크다운 규칙 파일 경로 (.md 필수, antigravity/claude rule 대상 전용)
-  --rule-dir <DIR>          외부 Codex 규칙 디렉토리 경로 (AGENTS.md 필수, codex rule 대상 전용)
+  --rule-file <FILE>        외부 마크다운 규칙 파일 경로 (.md 필수, rule 대상 전용)
+  --rule-dir <DIR>          외부 규칙 디렉토리 경로 (AGENTS.md 또는 CLAUDE.md 필수, rule 대상 전용)
   --home <DIR>              AI-Agent 커스터마이징 루트 경로 지정 (미지정 시 \$AI_AGENT_CUSTOMIZATION_HOME 사용)
-  --force                   동일 이름의 항목이 이미 존재할 때 기존 항목을 교체
+  --force                   동일 이름의 항목이 이미 존재할 때 기존 항목을 교체 (.git 보존)
   --help                    add 서브커맨드 도움말 출력
 
 EOF
@@ -165,25 +170,27 @@ EOF
       cat <<EOF
 
 ✏️  사용법 (Usage - edit):
-  $FILENAME edit skill --file <스킬명> --agent <antigravity|agy|codex|claude> [--home <경로>]
-  $FILENAME edit rule  --file <규칙명> --agent <antigravity|agy|codex|claude> [--home <경로>]
-  $FILENAME edit skill --category <카테고리> --name <이름> --agent <antigravity|agy|codex|claude> [--home <경로>]
-  $FILENAME edit rule  --category <카테고리> --name <이름> --agent <antigravity|agy|codex|claude> [--home <경로>]
+  $FILENAME --agent <antigravity|agy|codex|claude> edit skill --file <스킬명_또는_경로> [--home <경로>]
+  $FILENAME --agent <antigravity|agy|codex|claude> edit skill --category <카테고리> --name <이름> [--home <경로>]
+  $FILENAME --agent <antigravity|agy|codex|claude> edit rule  --category <카테고리> [--home <경로>]
+  $FILENAME --agent <antigravity|agy|codex|claude> edit rule  --file <카테고리_또는_경로> [--home <경로>]
   $FILENAME edit --help
 
 📝 설명 (Description):
-  지정된 AI Agent(--agent, 필수)에 존재하는 스킬(SKILL.md) 또는 규칙(<NAME>.md / AGENTS.md) 파일을
+  지정된 AI Agent(--agent, 필수)에 존재하는 스킬(SKILL.md) 또는 규칙(AGENTS.md / CLAUDE.md) 파일을
   'vim' 편집기로 열어 편집합니다.
-  - 하나의 에이전트 내에서 스킬 이름은 고유하므로, '--category' 없이 '--file <스킬명>'만으로 대상을 즉시 찾아 편집할 수 있습니다.
-  - '--category <카테고리> --name <이름>' 조합도 지원합니다.
-  - '--agent' 옵션은 필수이며, 명령어 앞뒤 어느 위치에서나 지정할 수 있습니다.
-  - 시스템에 'vim'이 설치되어 있지 않은 경우 패키지 매니저를 통해 자동으로 설치를 진행한 후 편집기를 실행합니다.
+  - skill: '--file <스킬명>'만으로 전체 <prefix>-skill-* 저장공간을 검색해 즉시 편집하거나,
+           '--category <카테고리> --name <이름>' 조합을 지정할 수 있습니다.
+  - rule : 1 저장공간 = 1 독립 규칙 구조이므로 '--category <카테고리>'만으로 편집합니다 ('--name' 미사용).
+           편의상 '--file <카테고리|파일경로>'도 지원합니다.
+  - 대상이 심볼릭 링크인 경우 실제 원본 파일 경로(Canonical Path)를 열어 링크가 깨지지 않도록 보호합니다.
+  - 시스템에 'vim'이 설치되어 있지 않은 경우 패키지 매니저를 통해 자동으로 설치를 진행한 후 실행합니다.
 
 ⚙️  옵션 (Options):
   --agent <AGENT>           대상 AI Agent 지정 (antigravity | agy | codex | claude, 필수)
-  --file <FILE|NAME>        편집할 스킬명 또는 규칙명 ('--category' 없이 직접 지정)
-  --category <CATEGORY>     편집할 스킬/규칙이 속한 논리 카테고리 이름 ('skill-'/'rule-' 접두사 제외 입력)
-  --name <NAME>             편집할 스킬/규칙의 이름 (규칙의 경우 .md 확장자 생략 가능)
+  --file <FILE|NAME>        skill: 스킬명/파일경로, rule: 카테고리명/파일경로 ('--category'와 상호 배타적)
+  --category <CATEGORY>     편집할 스킬/규칙의 논리 카테고리 이름 (접두사 제외 입력)
+  --name <NAME>             편집할 스킬 이름 (skill 전용, rule에서는 사용 불가)
   --home <DIR>              AI-Agent 커스터마이징 루트 경로 지정 (미지정 시 \$AI_AGENT_CUSTOMIZATION_HOME 사용)
   --help                    edit 서브커맨드 도움말 출력
 
@@ -193,24 +200,25 @@ EOF
       cat <<EOF
 
 📋 사용법 (Usage - list):
-  $FILENAME list [--agent <antigravity|agy|codex|claude>]
-  $FILENAME list <skill|rule> [--agent <antigravity|agy|codex|claude>]
-  $FILENAME list <skill|rule> --category <카테고리[,카테고리2,...]> [--agent <antigravity|agy|codex|claude>]
-  $FILENAME list <skill|rule> --category <카테고리> --name <이름[,이름2,...]> [--agent <antigravity|agy|codex|claude>]
+  $FILENAME list [--agent <antigravity|agy|codex|claude>] [--home <경로>]
+  $FILENAME list skill [--agent <antigravity|agy|codex|claude>] [--category <카테고리[,카테고리2,...]>] [--home <경로>]
+  $FILENAME list skill --category <카테고리> --name <이름[,이름2,...]> [--agent <antigravity|agy|codex|claude>] [--home <경로>]
+  $FILENAME list rule  [--agent <antigravity|agy|codex|claude>] [--category <카테고리[,카테고리2,...]>] [--home <경로>]
   $FILENAME --agent <antigravity|agy|codex|claude>
   $FILENAME list --help
 
 📝 설명 (Description):
-  관리 중인 스킬(Skill) 및 규칙(Rule)의 계층 구조를 tree 스타일(├──, └──)로 조회합니다.
-  - 'asr-cli list' ('--agent' 생략 시): 존재하는 모든 AI Agent(antigravity, claude, codex)의 skill/rule 정보를 출력합니다.
+  관리 중인 스킬(Skill) 및 규칙(Rule)의 독립 저장공간 계층 구조를 tree 스타일(├──, └──)로 조회합니다.
+  - 'asr-cli list' ('--agent' 생략 시): 존재하는 모든 AI Agent 접두사(agy-, claude-, codex-)의 skill/rule 정보를 출력합니다.
   - 'asr-cli list --agent <agent>' 또는 'asr-cli --agent <agent>': 지정된 특정 AI Agent의 skill/rule 정보를 출력합니다.
-  - '--category' 또는 '--name'에 콤마(,)로 구분하여 여러 항목을 한 번에 조회할 수 있습니다.
+  - '*-plugin-*', '.github' 등 비대상 디렉토리 및 '.git' 내부 메타데이터는 출력에서 자동 제외됩니다.
+  - '--category' 또는 '--name'(skill 전용)에 콤마(,)로 구분하여 여러 항목을 한 번에 조회할 수 있습니다.
     (단, '--category'에 여러 카테고리를 지정한 경우 '--name' 옵션은 함께 사용할 수 없습니다.)
 
 ⚙️  옵션 (Options):
-  --agent <AGENT>           특정 AI Agent만 필터링하여 조회 (antigravity | agy | codex | claude, 생략 시 전체 에이전트 조회)
+  --agent <AGENT>           특정 AI Agent만 필터링하여 조회 (antigravity | agy | codex | claude, 생략 시 전체)
   --category <CAT[,CAT2]>   특정 카테고리만 필터링하여 조회 (선택, 콤마 구분 다중 입력 지원)
-  --name <NAME[,NAME2]>     특정 스킬/규칙만 필터링하여 조회 (선택, 단일 카테고리 지정 시 콤마 구분 다중 입력 지원)
+  --name <NAME[,NAME2]>     특정 스킬만 필터링하여 조회 (skill 전용 선택, 단일 카테고리 지정 시 다중 입력 지원)
   --home <DIR>              AI-Agent 커스터마이징 루트 경로 지정 (미지정 시 \$AI_AGENT_CUSTOMIZATION_HOME 사용)
   --help                    list 서브커맨드 도움말 출력
 
@@ -220,8 +228,8 @@ EOF
       cat <<EOF
 
 🛠️  사용법 (Usage):
-  $FILENAME --agent <antigravity|agy|codex|claude> <command> [target] [options...]
-  $FILENAME list [target] [--agent <antigravity|agy|codex|claude>] [options...]
+  $FILENAME --agent <antigravity|agy|codex|claude> <command> [skill|rule] [options...]
+  $FILENAME list [skill|rule] [--agent <antigravity|agy|codex|claude>] [options...]
   $FILENAME --help
 
 📌 에이전트 옵션 (AI Agent Option - 모든 위치에서 지정 가능):
@@ -231,10 +239,10 @@ EOF
                             * list : 선택 (생략 시 존재하는 모든 에이전트 조회)
 
 📌 서브커맨드 (Subcommands):
-  create   skill|rule       새로운 스킬(SKILL.md) 또는 규칙(<NAME>.md / AGENTS.md) 생성
-  remove   skill|rule       특정 스킬/규칙 삭제 또는 카테고리 전체 삭제 (콤마 다중 지정 지원)
-  add      skill|rule       이미 존재하는 스킬/규칙을 대상 카테고리에 심볼릭 링크로 추가(참조)
-  edit     skill|rule       기존 스킬(SKILL.md) 또는 규칙(<NAME>.md / AGENTS.md) 파일을 vim으로 편집
+  create   skill|rule       새로운 스킬(SKILL.md) 또는 독립 규칙(AGENTS.md / CLAUDE.md) 생성
+  remove   skill|rule       특정 스킬 삭제 또는 독립 스킬/규칙 디렉토리 삭제 (콤마 다중 지정 지원)
+  add      skill|rule       기존 내부/외부 스킬 또는 규칙을 대상 독립 디렉토리로 복사 추가 (.git 제외)
+  edit     skill|rule       기존 스킬(SKILL.md) 또는 규칙(AGENTS.md / CLAUDE.md) 파일을 vim으로 편집
   list     [skill|rule]     등록된 스킬/규칙의 디렉토리 및 파일 트리 구조 조회 (콤마 다중 지정 지원)
 
 🌐 전역 옵션 및 환경 변수 (Global Options & Environment):
@@ -242,21 +250,27 @@ EOF
   --help                    전체 도움말 또는 서브커맨드별 도움말 출력
 
 📂 에이전트별 관리 경로 구조 (Directory Layout):
-  - antigravity (agy) : \${AI_AGENT_CUSTOMIZATION_HOME}/antigravity/{skills,rules}/...
-  - claude            : \${AI_AGENT_CUSTOMIZATION_HOME}/claude/{skills,rules}/...
-  - codex             : \${AI_AGENT_CUSTOMIZATION_HOME}/codex/{skills,rules}/...
+  - antigravity (agy)
+    * skill : \${AI_AGENT_CUSTOMIZATION_HOME}/agy-skill-<category>/.agents/skills/<name>/SKILL.md
+    * rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/agy-rule-<category>/AGENTS.md
+  - claude (Claude Code)
+    * skill : \${AI_AGENT_CUSTOMIZATION_HOME}/claude-skill-<category>/.agents/skills/<name>/SKILL.md
+    * rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/claude-rule-<category>/CLAUDE.md
+  - codex (OpenAI Codex)
+    * skill : \${AI_AGENT_CUSTOMIZATION_HOME}/codex-skill-<category>/.agents/skills/<name>/SKILL.md
+    * rule  : \${AI_AGENT_CUSTOMIZATION_HOME}/codex-rule-<category>/AGENTS.md
 
 💡 예시 (Examples):
-  $FILENAME create skill --category bash --name bash-scripts --agent agy
-  $FILENAME create rule  --category java --name javadoc-guide --agent claude
-  $FILENAME create rule  --category java --name spring-backend --agent codex
-  $FILENAME edit   skill --category bash --name bash-scripts --agent agy
-  $FILENAME edit   rule  --category java --name javadoc-guide --agent claude
-  $FILENAME add    skill --category devops --name bash/bash-scripts --agent antigravity
+  $FILENAME --agent agy    create skill --category bash --name bash-scripts
+  $FILENAME --agent claude create rule  --category java
+  $FILENAME --agent codex  create rule  --category java
+  $FILENAME --agent agy    edit   skill --file bash-scripts
+  $FILENAME --agent claude edit   rule  --category java
+  $FILENAME --agent agy    add    skill --category devops --name bash/bash-scripts
+  $FILENAME --agent claude add    rule  --category backend --rule-dir ~/shared/java-rules
   $FILENAME list
-  $FILENAME list   --agent claude
-  $FILENAME --agent claude
-  $FILENAME remove rule  --category java --name spring-backend --agent codex
+  $FILENAME list --agent claude
+  $FILENAME --agent codex remove rule --category java
 
 EOF
       ;;
@@ -281,10 +295,8 @@ die() {
 }
 
 ##
-# 입력된 '--agent' 값을 검증하고 정규화된 에이전트 디렉토리명(antigravity | claude | codex)을 반환합니다.
+# 입력된 '--agent' 값을 검증하고 정규화된 에이전트 식별자(antigravity | claude | codex)를 반환합니다.
 # 'agy'는 'antigravity'로 변환됩니다.
-# 'create', 'remove', 'add', 'edit' 서브커맨드에서는 '--agent' 옵션이 필수입니다.
-# 'list' 서브커맨드에서는 생략 시 빈 문자열을 반환하여 전체 에이전트 조회를 허용합니다.
 #
 # @param $1 {string} 입력된 에이전트 이름
 # @param $2 {string} 서브커맨드 이름 (선택, 에러 출력용)
@@ -321,43 +333,74 @@ normalize_agent_name() {
 }
 
 ##
-# 에이전트별 카테고리 내부 스킬 상대 경로를 반환합니다.
+# 정규화된 에이전트 식별자를 디렉토리 접두사(agy | claude | codex)로 변환합니다.
 #
 # @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
 #
-# @return 스킬 하위 경로 문자열 (.agents/skills | .claude/skills)
+# @return 디렉토리 접두사 (agy | claude | codex)
 ##
-get_skills_subpath() {
+get_agent_prefix() {
   local agent="$1"
   case "$agent" in
-    claude)
-      printf ".claude/skills\n"
+    antigravity|agy)
+      printf "agy\n"
       ;;
-    *)
-      printf ".agents/skills\n"
+    claude)
+      printf "claude\n"
+      ;;
+    codex)
+      printf "codex\n"
       ;;
   esac
 }
 
 ##
-# 에이전트별 카테고리 내부 규칙 상대 경로를 반환합니다.
-# (codex의 경우 카테고리 바로 아래에 <rule-name>/AGENTS.md가 위치하므로 빈 문자열 반환)
+# 에이전트별 스킬 디렉토리 상대 경로를 반환합니다. (3개 에이전트 모두 .agents/skills 통일)
 #
 # @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
 #
-# @return 규칙 하위 경로 문자열 (.agents/rules | .claude/rules | "")
+# @return 스킬 하위 경로 문자열 (.agents/skills)
 ##
-get_rules_subpath() {
+get_skills_subpath() {
+  printf ".agents/skills\n"
+}
+
+##
+# 에이전트별 공식 루트 규칙 파일명을 반환합니다.
+# - antigravity / codex : AGENTS.md
+# - claude              : CLAUDE.md
+#
+# @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
+#
+# @return 규칙 파일명 (AGENTS.md | CLAUDE.md)
+##
+get_rule_filename() {
+  local agent="$1"
+  case "$agent" in
+    claude)
+      printf "CLAUDE.md\n"
+      ;;
+    *)
+      printf "AGENTS.md\n"
+      ;;
+  esac
+}
+
+##
+# 에이전트별 규칙 디렉토리의 보조 리소스 디렉토리 목록을 반환합니다.
+#
+# @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
+#
+# @return 공백 구분 디렉토리명 목록
+##
+get_rule_ref_dirs() {
   local agent="$1"
   case "$agent" in
     antigravity)
-      printf ".agents/rules\n"
+      printf "scripts templates references\n"
       ;;
-    claude)
-      printf ".claude/rules\n"
-      ;;
-    codex)
-      printf "\n"
+    *)
+      printf "references scripts assets\n"
       ;;
   esac
 }
@@ -417,18 +460,26 @@ validate_identifier() {
 }
 
 ##
-# 카테고리 이름에서 'skill-' 또는 'rule-' 접두사가 포함되어 있으면 제거하여 논리 카테고리명으로 정규화합니다.
+# 카테고리 이름에서 에이전트/종류 접두사(<prefix>-skill-, <prefix>-rule-, skill-, rule-)가
+# 포함되어 있으면 제거하여 논리 카테고리명으로 정규화합니다.
 #
-# @param $1 {string} 대상 종류 (skill | rule)
-# @param $2 {string} 입력된 카테고리 문자열
+# @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
+# @param $2 {string} 대상 종류 (skill | rule)
+# @param $3 {string} 입력된 카테고리 문자열
 #
 # @return 접두사가 제거된 논리 카테고리명 출력
 ##
 normalize_category_name() {
-  local kind="$1"
-  local raw_cat="$2"
+  local agent="$1"
+  local kind="$2"
+  local raw_cat="$3"
 
-  if [[ "$kind" == "skill" && "$raw_cat" == skill-* ]]; then
+  local prefix
+  prefix="$(get_agent_prefix "$agent")"
+
+  if [[ "$raw_cat" == "${prefix}-${kind}-"* ]]; then
+    printf "%s\n" "${raw_cat#${prefix}-${kind}-}"
+  elif [[ "$kind" == "skill" && "$raw_cat" == skill-* ]]; then
     printf "%s\n" "${raw_cat#skill-}"
   elif [[ "$kind" == "rule" && "$raw_cat" == rule-* ]]; then
     printf "%s\n" "${raw_cat#rule-}"
@@ -438,78 +489,44 @@ normalize_category_name() {
 }
 
 ##
-# 논리 카테고리명을 실제 디스크에 생성될 디렉토리명('skill-<category>' 또는 'rule-<category>')으로 변환합니다.
+# 논리 카테고리명을 실제 디스크 디렉토리명('<prefix>-<kind>-<category>')으로 변환합니다.
 #
-# @param $1 {string} 대상 종류 (skill | rule)
-# @param $2 {string} 논리 카테고리명
+# @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
+# @param $2 {string} 대상 종류 (skill | rule)
+# @param $3 {string} 논리 카테고리명
 #
-# @return 실제 카테고리 디렉토리명 출력
+# @return 실제 디렉토리명 출력 (예: agy-skill-bash, claude-rule-java)
 ##
 to_physical_category_dir_name() {
-  local kind="$1"
-  local logical_cat
-  logical_cat="$(normalize_category_name "$kind" "$2")"
-
-  if [[ "$kind" == "skill" ]]; then
-    printf "skill-%s\n" "$logical_cat"
-  else
-    printf "rule-%s\n" "$logical_cat"
-  fi
-}
-
-##
-# 이미 존재하는 카테고리 디렉토리를 탐색하여 실제 디렉토리명을 반환합니다.
-# 'skill-'/'rule-' 접두사가 있는 디렉토리와 접두사가 없는 기존 디렉토리를 모두 지원합니다.
-#
-# @param $1 {string} 에이전트 루트 경로 (agent_home)
-# @param $2 {string} 대상 종류 (skill | rule)
-# @param $3 {string} 입력된 카테고리명
-#
-# @return 실제 카테고리 디렉토리명 (basename) 출력
-##
-resolve_existing_category_dir_name() {
-  local agent_home="$1"
+  local agent="$1"
   local kind="$2"
-  local raw_cat="$3"
-
-  local base_root="${agent_home}/skills"
-  [[ "$kind" == "rule" ]] && base_root="${agent_home}/rules"
-
-  if [[ -d "${base_root}/${raw_cat}" || -L "${base_root}/${raw_cat}" ]]; then
-    printf "%s\n" "$raw_cat"
-    return 0
-  fi
-
   local logical_cat
-  logical_cat="$(normalize_category_name "$kind" "$raw_cat")"
-  local prefixed_cat
-  prefixed_cat="$(to_physical_category_dir_name "$kind" "$logical_cat")"
+  logical_cat="$(normalize_category_name "$agent" "$kind" "$3")"
 
-  if [[ -d "${base_root}/${prefixed_cat}" || -L "${base_root}/${prefixed_cat}" ]]; then
-    printf "%s\n" "$prefixed_cat"
-  elif [[ -d "${base_root}/${logical_cat}" || -L "${base_root}/${logical_cat}" ]]; then
-    printf "%s\n" "$logical_cat"
-  else
-    printf "%s\n" "$prefixed_cat"
-  fi
+  local prefix
+  prefix="$(get_agent_prefix "$agent")"
+  printf "%s-%s-%s\n" "$prefix" "$kind" "$logical_cat"
 }
 
 ##
-# 규칙(rule) 이름에서 .md 또는 .MD 확장자가 포함되어 있으면 제거하여 정규화합니다.
+# 논리 카테고리명에 대응하는 물리 카테고리 디렉토리 전체 경로를 반환합니다.
 #
-# @param $1 {string} 원본 이름 문자열
+# @param $1 {string} 최상위 루트 경로 (asr_home)
+# @param $2 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
+# @param $3 {string} 대상 종류 (skill | rule)
+# @param $4 {string} 논리 카테고리명
 #
-# @return 확장자가 제거된 이름 출력
+# @return 전체 디렉토리 경로 (${asr_home}/${prefix}-${kind}-${category})
 ##
-normalize_rule_name() {
-  local raw_name="$1"
-  if [[ "$raw_name" == *.md ]]; then
-    printf "%s\n" "${raw_name%.md}"
-  elif [[ "$raw_name" == *.MD ]]; then
-    printf "%s\n" "${raw_name%.MD}"
-  else
-    printf "%s\n" "$raw_name"
-  fi
+get_category_dir_path() {
+  local asr_home="$1"
+  local agent="$2"
+  local kind="$3"
+  local category="$4"
+
+  local phys_cat
+  phys_cat="$(to_physical_category_dir_name "$agent" "$kind" "$category")"
+  printf "%s/%s\n" "$asr_home" "$phys_cat"
 }
 
 ##
@@ -518,7 +535,8 @@ normalize_rule_name() {
 # @param $1 {string} 콤마로 구분된 입력 문자열
 # @param $2 {string} 옵션 라벨 (category | name)
 # @param $3 {string} 서브커맨드 이름
-# @param $4 {string} 정규화 모드 ('rule-name' | 'skill-cat' | 'rule-cat' | '')
+# @param $4 {string} 정규화 모드 ('skill-cat' | 'rule-cat' | '')
+# @param $5 {string} 에이전트 이름 (카테고리 정규화 시 사용, 선택)
 #
 # @return 줄바꿈으로 구분된 고유 항목 목록
 ##
@@ -527,6 +545,7 @@ split_csv_unique() {
   local label="$2"
   local subcmd="$3"
   local norm_mode="${4:-}"
+  local agent="${5:-antigravity}"
 
   if [[ -z "$raw" ]]; then
     die "'--${label}' 값이 비어 있습니다." "$LINENO" "$subcmd"
@@ -544,14 +563,11 @@ split_csv_unique() {
   for part in "${parts[@]}"; do
     item="$part"
     case "$norm_mode" in
-      rule-name)
-        item="$(normalize_rule_name "$item")"
-        ;;
       skill-cat)
-        item="$(normalize_category_name "skill" "$item")"
+        item="$(normalize_category_name "$agent" "skill" "$item")"
         ;;
       rule-cat)
-        item="$(normalize_category_name "rule" "$item")"
+        item="$(normalize_category_name "$agent" "rule" "$item")"
         ;;
     esac
     validate_identifier "$item" "$label" "$subcmd"
@@ -602,29 +618,6 @@ resolve_asr_home() {
 }
 
 ##
-# AI_AGENT_CUSTOMIZATION_HOME 루트 디렉토리와 에이전트 이름을 결합하여
-# 에이전트 전용 루트 경로(${AI_AGENT_CUSTOMIZATION_HOME}/${agent})를 반환합니다.
-#
-# @param $1 {string} CLI '--home' 옵션으로 전달된 경로 (빈 문자열 가능)
-# @param $2 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
-# @param $3 {string} 현재 서브커맨드 이름
-#
-# @return 에이전트 전용 루트 디렉토리 경로 출력
-##
-resolve_agent_home() {
-  local cli_home="${1:-}"
-  local agent="${2:-}"
-  local subcmd="${3:-}"
-
-  [[ -n "$agent" ]] || die "필수 옵션 '--agent'가 누락되었습니다. (antigravity | agy | claude | codex)" "$LINENO" "$subcmd"
-
-  local base_home
-  base_home="$(resolve_asr_home "$cli_home" "$subcmd")"
-
-  printf "%s/%s\n" "$base_home" "$agent"
-}
-
-##
 # 사용자에게 [y/n] 확인 프롬프트를 출력하고 응답을 검증합니다.
 # 'y' 또는 'Y'만 진행(0 반환)하며, 'n', 'N' 또는 엔터(빈 값) 입력 시 1을 반환합니다.
 #
@@ -643,35 +636,142 @@ confirm_yes_no() {
 }
 
 ##
-# 해당 에이전트의 전체 스킬 카테고리(skills/*/<skills_subpath>/*)를 탐색하여
+# 해당 디렉토리가 독립 Git 저장소 또는 프로젝트 메타 파일을 포함하는지 판별합니다.
+# (remove skill 시 마지막 스킬 삭제 후 저장소 디렉토리가 자동 삭제되지 않도록 보호)
+#
+# @param $1 {string} 검사할 카테고리 디렉토리 경로
+#
+# @return 0 (보호 대상), 1 (일반 디렉토리)
+##
+is_protected_repo_dir() {
+  local dir_path="$1"
+  [[ -d "$dir_path" ]] || return 1
+
+  local -a markers=(".git" ".github" "README.md" "LICENSE" "plugin.json" ".claude-plugin" ".codex-plugin" ".gitignore" ".gitattributes")
+  local marker
+  for marker in "${markers[@]}"; do
+    if [[ -e "${dir_path}/${marker}" || -L "${dir_path}/${marker}" ]]; then
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+##
+# 디렉토리 내의 '.git' 및 대상 에이전트 메타 파일은 제외하고 원본을 대상 경로로 독립 복사합니다.
+# 내부 심볼릭 링크는 실제 파일 내용으로 역참조(dereference)하여 원격 저장소 푸시 시 참조 깨짐을 방지합니다.
+#
+# @param $1 {string} 원본 디렉토리 경로
+# @param $2 {string} 대상 디렉토리 경로
+# @param $3 {string} 서브커맨드 이름 (오류 보고용)
+#
+# @return 0 (성공 시), 실패 시 오류 출력 후 종료(die)
+##
+copy_dir_independent() {
+  local src_dir="$1"
+  local dest_dir="$2"
+  local subcmd="${3:-add}"
+
+  [[ -d "$src_dir" ]] || die "복사할 원본 디렉토리가 존재하지 않습니다: ${src_dir}" "$LINENO" "$subcmd"
+
+  # 깨진 심볼릭 링크 사전 점검 (.git 제외)
+  local broken_link
+  broken_link="$(find "$src_dir" -name '.git' -prune -o -type l ! -exec test -e {} \; -print -quit 2>/dev/null || true)"
+  if [[ -n "$broken_link" ]]; then
+    die "원본 디렉토리에 대상이 없는 깨진 심볼릭 링크가 포함되어 있습니다: ${broken_link}" "$LINENO" "$subcmd"
+  fi
+
+  mkdir -p "$dest_dir"
+
+  if ! tar -C "$src_dir" --exclude='./.git' --exclude='.git' -chf - . | tar -C "$dest_dir" -xf -; then
+    die "디렉토리 독립 복사에 실패했습니다: ${src_dir} -> ${dest_dir}" "$LINENO" "$subcmd"
+  fi
+
+  return 0
+}
+
+##
+# 기존 대상 디렉토리 내부의 내용을 '.git' 디렉토리를 보존한 채 비웁니다.
+# ('add rule --force' 시 독립 저장소 이력을 유지하며 내용만 교체할 때 사용)
+#
+# @param $1 {string} 정리할 대상 디렉토리 경로
+#
+# @return 0
+##
+clear_dir_keep_git() {
+  local dir_path="$1"
+  [[ -d "$dir_path" ]] || return 0
+
+  local entry bname
+  for entry in "${dir_path}"/* "${dir_path}"/.[!.]* "${dir_path}"/..?*; do
+    [[ -e "$entry" || -L "$entry" ]] || continue
+    bname="$(basename "$entry")"
+    [[ "$bname" != "." && "$bname" != ".." && "$bname" != ".git" ]] || continue
+    if [[ -L "$entry" || ! -d "$entry" ]]; then
+      rm -f "$entry"
+    else
+      rm -rf "$entry"
+    fi
+  done
+}
+
+##
+# SKILL.md 파일의 YAML Frontmatter에서 'name:' 속성값을 추출합니다.
+#
+# @param $1 {string} SKILL.md 파일 경로
+#
+# @return 추출된 name 문자열 (없으면 빈 출력)
+##
+extract_skill_frontmatter_name() {
+  local skill_md="$1"
+  [[ -f "$skill_md" ]] || return 0
+
+  awk '
+    NR == 1 && $0 == "---" { in_fm = 1; next }
+    in_fm && $0 == "---" { exit }
+    in_fm && $0 ~ /^[[:space:]]*name:[[:space:]]*/ {
+      sub(/^[[:space:]]*name:[[:space:]]*/, "", $0)
+      sub(/[[:space:]]*$/, "", $0)
+      gsub(/^["'\'']|["'\'']$/, "", $0)
+      print $0
+      exit
+    }
+  ' "$skill_md" 2>/dev/null || true
+}
+
+##
+# 해당 에이전트의 전체 스킬 저장공간(${asr_home}/<prefix>-skill-*/.agents/skills/*)을 탐색하여
 # 동일한 스킬 이름(디렉토리명 또는 SKILL.md frontmatter의 name 속성)이 이미 사용 중인지 검증합니다.
 #
-# @param $1 {string} 에이전트 루트 경로 (agent_home)
+# @param $1 {string} 최상위 루트 경로 (asr_home)
 # @param $2 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
 # @param $3 {string} 검증할 스킬 이름 (target_name)
-# @param $4 {string} 생성하려는 논리 카테고리 이름 (target_category)
+# @param $4 {string} 대상 논리 카테고리 이름 (target_category)
 # @param $5 {string} 강제 덮어쓰기 여부 (force: true | false)
+# @param $6 {string} 호출 서브커맨드 이름 (create | add)
 #
 # @return 중복이 없으면 0, 이미 사용 중이면 에러 메시지 출력 후 종료(die)
 ##
 validate_skill_name_unique() {
-  local agent_home="$1"
+  local asr_home="$1"
   local agent="$2"
   local target_name="$3"
   local target_category="$4"
   local force="${5:-false}"
+  local subcmd="${6:-create}"
 
-  local skills_root="${agent_home}/skills"
-  [[ -d "$skills_root" ]] || return 0
+  [[ -d "$asr_home" ]] || return 0
 
-  local skills_subpath
+  local prefix skills_subpath
+  prefix="$(get_agent_prefix "$agent")"
   skills_subpath="$(get_skills_subpath "$agent")"
 
   local cat_dir existing_cat_dir existing_logical_cat entry existing_dir_name skill_md fm_name
-  for cat_dir in "${skills_root}"/*; do
+  for cat_dir in "${asr_home}/${prefix}-skill-"*; do
     [[ -d "$cat_dir" ]] || continue
     existing_cat_dir="$(basename "$cat_dir")"
-    existing_logical_cat="$(normalize_category_name "skill" "$existing_cat_dir")"
+    existing_logical_cat="$(normalize_category_name "$agent" "skill" "$existing_cat_dir")"
     [[ -d "${cat_dir}/${skills_subpath}" ]] || continue
 
     for entry in "${cat_dir}/${skills_subpath}"/*; do
@@ -683,7 +783,7 @@ validate_skill_name_unique() {
         if [[ "$existing_logical_cat" == "$target_category" && "$force" == "true" ]]; then
           continue
         fi
-        die "[${agent}] 스킬 이름 '${target_name}'은(는) 이미 사용 중입니다. (카테고리: ${existing_logical_cat}, 경로: ${entry})" "$LINENO" "create"
+        die "[${agent}] 스킬 이름 '${target_name}'은(는) 이미 사용 중입니다. (카테고리: ${existing_logical_cat}, 경로: ${entry})" "$LINENO" "$subcmd"
       fi
 
       # 2) SKILL.md 파일 내 YAML Frontmatter의 'name:' 필드값이 동일한 경우
@@ -695,23 +795,12 @@ validate_skill_name_unique() {
       fi
 
       if [[ -n "$skill_md" ]]; then
-        fm_name="$(awk '
-          NR == 1 && $0 == "---" { in_fm = 1; next }
-          in_fm && $0 == "---" { exit }
-          in_fm && $0 ~ /^[[:space:]]*name:[[:space:]]*/ {
-            sub(/^[[:space:]]*name:[[:space:]]*/, "", $0)
-            sub(/[[:space:]]*$/, "", $0)
-            gsub(/^["'\'']|["'\'']$/, "", $0)
-            print $0
-            exit
-          }
-        ' "$skill_md" 2>/dev/null || true)"
-
+        fm_name="$(extract_skill_frontmatter_name "$skill_md")"
         if [[ -n "$fm_name" && "$fm_name" == "$target_name" ]]; then
           if [[ "$existing_logical_cat" == "$target_category" && "$force" == "true" ]]; then
             continue
           fi
-          die "[${agent}] 스킬 이름 '${target_name}'은(는) 이미 사용 중입니다. (카테고리: ${existing_logical_cat}, SKILL.md 내 name 속성 일치: ${skill_md})" "$LINENO" "create"
+          die "[${agent}] 스킬 이름 '${target_name}'은(는) 이미 사용 중입니다. (카테고리: ${existing_logical_cat}, SKILL.md 내 name 속성 일치: ${skill_md})" "$LINENO" "$subcmd"
         fi
       fi
     done
@@ -722,7 +811,7 @@ validate_skill_name_unique() {
 # 에이전트별 Skill 템플릿 및 참조 디렉토리를 생성합니다.
 #
 # @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
-# @param $2 {string} 에이전트 루트 경로 (agent_home)
+# @param $2 {string} 최상위 루트 경로 (asr_home)
 # @param $3 {string} 논리 카테고리명 (category)
 # @param $4 {string} 물리 카테고리 디렉토리명 (phys_cat)
 # @param $5 {string} 스킬 이름 (name)
@@ -731,14 +820,15 @@ validate_skill_name_unique() {
 ##
 create_skill_for_agent() {
   local agent="$1"
-  local agent_home="$2"
+  local asr_home="$2"
   local category="$3"
   local phys_cat="$4"
   local name="$5"
 
   local skills_subpath
   skills_subpath="$(get_skills_subpath "$agent")"
-  local skill_dir="${agent_home}/skills/${phys_cat}/${skills_subpath}/${name}"
+  local cat_dir="${asr_home}/${phys_cat}"
+  local skill_dir="${cat_dir}/${skills_subpath}/${name}"
   local skill_file="${skill_dir}/SKILL.md"
 
   if [[ -L "$skill_dir" ]]; then
@@ -808,6 +898,7 @@ EOF
       echo "✅ [CREATE:SKILL] (${agent}) 스킬 및 보조 리소스 디렉토리가 생성되었습니다."
       echo "   - 에이전트     : ${agent}"
       echo "   - 카테고리     : ${category} (${phys_cat})"
+      echo "   - 저장공간     : ${cat_dir}"
       echo "   - 스킬 이름    : ${name}"
       echo "   - 스킬 폴더    : ${skill_dir}"
       echo "   - 스킬 파일    : ${skill_file}"
@@ -855,7 +946,7 @@ description: >-
 
 ## 2. 사전 조건 (Preconditions)
 <!-- 필수 파일, 버전, 실행 권한, 사전 백업 등 -->
-- 적용되는 \`CLAUDE.md\` 및 프로젝트 규칙(\`.claude/rules/\`)을 먼저 확인하십시오.
+- 적용되는 \`CLAUDE.md\` 및 프로젝트 규칙을 먼저 확인하십시오.
 - 작업에 필요한 파일 접근 권한 및 사전 백업 상태를 점검하십시오.
 
 ## 3. 입력 규격 (Inputs)
@@ -887,6 +978,7 @@ EOF
       echo "✅ [CREATE:SKILL] (${agent}) 스킬 및 보조 리소스 디렉토리가 생성되었습니다."
       echo "   - 에이전트     : ${agent}"
       echo "   - 카테고리     : ${category} (${phys_cat})"
+      echo "   - 저장공간     : ${cat_dir}"
       echo "   - 스킬 이름    : ${name}"
       echo "   - 스킬 폴더    : ${skill_dir}"
       echo "   - 스킬 파일    : ${skill_file}"
@@ -958,6 +1050,7 @@ EOF
       echo "✅ [CREATE:SKILL] (${agent}) 스킬 및 보조 리소스 디렉토리가 생성되었습니다."
       echo "   - 에이전트     : ${agent}"
       echo "   - 카테고리     : ${category} (${phys_cat})"
+      echo "   - 저장공간     : ${cat_dir}"
       echo "   - 스킬 이름    : ${name}"
       echo "   - 스킬 폴더    : ${skill_dir}"
       echo "   - 스킬 파일    : ${skill_file}"
@@ -968,65 +1061,57 @@ EOF
 }
 
 ##
-# 에이전트별 Rule 템플릿 및 참조 디렉토리를 생성합니다.
+# 에이전트별 독립 Rule 파일(AGENTS.md / CLAUDE.md) 및 참조 디렉토리를 생성합니다.
+# 3개 에이전트 모두 루트 규칙 파일 규격에 따라 YAML Frontmatter 없는 순수 Markdown 문서로 생성합니다.
 #
 # @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
-# @param $2 {string} 에이전트 루트 경로 (agent_home)
+# @param $2 {string} 최상위 루트 경로 (asr_home)
 # @param $3 {string} 논리 카테고리명 (category)
 # @param $4 {string} 물리 카테고리 디렉토리명 (phys_cat)
-# @param $5 {string} 정규화된 규칙 이름 (rule_name)
-# @param $6 {string} 덮어쓰기 여부 (force: true | false)
+# @param $5 {string} 덮어쓰기 여부 (force: true | false)
 #
 # @return 0
 ##
 create_rule_for_agent() {
   local agent="$1"
-  local agent_home="$2"
+  local asr_home="$2"
   local category="$3"
   local phys_cat="$4"
-  local rule_name="$5"
-  local force="$6"
+  local force="$5"
+
+  local rule_dir="${asr_home}/${phys_cat}"
+  local rule_filename
+  rule_filename="$(get_rule_filename "$agent")"
+  local rule_file="${rule_dir}/${rule_filename}"
+
+  if [[ -e "$rule_file" || -L "$rule_file" ]]; then
+    if [[ "$force" != "true" ]]; then
+      die "이미 존재하는 규칙 파일입니다: ${rule_file} (덮어쓰려면 '--force' 옵션을 사용하세요)" "$LINENO" "create"
+    fi
+    rm -f "$rule_file"
+  fi
+
+  local ref_dirs_str
+  ref_dirs_str="$(get_rule_ref_dirs "$agent")"
+  local -a ref_dirs=()
+  read -r -a ref_dirs <<< "$ref_dirs_str"
+  local ref_dir
+  for ref_dir in "${ref_dirs[@]}"; do
+    mkdir -p "${rule_dir}/${ref_dir}"
+  done
 
   case "$agent" in
     antigravity)
-      local rules_dir="${agent_home}/rules/${phys_cat}/.agents/rules"
-      local rule_file="${rules_dir}/${rule_name}.md"
-      local rule_ref_dir="${rules_dir}/${rule_name}"
-
-      if [[ -e "$rule_file" || -L "$rule_file" ]]; then
-        if [[ "$force" != "true" ]]; then
-          die "이미 존재하는 규칙 파일입니다: ${rule_file} (덮어쓰려면 '--force' 옵션을 사용하세요)" "$LINENO" "create"
-        fi
-        rm -f "$rule_file"
-      fi
-      if [[ -L "$rule_ref_dir" ]]; then
-        rm -f "$rule_ref_dir"
-      fi
-
-      mkdir -p "${rule_ref_dir}/scripts" "${rule_ref_dir}/templates" "${rule_ref_dir}/references"
       cat <<EOF > "$rule_file"
----
-# [권장] 규칙이 에이전트 컨텍스트에 주입되는 방식 제어 (always_on | glob | model_decision)
-# - always_on      : 세션 내내 상시 주입 (가장 안정적, 기본 권장)
-# - glob           : 아래 globs에 정의된 대상 파일을 작업할 때만 주입
-# - model_decision : 모델이 대화 문맥에 따라 로딩 여부 판단
-# (주의: Antigravity Rule 파서는 엄격한 스키마를 적용하므로 name, description, always_apply, priority, tags 등 허용되지 않은 속성을 추가하면 파일 로딩이 차단됩니다.)
-trigger: always_on
-
-# [선택] 특정 파일 경로/확장자 작업 시에만 규칙을 주입하려면 위 trigger를 'glob'으로 변경하고 아래 주석을 해제하여 작성하십시오.
-# globs:
-#   - "**/*.java"
----
-
-# ${rule_name}
+# ${category} Rules
 
 ## 1. 개요 및 목적 (Context & Purpose)
-<!-- Rule 본문의 첫 머리글(H1)과 본 개요 섹션을 통해 모델이 규칙의 목적과 적용 대상을 직접 파악합니다. (1~2문장으로 간결하게 설명하십시오.) -->
-\`${rule_name}\` 규칙(카테고리: \`${category}\`)의 목적과 적용 범위를 정의합니다.
+<!-- Antigravity 루트 규칙 파일(AGENTS.md)은 YAML Frontmatter 없는 순수 Markdown 문서입니다. -->
+\`${category}\` 영역에 적용되는 Antigravity 작업 규칙의 목적과 적용 범위를 정의합니다.
 
 ## 2. 핵심 준수 사항 (Core Constraints / Guidelines)
 <!-- 지켜야 할 사항(Do)과 하지 말아야 할 사항(Don't)을 단정형/명령형 문장으로 명문화하십시오. -->
-<!-- 보조 리소스 연동: ./${rule_name}/scripts/, ./${rule_name}/templates/, ./${rule_name}/references/ -->
+<!-- 보조 리소스 연동: ./scripts/, ./templates/, ./references/ -->
 - **필수 적용**: \`...\`를 반드시 준수하십시오.
 - **금지 사항**: \`...\`를 하지 마십시오.
 
@@ -1046,51 +1131,25 @@ trigger: always_on
 <!-- 규칙을 엄격히 적용하지 않아도 되는 예외 조건이나 레거시 코드 처리 방식을 명시하십시오. -->
 - 특정 예외 상황에 해당하는 경우 본 규칙 적용 대상에서 제외합니다.
 EOF
-      echo "✅ [CREATE:RULE] (${agent}) 규칙 파일 및 전용 참조 디렉토리가 생성되었습니다."
+      echo "✅ [CREATE:RULE] (${agent}) 독립 규칙 파일(AGENTS.md) 및 참조 디렉토리가 생성되었습니다."
       echo "   - 에이전트     : ${agent}"
       echo "   - 카테고리     : ${category} (${phys_cat})"
-      echo "   - 규칙 이름    : ${rule_name}"
+      echo "   - 저장공간     : ${rule_dir}"
       echo "   - 규칙 파일    : ${rule_file}"
-      echo "   - 참조 디렉토리: ${rule_ref_dir}/{scripts,templates,references}"
+      echo "   - 참조 디렉토리: ${rule_dir}/{scripts,templates,references}"
       ;;
 
     claude)
-      local rules_dir="${agent_home}/rules/${phys_cat}/.claude/rules"
-      local rule_file="${rules_dir}/${rule_name}.md"
-      local rule_ref_dir="${rules_dir}/${rule_name}"
-
-      if [[ -e "$rule_file" || -L "$rule_file" ]]; then
-        if [[ "$force" != "true" ]]; then
-          die "이미 존재하는 규칙 파일입니다: ${rule_file} (덮어쓰려면 '--force' 옵션을 사용하세요)" "$LINENO" "create"
-        fi
-        rm -f "$rule_file"
-      fi
-      if [[ -L "$rule_ref_dir" ]]; then
-        rm -f "$rule_ref_dir"
-      fi
-
-      mkdir -p "${rule_ref_dir}/references" "${rule_ref_dir}/scripts" "${rule_ref_dir}/assets"
       cat <<EOF > "$rule_file"
----
-# [선택] 이 규칙이 적용되는 대상 파일 경로(Glob) 패턴 목록 (Claude Code 전용 frontmatter)
-# - 주석 상태로 두면 경로 제한 없는 주제별 상시 참고 규칙으로 동작합니다.
-# - 특정 모듈·언어·경로 작업 시에만 조건부로 적용하려면 아래 'paths:' 주석을 해제하고 패턴을 지정하십시오.
-# (주의: Claude Code의 .claude/rules/*.md에서는 Antigravity/Codex 전용 속성인 'trigger:' 등을 사용하지 마십시오.)
-# paths:
-#   - "backend/**/*.java"
-#   - "frontend/src/**/*.{js,jsx,ts,tsx}"
----
-
-# ${rule_name}
+# ${category} Rules
 
 ## 1. 적용 범위 및 목적 (Scope & Purpose)
-<!-- 이 규칙이 소유하는 단일 책임 영역과 적용 대상을 명확히 기술하십시오. -->
-\`${rule_name}\` 규칙(카테고리: \`${category}\`)의 적용 대상과 핵심 불변 조건을 정의합니다.
+<!-- Claude Code 루트 규칙 파일(CLAUDE.md)은 YAML Frontmatter 없는 순수 Markdown 문서입니다. -->
+\`${category}\` 영역에 적용되는 Claude Code 작업 규칙의 적용 대상과 핵심 불변 조건을 정의합니다.
 
 ## 2. 핵심 불변 조건 및 준수 사항 (Core Rules & Invariants)
 <!-- 관찰 및 검사가 가능한 문장으로 불변 조건, 이유, 안전한 대안을 기술하십시오. -->
-<!-- 보조 리소스 연동: ./${rule_name}/references/, ./${rule_name}/scripts/, ./${rule_name}/assets/ -->
-<!-- (참고: CLAUDE.md 본문에서는 '@path/to/file' 형태의 참조 지침 가져오기를 지원합니다.) -->
+<!-- 보조 리소스 연동: ./references/, ./scripts/, ./assets/ -->
 - **필수 준수**: \`...\`를 반드시 수행하고 검증하십시오.
 - **금지 조건**: \`...\`를 하지 마십시오. 대신 \`...\` 방식을 사용하십시오.
 
@@ -1102,42 +1161,21 @@ EOF
 <!-- 규칙 예외를 허용할 조건과 사전 승인이 필요한 작업 경계를 분명히 명시하십시오. -->
 - 파괴적 변경, 스키마 변경, 운영 배포 관련 작업은 반드시 사용자 사전 승인과 롤백 계획을 확인한 후 수행하십시오.
 EOF
-      echo "✅ [CREATE:RULE] (${agent}) 규칙 파일 및 전용 참조 디렉토리가 생성되었습니다."
+      echo "✅ [CREATE:RULE] (${agent}) 독립 규칙 파일(CLAUDE.md) 및 참조 디렉토리가 생성되었습니다."
       echo "   - 에이전트     : ${agent}"
       echo "   - 카테고리     : ${category} (${phys_cat})"
-      echo "   - 규칙 이름    : ${rule_name}"
+      echo "   - 저장공간     : ${rule_dir}"
       echo "   - 규칙 파일    : ${rule_file}"
-      echo "   - 참조 디렉토리: ${rule_ref_dir}/{references,scripts,assets}"
+      echo "   - 참조 디렉토리: ${rule_dir}/{references,scripts,assets}"
       ;;
 
     codex)
-      local rules_dir="${agent_home}/rules/${phys_cat}"
-      local rule_dir="${rules_dir}/${rule_name}"
-      local rule_file="${rule_dir}/AGENTS.md"
-
-      if [[ -e "$rule_dir" || -L "$rule_dir" ]]; then
-        if [[ "$force" != "true" ]]; then
-          die "이미 존재하는 규칙 디렉토리입니다: ${rule_dir} (덮어쓰려면 '--force' 옵션을 사용하세요)" "$LINENO" "create"
-        fi
-        if [[ -L "$rule_dir" ]]; then
-          rm -f "$rule_dir"
-        fi
-      fi
-
-      mkdir -p "${rule_dir}/references" "${rule_dir}/scripts" "${rule_dir}/assets"
       cat <<EOF > "$rule_file"
-<!--
-  [Codex Rule 안내 - AGENTS.md]
-  - OpenAI Codex의 표준 프로젝트/경로별 규칙 진입점은 'AGENTS.md'(또는 'AGENTS.override.md')입니다.
-  - AGENTS.md는 일반 Markdown 문서이며 YAML frontmatter(trigger:, paths: 등)를 사용하지 않습니다.
-  - 보조 리소스 디렉토리: ./references/, ./scripts/, ./assets/
--->
-
-# ${rule_name} Instructions
+# ${category} Instructions
 
 ## 1. 개요 및 정본 위치 (Repository Identity & Source of Truth)
-<!-- 서비스/모듈 개요, 주요 컴포넌트, 설정·스키마·요구사항의 정본(Source of Truth) 위치를 명시하십시오. -->
-- 본 문서는 \`${rule_name}\` (카테고리: \`${category}\`) 영역에 적용되는 작업 지침입니다.
+<!-- OpenAI Codex 루트 규칙 파일(AGENTS.md)은 YAML Frontmatter 없는 순수 Markdown 문서입니다. -->
+- 본 문서는 \`${category}\` 영역에 적용되는 작업 지침입니다.
 - 프레임워크 버전이나 빌드 구성은 추측하지 말고 실제 빌드/설정 파일을 먼저 확인하십시오.
 
 ## 2. 아키텍처 및 코딩 불변 조건 (Architecture & Coding Conventions)
@@ -1160,11 +1198,10 @@ EOF
 - 변경된 모듈에 대해 관련 테스트를 실행하고, 실행 증거 없이 테스트가 통과했다고 보고하지 마십시오.
 - 작업 완료 시 변경된 파일 목록, 실행한 검증 결과, 미검증 영역 및 잔여 리스크를 요약하여 보고하십시오.
 EOF
-      echo "✅ [CREATE:RULE] (${agent}) 규칙 파일(AGENTS.md) 및 전용 참조 디렉토리가 생성되었습니다."
+      echo "✅ [CREATE:RULE] (${agent}) 독립 규칙 파일(AGENTS.md) 및 참조 디렉토리가 생성되었습니다."
       echo "   - 에이전트     : ${agent}"
       echo "   - 카테고리     : ${category} (${phys_cat})"
-      echo "   - 규칙 이름    : ${rule_name}"
-      echo "   - 규칙 폴더    : ${rule_dir}"
+      echo "   - 저장공간     : ${rule_dir}"
       echo "   - 규칙 파일    : ${rule_file}"
       echo "   - 참조 디렉토리: ${rule_dir}/{references,scripts,assets}"
       ;;
@@ -1172,10 +1209,9 @@ EOF
 }
 
 ##
-# 새로운 스킬(Skill) 또는 규칙(Rule)을 생성합니다.
-# 실제 생성되는 카테고리 디렉토리명은 'skill-<category>' 또는 'rule-<category>'가 됩니다.
+# 새로운 스킬(Skill) 또는 독립 규칙(Rule)을 생성합니다.
 #
-# @param $1 {string} 상위에서 전달된 에이전트 이름 (선택, 빈 값이면 기본값 antigravity 적용)
+# @param $1 {string} 상위에서 전달된 에이전트 이름 (빈 값이면 옵션 파싱 시 필수 검증)
 # @param ${@:2} {array} create 서브커맨드 인자 목록
 #
 # @return 0 (성공 시)
@@ -1255,34 +1291,31 @@ cmd_create() {
 
   agent="$(normalize_agent_name "$agent" "create")"
   [[ -n "$target" ]] || die "생성할 대상('skill' 또는 'rule')을 지정해야 합니다." "$LINENO" "create"
-  category="$(normalize_category_name "$target" "$category")"
+  category="$(normalize_category_name "$agent" "$target" "$category")"
   validate_identifier "$category" "category" "create"
-  validate_identifier "$name" "name" "create"
 
   local phys_cat
-  phys_cat="$(to_physical_category_dir_name "$target" "$category")"
+  phys_cat="$(to_physical_category_dir_name "$agent" "$target" "$category")"
 
-  local agent_home
-  agent_home="$(resolve_agent_home "$cli_home" "$agent" "create")"
+  local asr_home
+  asr_home="$(resolve_asr_home "$cli_home" "create")"
 
   if [[ "$target" == "skill" ]]; then
-    validate_skill_name_unique "$agent_home" "$agent" "$name" "$category" "$force"
-    create_skill_for_agent "$agent" "$agent_home" "$category" "$phys_cat" "$name"
+    validate_identifier "$name" "name" "create"
+    validate_skill_name_unique "$asr_home" "$agent" "$name" "$category" "$force" "create"
+    create_skill_for_agent "$agent" "$asr_home" "$category" "$phys_cat" "$name"
   elif [[ "$target" == "rule" ]]; then
-    local rule_name
-    rule_name="$(normalize_rule_name "$name")"
-    validate_identifier "$rule_name" "name" "create"
-    create_rule_for_agent "$agent" "$agent_home" "$category" "$phys_cat" "$rule_name" "$force"
+    if [[ -n "$name" ]]; then
+      die "'create rule' 명령어에서는 '--name' 옵션을 사용하지 않습니다. '--category <카테고리>'만 지정해 주세요." "$LINENO" "create"
+    fi
+    create_rule_for_agent "$agent" "$asr_home" "$category" "$phys_cat" "$force"
   fi
 }
 
 ##
-# 기존 스킬(Skill) 또는 규칙(Rule)을 삭제하거나, 카테고리 전체를 삭제합니다.
-# - '--category' 및 '--name' 모두 콤마(,)로 구분된 다중 입력을 지원합니다.
-# - '--category'에 여러 카테고리가 지정된 경우 '--name'은 허용하지 않으며 복수 카테고리를 삭제합니다.
-# - 다중 입력된 대상 정보를 별도 라인으로 출력하고 1회만 [y/n] 확인을 요청합니다.
+# 기존 스킬(Skill) 또는 독립 규칙(Rule) 디렉토리를 삭제합니다.
 #
-# @param $1 {string} 상위에서 전달된 에이전트 이름 (선택, 빈 값이면 기본값 antigravity 적용)
+# @param $1 {string} 상위에서 전달된 에이전트 이름 (빈 값이면 옵션 파싱 시 필수 검증)
 # @param ${@:2} {array} remove 서브커맨드 인자 목록
 #
 # @return 0 (성공 시)
@@ -1364,6 +1397,10 @@ cmd_remove() {
   [[ -n "$target" ]] || die "삭제할 대상('skill' 또는 'rule')을 지정해야 합니다." "$LINENO" "remove"
   [[ -n "$category" ]] || die "'--category' 옵션 값이 비어 있습니다." "$LINENO" "remove"
 
+  if [[ "$target" == "rule" && -n "$name" ]]; then
+    die "'remove rule' 명령어에서는 '--name' 옵션을 사용하지 않습니다. '--category <카테고리[,카테고리2,...]>'만 지정해 주세요." "$LINENO" "remove"
+  fi
+
   local cat_norm_mode="skill-cat"
   [[ "$target" == "rule" ]] && cat_norm_mode="rule-cat"
 
@@ -1371,85 +1408,73 @@ cmd_remove() {
   local item_line
   while IFS= read -r item_line; do
     [[ -n "$item_line" ]] && categories+=("$item_line")
-  done < <(split_csv_unique "$category" "category" "remove" "$cat_norm_mode")
+  done < <(split_csv_unique "$category" "category" "remove" "$cat_norm_mode" "$agent")
 
   if (( ${#categories[@]} > 1 )) && [[ -n "$name" ]]; then
     die "'--category'에 여러 카테고리를 지정한 경우 '--name' 옵션을 함께 사용할 수 없습니다." "$LINENO" "remove"
   fi
 
-  local agent_home
-  agent_home="$(resolve_agent_home "$cli_home" "$agent" "remove")"
+  local asr_home
+  asr_home="$(resolve_asr_home "$cli_home" "remove")"
 
-  local skills_subpath rules_subpath
+  local skills_subpath
   skills_subpath="$(get_skills_subpath "$agent")"
-  rules_subpath="$(get_rules_subpath "$agent")"
 
   local target_label="스킬"
   [[ "$target" == "rule" ]] && target_label="규칙"
 
-  # 1. '--name'이 생략된 경우: 1개 또는 여러 개의 카테고리 자체 삭제
+  # 1. '--name'이 생략된 경우 (rule은 항상 이 경로): 1개 또는 여러 개의 카테고리 디렉토리 자체 삭제
   if [[ -z "$name" ]]; then
     local cat phys_cat cat_dir
     for cat in "${categories[@]}"; do
-      phys_cat="$(resolve_existing_category_dir_name "$agent_home" "$target" "$cat")"
-      if [[ "$target" == "skill" ]]; then
-        cat_dir="${agent_home}/skills/${phys_cat}"
-      else
-        cat_dir="${agent_home}/rules/${phys_cat}"
-      fi
+      phys_cat="$(to_physical_category_dir_name "$agent" "$target" "$cat")"
+      cat_dir="${asr_home}/${phys_cat}"
       if [[ ! -d "$cat_dir" && ! -L "$cat_dir" ]]; then
         die "삭제할 카테고리가 존재하지 않습니다: ${cat_dir}" "$LINENO" "remove"
       fi
     done
 
     if [[ "$force" != "true" ]]; then
-      echo "⚠️  [${agent}] 다음 ${target_label} 카테고리(총 ${#categories[@]}개)를 삭제하려고 합니다:"
-      local items_dir entry item_bname link_dest
+      echo "⚠️  [${agent}] 다음 ${target_label} 저장공간 디렉토리(총 ${#categories[@]}개)를 삭제하려고 합니다:"
+      local items_dir entry item_bname link_dest rule_filename
+      rule_filename="$(get_rule_filename "$agent")"
+
       for cat in "${categories[@]}"; do
-        phys_cat="$(resolve_existing_category_dir_name "$agent_home" "$target" "$cat")"
-        if [[ "$target" == "skill" ]]; then
-          cat_dir="${agent_home}/skills/${phys_cat}"
-          items_dir="${cat_dir}/${skills_subpath}"
-        else
-          cat_dir="${agent_home}/rules/${phys_cat}"
-          if [[ -n "$rules_subpath" ]]; then
-            items_dir="${cat_dir}/${rules_subpath}"
-          else
-            items_dir="${cat_dir}"
-          fi
-        fi
-
-        local -a sub_items=()
-        if [[ -d "$items_dir" ]]; then
-          for entry in "${items_dir}"/*; do
-            [[ -e "$entry" || -L "$entry" ]] || continue
-            if [[ "$target" == "rule" ]]; then
-              local bname
-              bname="$(basename "$entry")"
-              if [[ "$agent" == "codex" ]]; then
-                [[ -d "$entry" || -L "$entry" ]] || continue
-              else
-                [[ "$bname" == *.md || "$bname" == *.MD ]] || continue
-              fi
-            fi
-            sub_items+=("$entry")
-          done
-        fi
-
+        phys_cat="$(to_physical_category_dir_name "$agent" "$target" "$cat")"
+        cat_dir="${asr_home}/${phys_cat}"
         echo "   - 카테고리 : ${cat} (${cat_dir})"
-        if (( ${#sub_items[@]} > 0 )); then
-          echo "     하위 ${target_label} 목록 (${#sub_items[@]}개):"
-          for entry in "${sub_items[@]}"; do
-            item_bname="$(basename "$entry")"
-            if [[ -L "$entry" ]]; then
-              link_dest="$(readlink "$entry" || true)"
-              echo "       * ${item_bname} (심볼릭 링크 -> ${link_dest})"
-            else
-              echo "       * ${item_bname}"
-            fi
-          done
+        if [[ -e "${cat_dir}/.git" ]]; then
+          echo "     [주의] 독립 Git 저장소(.git)를 포함하고 있는 디렉토리입니다."
+        fi
+
+        if [[ "$target" == "skill" ]]; then
+          items_dir="${cat_dir}/${skills_subpath}"
+          local -a sub_items=()
+          if [[ -d "$items_dir" ]]; then
+            for entry in "${items_dir}"/*; do
+              [[ -e "$entry" || -L "$entry" ]] || continue
+              sub_items+=("$entry")
+            done
+          fi
+
+          if (( ${#sub_items[@]} > 0 )); then
+            echo "     하위 스킬 목록 (${#sub_items[@]}개):"
+            for entry in "${sub_items[@]}"; do
+              item_bname="$(basename "$entry")"
+              if [[ -L "$entry" ]]; then
+                link_dest="$(readlink "$entry" || true)"
+                echo "       * ${item_bname} (심볼릭 링크 -> ${link_dest})"
+              else
+                echo "       * ${item_bname}"
+              fi
+            done
+          else
+            echo "     하위 스킬 목록: (없음)"
+          fi
         else
-          echo "     하위 ${target_label} 목록: (없음)"
+          if [[ -e "${cat_dir}/${rule_filename}" || -L "${cat_dir}/${rule_filename}" ]]; then
+            echo "     규칙 파일: ${rule_filename}"
+          fi
         fi
       done
 
@@ -1460,205 +1485,87 @@ cmd_remove() {
     fi
 
     for cat in "${categories[@]}"; do
-      phys_cat="$(resolve_existing_category_dir_name "$agent_home" "$target" "$cat")"
-      if [[ "$target" == "skill" ]]; then
-        cat_dir="${agent_home}/skills/${phys_cat}"
-      else
-        cat_dir="${agent_home}/rules/${phys_cat}"
-      fi
+      phys_cat="$(to_physical_category_dir_name "$agent" "$target" "$cat")"
+      cat_dir="${asr_home}/${phys_cat}"
       rm -rf "$cat_dir"
-      echo "🗑️  [REMOVE:CATEGORY] (${agent}) '${cat}' 카테고리가 삭제되었습니다: ${cat_dir}"
+      echo "🗑️  [REMOVE:CATEGORY] (${agent}) '${cat}' 저장공간 디렉토리가 삭제되었습니다: ${cat_dir}"
     done
     return 0
   fi
 
-  # 2. '--name'이 지정된 경우: 단일 카테고리 내 1개 또는 여러 개의 스킬/규칙 삭제
+  # 2. '--name'이 지정된 경우 (skill 전용): 단일 카테고리 내 1개 또는 여러 개의 스킬 삭제
   local single_cat="${categories[0]}"
   local single_phys_cat
-  single_phys_cat="$(resolve_existing_category_dir_name "$agent_home" "$target" "$single_cat")"
+  single_phys_cat="$(to_physical_category_dir_name "$agent" "skill" "$single_cat")"
+  local category_dir="${asr_home}/${single_phys_cat}"
+  local skills_dir="${category_dir}/${skills_subpath}"
 
   local -a names=()
-  local norm_flag=""
-  [[ "$target" == "rule" ]] && norm_flag="rule-name"
-
   while IFS= read -r item_line; do
     [[ -n "$item_line" ]] && names+=("$item_line")
-  done < <(split_csv_unique "$name" "name" "remove" "$norm_flag")
+  done < <(split_csv_unique "$name" "name" "remove" "" "$agent")
 
-  if [[ "$target" == "skill" ]]; then
-    local sname skill_dir
-    for sname in "${names[@]}"; do
-      skill_dir="${agent_home}/skills/${single_phys_cat}/${skills_subpath}/${sname}"
-      if [[ ! -e "$skill_dir" && ! -L "$skill_dir" ]]; then
-        die "삭제할 스킬이 존재하지 않습니다: ${skill_dir}" "$LINENO" "remove"
-      fi
-    done
-
-    if [[ "$force" != "true" ]]; then
-      echo "⚠️  [${agent}] '${single_cat}' (${single_phys_cat}) 카테고리에서 다음 스킬(총 ${#names[@]}개)을 삭제하려고 합니다:"
-      local item_type link_target
-      for sname in "${names[@]}"; do
-        skill_dir="${agent_home}/skills/${single_phys_cat}/${skills_subpath}/${sname}"
-        item_type="일반 디렉토리 (원본 삭제)"
-        if [[ -L "$skill_dir" ]]; then
-          link_target="$(readlink "$skill_dir" || true)"
-          item_type="심볼릭 링크 (원본 보존: ${link_target})"
-        fi
-        echo "   - ${sname} : ${skill_dir} [${item_type}]"
-      done
-
-      if ! confirm_yes_no "삭제를 진행하시겠습니까? [y/n]: "; then
-        echo "🚫 삭제 작업이 취소되었습니다."
-        return 0
-      fi
+  local sname skill_dir
+  for sname in "${names[@]}"; do
+    skill_dir="${skills_dir}/${sname}"
+    if [[ ! -e "$skill_dir" && ! -L "$skill_dir" ]]; then
+      die "삭제할 스킬이 존재하지 않습니다: ${skill_dir}" "$LINENO" "remove"
     fi
+  done
 
+  if [[ "$force" != "true" ]]; then
+    echo "⚠️  [${agent}] '${single_cat}' (${single_phys_cat}) 카테고리에서 다음 스킬(총 ${#names[@]}개)을 삭제하려고 합니다:"
+    local item_type link_target
     for sname in "${names[@]}"; do
-      skill_dir="${agent_home}/skills/${single_phys_cat}/${skills_subpath}/${sname}"
+      skill_dir="${skills_dir}/${sname}"
+      item_type="일반 디렉토리 (원본 삭제)"
       if [[ -L "$skill_dir" ]]; then
-        rm -f "$skill_dir"
-      else
-        rm -rf "$skill_dir"
+        link_target="$(readlink "$skill_dir" || true)"
+        item_type="심볼릭 링크 (원본 보존: ${link_target})"
       fi
-      echo "🗑️  [REMOVE:SKILL] (${agent}) 스킬이 삭제되었습니다: ${skill_dir}"
+      echo "   - ${sname} : ${skill_dir} [${item_type}]"
     done
 
-    local category_dir="${agent_home}/skills/${single_phys_cat}"
-    local skills_dir="${category_dir}/${skills_subpath}"
-    local remaining_count=0
-    local entry
-    if [[ -d "$skills_dir" ]]; then
-      for entry in "${skills_dir}"/*; do
-        [[ -e "$entry" || -L "$entry" ]] || continue
-        ((remaining_count++)) || true
-      done
+    if ! confirm_yes_no "삭제를 진행하시겠습니까? [y/n]: "; then
+      echo "🚫 삭제 작업이 취소되었습니다."
+      return 0
     fi
-    if (( remaining_count == 0 )) && [[ -d "$category_dir" || -L "$category_dir" ]]; then
+  fi
+
+  for sname in "${names[@]}"; do
+    skill_dir="${skills_dir}/${sname}"
+    if [[ -L "$skill_dir" ]]; then
+      rm -f "$skill_dir"
+    else
+      rm -rf "$skill_dir"
+    fi
+    echo "🗑️  [REMOVE:SKILL] (${agent}) 스킬이 삭제되었습니다: ${skill_dir}"
+  done
+
+  local remaining_count=0
+  local entry
+  if [[ -d "$skills_dir" ]]; then
+    for entry in "${skills_dir}"/*; do
+      [[ -e "$entry" || -L "$entry" ]] || continue
+      ((remaining_count++)) || true
+    done
+  fi
+
+  if (( remaining_count == 0 )) && [[ -d "$category_dir" || -L "$category_dir" ]]; then
+    if is_protected_repo_dir "$category_dir"; then
+      echo "🛡️  [KEEP:CATEGORY] (${agent}) '${single_cat}' 카테고리에 남은 스킬은 없으나, 독립 저장소 메타 파일(.git, README.md 등)이 존재하여 디렉토리를 보존합니다: ${category_dir}"
+      echo "    (디렉토리 전체를 삭제하려면 'asr-cli --agent ${agent} remove skill --category ${single_cat}' 명령을 실행하세요.)"
+    else
       rm -rf "$category_dir"
       echo "🗑️  [REMOVE:CATEGORY] (${agent}) '${single_cat}' 카테고리에 더 이상 스킬이 존재하지 않아 카테고리도 함께 삭제되었습니다: ${category_dir}"
-    fi
-
-  elif [[ "$target" == "rule" ]]; then
-    if [[ "$agent" == "codex" ]]; then
-      local rname rule_dir
-      for rname in "${names[@]}"; do
-        rule_dir="${agent_home}/rules/${single_phys_cat}/${rname}"
-        if [[ ! -e "$rule_dir" && ! -L "$rule_dir" ]]; then
-          die "삭제할 규칙 디렉토리가 존재하지 않습니다: ${rule_dir}" "$LINENO" "remove"
-        fi
-      done
-
-      if [[ "$force" != "true" ]]; then
-        echo "⚠️  [${agent}] '${single_cat}' (${single_phys_cat}) 카테고리에서 다음 규칙(총 ${#names[@]}개)을 삭제하려고 합니다:"
-        local item_type link_target
-        for rname in "${names[@]}"; do
-          rule_dir="${agent_home}/rules/${single_phys_cat}/${rname}"
-          item_type="일반 디렉토리 (AGENTS.md 및 참조 폴더 원본 삭제)"
-          if [[ -L "$rule_dir" ]]; then
-            link_target="$(readlink "$rule_dir" || true)"
-            item_type="심볼릭 링크 (원본 보존: ${link_target})"
-          fi
-          echo "   - ${rname} : ${rule_dir} [${item_type}]"
-        done
-
-        if ! confirm_yes_no "삭제를 진행하시겠습니까? [y/n]: "; then
-          echo "🚫 삭제 작업이 취소되었습니다."
-          return 0
-        fi
-      fi
-
-      for rname in "${names[@]}"; do
-        rule_dir="${agent_home}/rules/${single_phys_cat}/${rname}"
-        if [[ -L "$rule_dir" ]]; then
-          rm -f "$rule_dir"
-        else
-          rm -rf "$rule_dir"
-        fi
-        echo "🗑️  [REMOVE:RULE] (${agent}) 규칙 디렉토리가 삭제되었습니다: ${rule_dir}"
-      done
-
-      local category_dir="${agent_home}/rules/${single_phys_cat}"
-      local remaining_count=0
-      local entry
-      if [[ -d "$category_dir" ]]; then
-        for entry in "${category_dir}"/*; do
-          [[ -e "$entry" || -L "$entry" ]] || continue
-          ((remaining_count++)) || true
-        done
-      fi
-      if (( remaining_count == 0 )) && [[ -d "$category_dir" || -L "$category_dir" ]]; then
-        rm -rf "$category_dir"
-        echo "🗑️  [REMOVE:CATEGORY] (${agent}) '${single_cat}' 카테고리에 더 이상 규칙이 존재하지 않아 카테고리도 함께 삭제되었습니다: ${category_dir}"
-      fi
-    else
-      local rname rule_file rule_ref_dir
-      for rname in "${names[@]}"; do
-        rule_file="${agent_home}/rules/${single_phys_cat}/${rules_subpath}/${rname}.md"
-        if [[ ! -e "$rule_file" && ! -L "$rule_file" ]]; then
-          die "삭제할 규칙 파일이 존재하지 않습니다: ${rule_file}" "$LINENO" "remove"
-        fi
-      done
-
-      if [[ "$force" != "true" ]]; then
-        echo "⚠️  [${agent}] '${single_cat}' (${single_phys_cat}) 카테고리에서 다음 규칙(총 ${#names[@]}개)을 삭제하려고 합니다:"
-        local item_type link_target
-        for rname in "${names[@]}"; do
-          rule_file="${agent_home}/rules/${single_phys_cat}/${rules_subpath}/${rname}.md"
-          rule_ref_dir="${agent_home}/rules/${single_phys_cat}/${rules_subpath}/${rname}"
-          item_type="일반 파일 (원본 삭제)"
-          if [[ -L "$rule_file" ]]; then
-            link_target="$(readlink "$rule_file" || true)"
-            item_type="심볼릭 링크 (원본 보존: ${link_target})"
-          fi
-          echo "   - ${rname}.md : ${rule_file} [${item_type}]"
-          if [[ -d "$rule_ref_dir" || -L "$rule_ref_dir" ]]; then
-            echo "     (연관 참조 디렉토리 포함: ${rule_ref_dir})"
-          fi
-        done
-
-        if ! confirm_yes_no "삭제를 진행하시겠습니까? [y/n]: "; then
-          echo "🚫 삭제 작업이 취소되었습니다."
-          return 0
-        fi
-      fi
-
-      for rname in "${names[@]}"; do
-        rule_file="${agent_home}/rules/${single_phys_cat}/${rules_subpath}/${rname}.md"
-        rule_ref_dir="${agent_home}/rules/${single_phys_cat}/${rules_subpath}/${rname}"
-        rm -f "$rule_file"
-        if [[ -L "$rule_ref_dir" ]]; then
-          rm -f "$rule_ref_dir"
-        elif [[ -d "$rule_ref_dir" ]]; then
-          rm -rf "$rule_ref_dir"
-        fi
-        echo "🗑️  [REMOVE:RULE] (${agent}) 규칙 및 연관 참조 디렉토리가 삭제되었습니다: ${rule_file}"
-      done
-
-      local category_dir="${agent_home}/rules/${single_phys_cat}"
-      local rules_dir="${category_dir}/${rules_subpath}"
-      local remaining_count=0
-      local entry bname
-      if [[ -d "$rules_dir" ]]; then
-        for entry in "${rules_dir}"/*; do
-          [[ -e "$entry" || -L "$entry" ]] || continue
-          bname="$(basename "$entry")"
-          [[ "$bname" == *.md || "$bname" == *.MD ]] || continue
-          ((remaining_count++)) || true
-        done
-      fi
-      if (( remaining_count == 0 )) && [[ -d "$category_dir" || -L "$category_dir" ]]; then
-        rm -rf "$category_dir"
-        echo "🗑️  [REMOVE:CATEGORY] (${agent}) '${single_cat}' 카테고리에 더 이상 규칙이 존재하지 않아 카테고리도 함께 삭제되었습니다: ${category_dir}"
-      fi
     fi
   fi
 }
 
 ##
-# 이미 존재하는 스킬 또는 규칙(--name)을 지정된 카테고리(--category)에 심볼릭 링크로 추가합니다.
-# 외부 스킬 디렉토리(--skill-dir) 또는 외부 규칙 파일(--rule-file) / 디렉토리(--rule-dir) 참조도 지원합니다.
+# 이미 존재하는 내부/외부 스킬 또는 규칙 자원을 지정된 독립 카테고리 디렉토리에 복사(독립 저장소 유지, .git 제외)하여 추가합니다.
 #
-# @param $1 {string} 상위에서 전달된 에이전트 이름 (선택, 빈 값이면 옵션 파싱 시 필수 검증)
+# @param $1 {string} 상위에서 전달된 에이전트 이름 (빈 값이면 옵션 파싱 시 필수 검증)
 # @param ${@:2} {array} add 서브커맨드 인자 목록
 #
 # @return 0 (성공 시)
@@ -1709,7 +1616,7 @@ cmd_add() {
         shift
         ;;
       --name)
-        [[ $# -ge 2 ]] || die "'--name' 옵션에 대상 경로(또는 '{category}/{name}')가 필요합니다." "$LINENO" "add"
+        [[ $# -ge 2 ]] || die "'--name' 옵션에 원본 식별자 또는 경로가 필요합니다." "$LINENO" "add"
         name_arg="$2"
         shift 2
         ;;
@@ -1768,18 +1675,17 @@ cmd_add() {
 
   agent="$(normalize_agent_name "$agent" "add")"
   [[ -n "$target" ]] || die "추가할 대상('skill' 또는 'rule')을 지정해야 합니다." "$LINENO" "add"
-  category="$(normalize_category_name "$target" "$category")"
+  category="$(normalize_category_name "$agent" "$target" "$category")"
   validate_identifier "$category" "category" "add"
 
-  local agent_home
-  agent_home="$(resolve_agent_home "$cli_home" "$agent" "add")"
+  local asr_home
+  asr_home="$(resolve_asr_home "$cli_home" "add")"
 
-  local skills_subpath rules_subpath
+  local skills_subpath
   skills_subpath="$(get_skills_subpath "$agent")"
-  rules_subpath="$(get_rules_subpath "$agent")"
 
   local phys_cat
-  phys_cat="$(resolve_existing_category_dir_name "$agent_home" "$target" "$category")"
+  phys_cat="$(to_physical_category_dir_name "$agent" "$target" "$category")"
 
   if [[ "$target" == "skill" ]]; then
     if [[ -n "$rule_file_arg" || -n "$rule_dir_arg" ]]; then
@@ -1789,7 +1695,7 @@ cmd_add() {
       die "'add skill' 명령어에서는 '--name' 옵션과 '--skill-dir' 옵션을 함께 사용할 수 없습니다. 둘 중 하나만 지정해 주세요." "$LINENO" "add"
     fi
     if [[ -z "$name_arg" && -z "$skill_dir_arg" ]]; then
-      die "참조할 스킬 대상('--name <카테고리/이름>' 또는 '--skill-dir <디렉토리경로>')을 지정해야 합니다." "$LINENO" "add"
+      die "복사할 스킬 대상('--name <카테고리/이름>' 또는 '--skill-dir <디렉토리경로>')을 지정해야 합니다." "$LINENO" "add"
     fi
 
     local abs_src_dir=""
@@ -1807,50 +1713,53 @@ cmd_add() {
       if [[ ! -d "$resolved_input" && "$resolved_input" == */* && "$resolved_input" != /* ]]; then
         local src_cat_raw="${resolved_input%%/*}"
         local src_cat_phys
-        src_cat_phys="$(resolve_existing_category_dir_name "$agent_home" "skill" "$src_cat_raw")"
+        src_cat_phys="$(to_physical_category_dir_name "$agent" "skill" "$src_cat_raw")"
         local src_skill="${resolved_input#*/}"
-        local candidate_dir="${agent_home}/skills/${src_cat_phys}/${skills_subpath}/${src_skill}"
+        local candidate_dir="${asr_home}/${src_cat_phys}/${skills_subpath}/${src_skill}"
         if [[ -d "$candidate_dir" ]]; then
           resolved_input="$candidate_dir"
         fi
       fi
 
-      [[ -d "$resolved_input" ]] || die "참조할 원본 스킬 디렉토리가 존재하지 않습니다: ${name_arg}" "$LINENO" "add"
+      [[ -d "$resolved_input" ]] || die "복사할 원본 스킬 디렉토리가 존재하지 않습니다: ${name_arg}" "$LINENO" "add"
+      if [[ ! -f "${resolved_input}/SKILL.md" && ! -f "${resolved_input}/SKILL.MD" ]]; then
+        die "복사할 원본 디렉토리에 'SKILL.md' 파일이 존재하지 않습니다: ${resolved_input}" "$LINENO" "add"
+      fi
       abs_src_dir="$(resolve_abs_path "$resolved_input" "resolve")"
       skill_name="$(basename "$abs_src_dir")"
     fi
 
     validate_identifier "$skill_name" "name" "add"
-    validate_skill_name_unique "$agent_home" "$agent" "$skill_name" "$category" "$force"
+    validate_skill_name_unique "$asr_home" "$agent" "$skill_name" "$category" "$force" "add"
 
-    local skills_parent="${agent_home}/skills/${phys_cat}/${skills_subpath}"
-    local link_path="${skills_parent}/${skill_name}"
+    local skills_parent="${asr_home}/${phys_cat}/${skills_subpath}"
+    local dest_path="${skills_parent}/${skill_name}"
 
     mkdir -p "$skills_parent"
     local abs_skills_parent
     abs_skills_parent="$(resolve_abs_path "$skills_parent" "resolve")"
     if [[ "${abs_skills_parent}/${skill_name}" == "$abs_src_dir" ]]; then
-      die "원본 스킬과 동일한 카테고리('${category}')로 자기 자신을 심볼릭 링크할 수 없습니다: ${abs_src_dir}" "$LINENO" "add"
+      die "원본 스킬과 동일한 카테고리('${category}')로 자기 자신을 복사할 수 없습니다: ${abs_src_dir}" "$LINENO" "add"
     fi
 
-    if [[ -e "$link_path" || -L "$link_path" ]]; then
+    if [[ -e "$dest_path" || -L "$dest_path" ]]; then
       if [[ "$force" != "true" ]]; then
-        die "해당 카테고리에 이미 동일한 이름의 스킬이 존재합니다: ${link_path} (교체하려면 '--force' 옵션을 사용하세요)" "$LINENO" "add"
+        die "해당 카테고리에 이미 동일한 이름의 스킬이 존재합니다: ${dest_path} (교체하려면 '--force' 옵션을 사용하세요)" "$LINENO" "add"
       fi
-      if [[ -L "$link_path" ]]; then
-        rm -f "$link_path"
+      if [[ -L "$dest_path" ]]; then
+        rm -f "$dest_path"
       else
-        rm -rf "$link_path"
+        rm -rf "$dest_path"
       fi
     fi
 
-    ln -s "$abs_src_dir" "$link_path"
+    copy_dir_independent "$abs_src_dir" "$dest_path" "add"
 
-    echo "🔗 [ADD:SKILL] (${agent}) 스킬 심볼릭 링크가 추가되었습니다."
+    echo "📋 [ADD:SKILL] (${agent}) 스킬이 독립 디렉토리로 복사되었습니다. (.git 제외)"
     echo "   - 에이전트 : ${agent}"
     echo "   - 카테고리 : ${category} (${phys_cat})"
     echo "   - 스킬 이름: ${skill_name}"
-    echo "   - 링크 경로: ${link_path}"
+    echo "   - 대상 경로: ${dest_path}"
     echo "   - 원본 경로: ${abs_src_dir}"
 
   elif [[ "$target" == "rule" ]]; then
@@ -1858,183 +1767,129 @@ cmd_add() {
       die "'add rule' 명령어에서는 '--skill-dir' 옵션을 사용할 수 없습니다." "$LINENO" "add"
     fi
 
-    if [[ "$agent" == "codex" ]]; then
-      if [[ -n "$rule_file_arg" ]]; then
-        die "Codex 에이전트는 규칙이 디렉토리 단위로 관리되므로 '--rule-file' 대신 '--rule-dir <디렉토리경로>' 옵션을 사용해야 합니다." "$LINENO" "add"
-      fi
-      if [[ -n "$name_arg" && -n "$rule_dir_arg" ]]; then
-        die "'add rule' (codex) 명령어에서는 '--name' 옵션과 '--rule-dir' 옵션을 함께 사용할 수 없습니다. 둘 중 하나만 지정해 주세요." "$LINENO" "add"
-      fi
-      if [[ -z "$name_arg" && -z "$rule_dir_arg" ]]; then
-        die "참조할 Codex 규칙 대상('--name <카테고리/이름>' 또는 '--rule-dir <디렉토리경로>')을 지정해야 합니다." "$LINENO" "add"
-      fi
+    local source_count=0
+    [[ -n "$name_arg" ]] && ((source_count++)) || true
+    [[ -n "$rule_file_arg" ]] && ((source_count++)) || true
+    [[ -n "$rule_dir_arg" ]] && ((source_count++)) || true
 
-      local abs_src_dir=""
-      local rule_name=""
+    if (( source_count == 0 )); then
+      die "복사할 규칙 대상('--name <원본카테고리>', '--rule-file <파일경로>', 또는 '--rule-dir <디렉토리경로>')을 지정해야 합니다." "$LINENO" "add"
+    fi
+    if (( source_count > 1 )); then
+      die "'add rule' 명령어에서는 '--name', '--rule-file', '--rule-dir' 옵션을 함께 사용할 수 없습니다. 하나만 지정해 주세요." "$LINENO" "add"
+    fi
 
-      if [[ -n "$rule_dir_arg" ]]; then
-        [[ -d "$rule_dir_arg" ]] || die "지정된 외부 Codex 규칙 디렉토리가 존재하지 않습니다: ${rule_dir_arg}" "$LINENO" "add"
-        if [[ ! -f "${rule_dir_arg}/AGENTS.md" && ! -f "${rule_dir_arg}/AGENTS.MD" ]]; then
-          die "지정된 외부 디렉토리에 'AGENTS.md' 파일이 존재하지 않습니다: ${rule_dir_arg}" "$LINENO" "add"
-        fi
-        abs_src_dir="$(resolve_abs_path "$rule_dir_arg" "resolve")"
-        rule_name="$(basename "$abs_src_dir")"
-      else
-        local resolved_input="$name_arg"
-        if [[ "$resolved_input" == */AGENTS.md || "$resolved_input" == */AGENTS.MD ]]; then
-          resolved_input="$(dirname "$resolved_input")"
-        fi
-        if [[ ! -d "$resolved_input" && "$resolved_input" == */* && "$resolved_input" != /* ]]; then
-          local src_cat_raw="${resolved_input%%/*}"
-          local src_cat_phys
-          src_cat_phys="$(resolve_existing_category_dir_name "$agent_home" "rule" "$src_cat_raw")"
-          local src_rule
-          src_rule="$(normalize_rule_name "${resolved_input#*/}")"
-          local candidate_dir="${agent_home}/rules/${src_cat_phys}/${src_rule}"
-          if [[ -d "$candidate_dir" ]]; then
-            resolved_input="$candidate_dir"
-          fi
-        fi
+    local dest_rule_dir="${asr_home}/${phys_cat}"
+    local target_rule_filename
+    target_rule_filename="$(get_rule_filename "$agent")"
+    local dest_rule_file="${dest_rule_dir}/${target_rule_filename}"
 
-        [[ -d "$resolved_input" ]] || die "참조할 원본 Codex 규칙 디렉토리가 존재하지 않습니다: ${name_arg}" "$LINENO" "add"
-        abs_src_dir="$(resolve_abs_path "$resolved_input" "resolve")"
-        rule_name="$(basename "$abs_src_dir")"
+    if [[ -d "$dest_rule_dir" && -e "$dest_rule_file" && "$force" != "true" ]]; then
+      die "해당 규칙 카테고리에 이미 '${target_rule_filename}' 파일이 존재합니다: ${dest_rule_file} (교체하려면 '--force' 옵션을 사용하세요)" "$LINENO" "add"
+    fi
+
+    if [[ -n "$rule_file_arg" ]]; then
+      [[ -f "$rule_file_arg" ]] || die "지정된 외부 규칙 파일이 존재하지 않습니다: ${rule_file_arg}" "$LINENO" "add"
+      [[ "$rule_file_arg" == *.md || "$rule_file_arg" == *.MD ]] || die "규칙 파일은 마크다운(.md) 파일이어야 합니다: ${rule_file_arg}" "$LINENO" "add"
+
+      local abs_src_file
+      abs_src_file="$(resolve_abs_path "$rule_file_arg" "resolve")"
+      if [[ -e "$dest_rule_file" && "$(resolve_abs_path "$dest_rule_file" "resolve")" == "$abs_src_file" ]]; then
+        die "원본 파일과 대상 경로가 동일합니다: ${abs_src_file}" "$LINENO" "add"
       fi
 
-      validate_identifier "$rule_name" "name" "add"
-
-      local rules_parent="${agent_home}/rules/${phys_cat}"
-      local link_path="${rules_parent}/${rule_name}"
-
-      mkdir -p "$rules_parent"
-      local abs_rules_parent
-      abs_rules_parent="$(resolve_abs_path "$rules_parent" "resolve")"
-      if [[ "${abs_rules_parent}/${rule_name}" == "$abs_src_dir" ]]; then
-        die "원본 규칙과 동일한 카테고리('${category}')로 자기 자신을 심볼릭 링크할 수 없습니다: ${abs_src_dir}" "$LINENO" "add"
+      mkdir -p "$dest_rule_dir"
+      if [[ "$force" == "true" ]]; then
+        rm -f "$dest_rule_file"
       fi
+      cp -L "$abs_src_file" "$dest_rule_file"
 
-      if [[ -e "$link_path" || -L "$link_path" ]]; then
-        if [[ "$force" != "true" ]]; then
-          die "해당 카테고리에 이미 동일한 이름의 규칙 디렉토리가 존재합니다: ${link_path} (교체하려면 '--force' 옵션을 사용하세요)" "$LINENO" "add"
-        fi
-        if [[ -L "$link_path" ]]; then
-          rm -f "$link_path"
-        else
-          rm -rf "$link_path"
-        fi
-      fi
+      local ref_dirs_str
+      ref_dirs_str="$(get_rule_ref_dirs "$agent")"
+      local -a ref_dirs=()
+      read -r -a ref_dirs <<< "$ref_dirs_str"
+      local ref_dir
+      for ref_dir in "${ref_dirs[@]}"; do
+        mkdir -p "${dest_rule_dir}/${ref_dir}"
+      done
 
-      ln -s "$abs_src_dir" "$link_path"
-
-      echo "🔗 [ADD:RULE] (${agent}) 규칙 심볼릭 링크가 추가되었습니다."
+      echo "📋 [ADD:RULE] (${agent}) 규칙 파일이 독립 저장공간으로 복사되었습니다."
       echo "   - 에이전트 : ${agent}"
       echo "   - 카테고리 : ${category} (${phys_cat})"
-      echo "   - 규칙 이름: ${rule_name}"
-      echo "   - 링크 경로: ${link_path}"
-      echo "   - 원본 경로: ${abs_src_dir}"
-
+      echo "   - 대상 파일: ${dest_rule_file}"
+      echo "   - 원본 파일: ${abs_src_file}"
     else
-      # antigravity / claude
+      local src_dir_input=""
       if [[ -n "$rule_dir_arg" ]]; then
-        die "[${agent}] 에이전트는 규칙이 단일 파일 단위로 관리되므로 '--rule-dir' 대신 '--rule-file <마크다운파일>' 옵션을 사용해야 합니다." "$LINENO" "add"
-      fi
-      if [[ -n "$name_arg" && -n "$rule_file_arg" ]]; then
-        die "'add rule' ([${agent}]) 명령어에서는 '--name' 옵션과 '--rule-file' 옵션을 함께 사용할 수 없습니다. 둘 중 하나만 지정해 주세요." "$LINENO" "add"
-      fi
-      if [[ -z "$name_arg" && -z "$rule_file_arg" ]]; then
-        die "참조할 규칙 대상('--name <카테고리/이름>' 또는 '--rule-file <파일경로>')을 지정해야 합니다." "$LINENO" "add"
-      fi
-
-      local abs_src_file=""
-      local rule_name=""
-
-      if [[ -n "$rule_file_arg" ]]; then
-        [[ -f "$rule_file_arg" ]] || die "지정된 외부 규칙 파일이 존재하지 않습니다: ${rule_file_arg}" "$LINENO" "add"
-        [[ "$rule_file_arg" == *.md || "$rule_file_arg" == *.MD ]] || die "규칙 파일은 마크다운(.md) 파일이어야 합니다: ${rule_file_arg}" "$LINENO" "add"
-        abs_src_file="$(resolve_abs_path "$rule_file_arg" "resolve")"
-        rule_name="$(normalize_rule_name "$(basename "$abs_src_file")")"
+        src_dir_input="$rule_dir_arg"
       else
-        local resolved_input="$name_arg"
-        if [[ ! -f "$resolved_input" && "$resolved_input" == */* && "$resolved_input" != /* ]]; then
-          local src_cat_raw="${resolved_input%%/*}"
-          local src_cat_phys
-          src_cat_phys="$(resolve_existing_category_dir_name "$agent_home" "rule" "$src_cat_raw")"
-          local src_rule
-          src_rule="$(normalize_rule_name "${resolved_input#*/}")"
-          local candidate_file="${agent_home}/rules/${src_cat_phys}/${rules_subpath}/${src_rule}.md"
-          if [[ -f "$candidate_file" ]]; then
-            resolved_input="$candidate_file"
-          fi
-        fi
-
-        [[ -f "$resolved_input" ]] || die "참조할 원본 규칙 파일이 존재하지 않습니다: ${name_arg}" "$LINENO" "add"
-        abs_src_file="$(resolve_abs_path "$resolved_input" "resolve")"
-        rule_name="$(normalize_rule_name "$(basename "$abs_src_file")")"
-      fi
-
-      validate_identifier "$rule_name" "name" "add"
-
-      local rules_parent="${agent_home}/rules/${phys_cat}/${rules_subpath}"
-      local link_path="${rules_parent}/${rule_name}.md"
-
-      mkdir -p "$rules_parent"
-      local abs_rules_parent
-      abs_rules_parent="$(resolve_abs_path "$rules_parent" "resolve")"
-      if [[ "${abs_rules_parent}/${rule_name}.md" == "$abs_src_file" ]]; then
-        die "원본 규칙과 동일한 카테고리('${category}')로 자기 자신을 심볼릭 링크할 수 없습니다: ${abs_src_file}" "$LINENO" "add"
-      fi
-
-      if [[ -e "$link_path" || -L "$link_path" ]]; then
-        if [[ "$force" != "true" ]]; then
-          die "해당 카테고리에 이미 동일한 이름의 규칙 파일이 존재합니다: ${link_path} (교체하려면 '--force' 옵션을 사용하세요)" "$LINENO" "add"
-        fi
-        rm -f "$link_path"
-      fi
-
-      ln -s "$abs_src_file" "$link_path"
-
-      # 원본 규칙과 동일한 위치에 연관 참조 디렉토리(<rule_name>/)가 존재하면 함께 심볼릭 링크 생성
-      local src_parent_dir
-      src_parent_dir="$(dirname "$abs_src_file")"
-      local src_ref_dir="${src_parent_dir}/${rule_name}"
-      local link_ref_dir="${rules_parent}/${rule_name}"
-      if [[ -d "$src_ref_dir" ]]; then
-        if [[ -e "$link_ref_dir" || -L "$link_ref_dir" ]]; then
-          if [[ "$force" == "true" ]]; then
-            if [[ -L "$link_ref_dir" ]]; then
-              rm -f "$link_ref_dir"
-            else
-              rm -rf "$link_ref_dir"
-            fi
-            ln -s "$src_ref_dir" "$link_ref_dir"
-          fi
+        if [[ -d "$name_arg" ]]; then
+          src_dir_input="$name_arg"
         else
-          ln -s "$src_ref_dir" "$link_ref_dir"
+          local src_cat_phys
+          src_cat_phys="$(to_physical_category_dir_name "$agent" "rule" "$name_arg")"
+          src_dir_input="${asr_home}/${src_cat_phys}"
         fi
       fi
 
-      echo "🔗 [ADD:RULE] (${agent}) 규칙 심볼릭 링크가 추가되었습니다."
+      [[ -d "$src_dir_input" ]] || die "복사할 원본 규칙 디렉토리가 존재하지 않습니다: ${src_dir_input}" "$LINENO" "add"
+
+      local found_rule_file=""
+      if [[ -f "${src_dir_input}/AGENTS.md" ]]; then
+        found_rule_file="AGENTS.md"
+      elif [[ -f "${src_dir_input}/AGENTS.MD" ]]; then
+        found_rule_file="AGENTS.MD"
+      elif [[ -f "${src_dir_input}/CLAUDE.md" ]]; then
+        found_rule_file="CLAUDE.md"
+      elif [[ -f "${src_dir_input}/CLAUDE.MD" ]]; then
+        found_rule_file="CLAUDE.MD"
+      else
+        die "지정된 규칙 디렉토리에 'AGENTS.md' 또는 'CLAUDE.md' 파일이 존재하지 않습니다: ${src_dir_input}" "$LINENO" "add"
+      fi
+
+      local abs_src_dir
+      abs_src_dir="$(resolve_abs_path "$src_dir_input" "resolve")"
+      local abs_dest_dir=""
+      if [[ -d "$dest_rule_dir" ]]; then
+        abs_dest_dir="$(resolve_abs_path "$dest_rule_dir" "resolve")"
+      else
+        mkdir -p "$asr_home"
+        abs_dest_dir="$(resolve_abs_path "$asr_home" "resolve")/${phys_cat}"
+      fi
+
+      if [[ "$abs_dest_dir" == "$abs_src_dir" ]]; then
+        die "원본 규칙과 동일한 카테고리('${category}')로 자기 자신을 복사할 수 없습니다: ${abs_src_dir}" "$LINENO" "add"
+      fi
+
+      if [[ -d "$dest_rule_dir" && "$force" == "true" ]]; then
+        clear_dir_keep_git "$dest_rule_dir"
+      fi
+
+      copy_dir_independent "$abs_src_dir" "$dest_rule_dir" "add"
+
+      local normalized_notice=""
+      if [[ ! -f "${dest_rule_dir}/${target_rule_filename}" && -f "${dest_rule_dir}/${found_rule_file}" ]]; then
+        mv "${dest_rule_dir}/${found_rule_file}" "${dest_rule_dir}/${target_rule_filename}"
+        normalized_notice=" (규칙 파일명 정규화: ${found_rule_file} -> ${target_rule_filename})"
+      fi
+
+      echo "📋 [ADD:RULE] (${agent}) 규칙 디렉토리가 독립 저장공간으로 복사되었습니다. (.git 제외)${normalized_notice}"
       echo "   - 에이전트 : ${agent}"
       echo "   - 카테고리 : ${category} (${phys_cat})"
-      echo "   - 규칙 이름: ${rule_name}"
-      echo "   - 링크 경로: ${link_path}"
-      echo "   - 원본 경로: ${abs_src_file}"
-      if [[ -L "$link_ref_dir" ]]; then
-        echo "   - 참조 링크: ${link_ref_dir} -> ${src_ref_dir}"
-      fi
+      echo "   - 대상 경로: ${dest_rule_dir}"
+      echo "   - 규칙 파일: ${dest_rule_file}"
+      echo "   - 원본 경로: ${abs_src_dir}"
     fi
   fi
 }
 
 ##
-# 지정된 디렉토리 하위에(재귀적으로) 실제 파일(또는 파일 심볼릭 링크)이 최소 1개 이상 존재하는지 확인합니다.
-# - 하위 파일/폴더가 전혀 없는 빈 디렉토리이거나
-# - 비어 있는 하위 디렉토리만 존재하는 경우 1(false)을 반환합니다.
+# 지정된 디렉토리 하위에(재귀적으로) '.git'을 제외한 실제 파일이 최소 1개 이상 존재하는지 확인합니다.
 #
 # @param $1 {string} 검사할 디렉토리 경로
 # @param $2 {number} 재귀 탐색 깊이 (내부 루프 방지용, 기본값: 0)
 #
-# @return 0 (하위에 파일 존재), 1 (비어 있거나 빈 디렉토리만 존재)
+# @return 0 (하위에 파일 존재), 1 (비어 있거나 빈 디렉토리/.git만 존재)
 ##
 dir_has_any_file() {
   local dir_path="$1"
@@ -2046,7 +1901,7 @@ dir_has_any_file() {
   for item in "${dir_path}"/* "${dir_path}"/.[!.]* "${dir_path}"/..?*; do
     [[ -e "$item" || -L "$item" ]] || continue
     bname="$(basename "$item")"
-    [[ "$bname" != "." && "$bname" != ".." ]] || continue
+    [[ "$bname" != "." && "$bname" != ".." && "$bname" != ".git" ]] || continue
     if [[ -d "$item" ]]; then
       if dir_has_any_file "$item" "$((depth + 1))"; then
         return 0
@@ -2061,7 +1916,7 @@ dir_has_any_file() {
 
 ##
 # 디렉토리 내부의 파일 및 하위 폴더들을 tree 선 기호(├──, └──, │) 스타일로 재귀 출력합니다.
-# 단, 비어 있는 디렉토리이거나 빈 디렉토리만 포함하는 하위 디렉토리는 출력에서 제외합니다.
+# '.git' 디렉토리 및 비어 있는 하위 디렉토리는 출력에서 제외합니다.
 #
 # @param $1 {string} 탐색할 디렉토리 경로
 # @param $2 {string} 현재 줄 앞에 붙일 들여쓰기 접두사
@@ -2075,9 +1930,11 @@ render_dir_tree() {
   [[ -d "$dir_path" ]] || return 0
 
   local -a entries=()
-  local item
+  local item bname
   for item in "${dir_path}"/*; do
     [[ -e "$item" || -L "$item" ]] || continue
+    bname="$(basename "$item")"
+    [[ "$bname" != ".git" ]] || continue
     if [[ -d "$item" ]]; then
       dir_has_any_file "$item" || continue
     fi
@@ -2088,7 +1945,7 @@ render_dir_tree() {
   (( count > 0 )) || return 0
 
   local idx=0
-  local branch next_prefix bname link_target
+  local branch next_prefix link_target
   for item in "${entries[@]}"; do
     ((idx++)) || true
     bname="$(basename "$item")"
@@ -2119,34 +1976,26 @@ render_dir_tree() {
 }
 
 ##
-# 에이전트와 대상 종류(skill | rule)에 따른 태그와 들여쓰기 공백을 반환합니다.
+# 대상 종류(skill | rule)에 따른 태그와 들여쓰기 공백을 반환합니다.
 #
-# @param $1 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
-# @param $2 {string} 대상 종류 (skill | rule)
+# @param $1 {string} 대상 종류 (skill | rule)
 #
 # @return "태그" "들여쓰기공백" (탭으로 구분)
 ##
-get_agent_kind_tag_and_indent() {
-  local agent="$1"
-  local kind="$2"
-
-  local kind_emoji=""
-  if [[ "$kind" == "skill" ]]; then
-    kind_emoji="🚀"
-  else
-    kind_emoji="📜"
-  fi
+get_kind_tag_and_indent() {
+  local kind="$1"
+  local kind_emoji="🚀"
+  [[ "$kind" == "rule" ]] && kind_emoji="📜"
 
   local tag="[${kind_emoji}] "
   local indent="     " # 5칸 (1 + 2 + 1 + 1 = 5)
-
   printf "%s\t%s\n" "$tag" "$indent"
 }
 
 ##
-# 단일 스킬 카테고리의 트리 구조를 출력합니다.
+# 단일 스킬 저장공간 카테고리(${asr_home}/<prefix>-skill-<cat>)의 트리 구조를 출력합니다.
 #
-# @param $1 {string} 에이전트 루트 경로 (agent_home)
+# @param $1 {string} 최상위 루트 경로 (asr_home)
 # @param $2 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
 # @param $3 {string} 논리 카테고리 이름
 # @param $4 {string} 콤마로 구분된 스킬 이름 필터 (선택)
@@ -2154,18 +2003,16 @@ get_agent_kind_tag_and_indent() {
 # @return 0
 ##
 print_skill_category_tree() {
-  local agent_home="$1"
+  local asr_home="$1"
   local agent="$2"
   local logical_cat="$3"
   local filter_names_csv="${4:-}"
 
-  local skills_subpath
+  local skills_subpath phys_cat cat_root skills_dir
   skills_subpath="$(get_skills_subpath "$agent")"
-
-  local phys_cat
-  phys_cat="$(resolve_existing_category_dir_name "$agent_home" "skill" "$logical_cat")"
-  local cat_root="${agent_home}/skills/${phys_cat}"
-  local skills_dir="${cat_root}/${skills_subpath}"
+  phys_cat="$(to_physical_category_dir_name "$agent" "skill" "$logical_cat")"
+  cat_root="${asr_home}/${phys_cat}"
+  skills_dir="${cat_root}/${skills_subpath}"
 
   if [[ ! -d "$cat_root" ]]; then
     die "조회할 스킬 카테고리가 존재하지 않습니다: ${cat_root}" "$LINENO" "list"
@@ -2184,7 +2031,7 @@ print_skill_category_tree() {
         dir_has_any_file "$target_skill" || continue
       fi
       skill_entries+=("$target_skill")
-    done < <(split_csv_unique "$filter_names_csv" "name" "list" "")
+    done < <(split_csv_unique "$filter_names_csv" "name" "list" "" "$agent")
   elif [[ -d "$skills_dir" ]]; then
     local entry
     for entry in "${skills_dir}"/*; do
@@ -2200,12 +2047,11 @@ print_skill_category_tree() {
   (( count > 0 )) || return 0
 
   local tag_info tag base_indent
-  tag_info="$(get_agent_kind_tag_and_indent "$agent" "skill")"
+  tag_info="$(get_kind_tag_and_indent "skill")"
   tag="${tag_info%%$'\t'*}"
   base_indent="${tag_info#*$'\t'}"
 
-  local rel_path="./${agent}/skills/${phys_cat}"
-  printf "%s%s\n" "$tag" "$rel_path"
+  printf "%s./%s\n" "$tag" "$phys_cat"
 
   local idx=0
   local entry sname branch child_prefix link_target
@@ -2239,151 +2085,52 @@ print_skill_category_tree() {
 }
 
 ##
-# 단일 규칙 카테고리의 트리 구조를 출력합니다.
-# - antigravity / claude: 규칙 파일(<rule-name>.md)과 실제 파일이 존재하는 연관 참조 디렉토리(<rule-name>/)를 함께 출력
-# - codex               : 규칙 디렉토리(<rule-name>/AGENTS.md 및 실제 파일이 존재하는 하위 참조 폴더)를 트리 출력
+# 단일 규칙 저장공간 카테고리(${asr_home}/<prefix>-rule-<cat>)의 트리 구조를 출력합니다.
 #
-# @param $1 {string} 에이전트 루트 경로 (agent_home)
+# @param $1 {string} 최상위 루트 경로 (asr_home)
 # @param $2 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
 # @param $3 {string} 논리 카테고리 이름
-# @param $4 {string} 콤마로 구분된 규칙 이름 필터 (선택)
 #
 # @return 0
 ##
 print_rule_category_tree() {
-  local agent_home="$1"
+  local asr_home="$1"
   local agent="$2"
   local logical_cat="$3"
-  local filter_names_csv="${4:-}"
 
-  local rules_subpath
-  rules_subpath="$(get_rules_subpath "$agent")"
-
-  local phys_cat
-  phys_cat="$(resolve_existing_category_dir_name "$agent_home" "rule" "$logical_cat")"
-  local cat_root="${agent_home}/rules/${phys_cat}"
-  local rules_dir="$cat_root"
-  [[ -n "$rules_subpath" ]] && rules_dir="${cat_root}/${rules_subpath}"
+  local phys_cat cat_root
+  phys_cat="$(to_physical_category_dir_name "$agent" "rule" "$logical_cat")"
+  cat_root="${asr_home}/${phys_cat}"
 
   if [[ ! -d "$cat_root" ]]; then
     die "조회할 규칙 카테고리가 존재하지 않습니다: ${cat_root}" "$LINENO" "list"
   fi
 
-  local -a display_entries=()
-  if [[ "$agent" == "codex" ]]; then
-    if [[ -n "$filter_names_csv" ]]; then
-      local rname target_rule_dir
-      while IFS= read -r rname; do
-        [[ -n "$rname" ]] || continue
-        target_rule_dir="${rules_dir}/${rname}"
-        if [[ ! -e "$target_rule_dir" && ! -L "$target_rule_dir" ]]; then
-          die "카테고리 '${logical_cat}' (${phys_cat})에 '${rname}' 규칙이 존재하지 않습니다: ${target_rule_dir}" "$LINENO" "list"
-        fi
-        if [[ -d "$target_rule_dir" ]]; then
-          dir_has_any_file "$target_rule_dir" || continue
-        fi
-        display_entries+=("$target_rule_dir")
-      done < <(split_csv_unique "$filter_names_csv" "name" "list" "rule-name")
-    elif [[ -d "$rules_dir" ]]; then
-      local entry
-      for entry in "${rules_dir}"/*; do
-        [[ -d "$entry" || -L "$entry" ]] || continue
-        if [[ -d "$entry" ]]; then
-          dir_has_any_file "$entry" || continue
-        fi
-        display_entries+=("$entry")
-      done
-    fi
-  else
-    if [[ -n "$filter_names_csv" ]]; then
-      local rname target_rule target_ref_dir
-      while IFS= read -r rname; do
-        [[ -n "$rname" ]] || continue
-        target_rule="${rules_dir}/${rname}.md"
-        target_ref_dir="${rules_dir}/${rname}"
-        if [[ ! -e "$target_rule" && ! -L "$target_rule" ]]; then
-          die "카테고리 '${logical_cat}' (${phys_cat})에 '${rname}' 규칙이 존재하지 않습니다: ${target_rule}" "$LINENO" "list"
-        fi
-        display_entries+=("$target_rule")
-        if [[ -d "$target_ref_dir" || -L "$target_ref_dir" ]] && dir_has_any_file "$target_ref_dir"; then
-          display_entries+=("$target_ref_dir")
-        fi
-      done < <(split_csv_unique "$filter_names_csv" "name" "list" "rule-name")
-    elif [[ -d "$rules_dir" ]]; then
-      local entry bname rname target_ref_dir
-      for entry in "${rules_dir}"/*; do
-        [[ -e "$entry" || -L "$entry" ]] || continue
-        bname="$(basename "$entry")"
-        [[ "$bname" == *.md || "$bname" == *.MD ]] || continue
-        display_entries+=("$entry")
-        rname="$(normalize_rule_name "$bname")"
-        target_ref_dir="${rules_dir}/${rname}"
-        if [[ -d "$target_ref_dir" || -L "$target_ref_dir" ]] && dir_has_any_file "$target_ref_dir"; then
-          display_entries+=("$target_ref_dir")
-        fi
-      done
-    fi
-  fi
-
-  local count="${#display_entries[@]}"
-  (( count > 0 )) || return 0
+  dir_has_any_file "$cat_root" || return 0
 
   local tag_info tag base_indent
-  tag_info="$(get_agent_kind_tag_and_indent "$agent" "rule")"
+  tag_info="$(get_kind_tag_and_indent "rule")"
   tag="${tag_info%%$'\t'*}"
   base_indent="${tag_info#*$'\t'}"
 
-  local rel_path="./${agent}/rules/${phys_cat}"
-  printf "%s%s\n" "$tag" "$rel_path"
-
-  local idx=0
-  local entry rfile branch child_prefix link_target
-  for entry in "${display_entries[@]}"; do
-    ((idx++)) || true
-    rfile="$(basename "$entry")"
-
-    if (( idx == count )); then
-      branch="└── "
-      child_prefix="    "
-    else
-      branch="├── "
-      child_prefix="│   "
-    fi
-
-    if [[ -L "$entry" ]]; then
-      link_target="$(readlink "$entry" || true)"
-      if [[ -d "$entry" ]]; then
-        printf "%s%s%s/ -> %s\n" "$base_indent" "$branch" "$rfile" "$link_target"
-        render_dir_tree "$entry" "${base_indent}${child_prefix}"
-      elif [[ -e "$entry" ]]; then
-        printf "%s%s%s -> %s\n" "$base_indent" "$branch" "$rfile" "$link_target"
-      else
-        printf "%s%s%s -> %s (대상 없음)\n" "$base_indent" "$branch" "$rfile" "$link_target"
-      fi
-    elif [[ -d "$entry" ]]; then
-      printf "%s%s%s/\n" "$base_indent" "$branch" "$rfile"
-      render_dir_tree "$entry" "${base_indent}${child_prefix}"
-    else
-      printf "%s%s%s\n" "$base_indent" "$branch" "$rfile"
-    fi
-  done
+  printf "%s./%s\n" "$tag" "$phys_cat"
+  render_dir_tree "$cat_root" "$base_indent"
 }
 
 ##
-# 지정된 종류(skill 또는 rule)의 전체 또는 필터링된 트리 목록을 출력합니다.
-# 비어 있는 디렉토리이거나 빈 디렉토리만 존재하는 카테고리는 출력에서 제외합니다.
+# 지정된 에이전트와 종류(skill 또는 rule)의 전체 또는 필터링된 트리 목록을 출력합니다.
 #
 # @param $1 {string} 종류 (skill | rule)
-# @param $2 {string} 에이전트 루트 경로 (agent_home)
+# @param $2 {string} 최상위 루트 경로 (asr_home)
 # @param $3 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
-# @param $4 {string} 카테고리 필터 (콤마 구분 가능, 빈 문자열이면 전체 카테고리)
-# @param $5 {string} 이름 필터 (콤마 구분 가능, 빈 문자열이면 전체 항목)
+# @param $4 {string} 카테고리 필터 (콤마 구분 가능, 빈 문자열이면 전체)
+# @param $5 {string} 스킬 이름 필터 (skill 전용, 콤마 구분 가능)
 #
 # @return 0
 ##
 print_list_by_kind() {
   local kind="$1"
-  local agent_home="$2"
+  local asr_home="$2"
   local agent="$3"
   local category_csv="${4:-}"
   local name_csv="${5:-}"
@@ -2396,34 +2143,31 @@ print_list_by_kind() {
     local cat_item
     while IFS= read -r cat_item; do
       [[ -n "$cat_item" ]] && req_categories+=("$cat_item")
-    done < <(split_csv_unique "$category_csv" "category" "list" "$cat_norm_mode")
+    done < <(split_csv_unique "$category_csv" "category" "list" "$cat_norm_mode" "$agent")
 
     for cat_item in "${req_categories[@]}"; do
       if [[ "$kind" == "skill" ]]; then
-        print_skill_category_tree "$agent_home" "$agent" "$cat_item" "$name_csv"
+        print_skill_category_tree "$asr_home" "$agent" "$cat_item" "$name_csv"
       else
-        print_rule_category_tree "$agent_home" "$agent" "$cat_item" "$name_csv"
+        print_rule_category_tree "$asr_home" "$agent" "$cat_item"
       fi
     done
     return 0
   fi
 
-  local kind_root=""
-  if [[ "$kind" == "skill" ]]; then
-    kind_root="${agent_home}/skills"
-  else
-    kind_root="${agent_home}/rules"
-  fi
+  [[ -d "$asr_home" ]] || return 0
 
-  dir_has_any_file "$kind_root" || return 0
+  local prefix
+  prefix="$(get_agent_prefix "$agent")"
 
   local -a categories=()
-  local cat_dir bname
-  for cat_dir in "${kind_root}"/*; do
+  local cat_dir bname logical_cat
+  for cat_dir in "${asr_home}/${prefix}-${kind}-"*; do
     [[ -d "$cat_dir" ]] || continue
     dir_has_any_file "$cat_dir" || continue
     bname="$(basename "$cat_dir")"
-    categories+=("$bname")
+    logical_cat="$(normalize_category_name "$agent" "$kind" "$bname")"
+    categories+=("$logical_cat")
   done
 
   (( ${#categories[@]} > 0 )) || return 0
@@ -2431,9 +2175,9 @@ print_list_by_kind() {
   local cat
   for cat in "${categories[@]}"; do
     if [[ "$kind" == "skill" ]]; then
-      print_skill_category_tree "$agent_home" "$agent" "$cat" ""
+      print_skill_category_tree "$asr_home" "$agent" "$cat" ""
     else
-      print_rule_category_tree "$agent_home" "$agent" "$cat" ""
+      print_rule_category_tree "$asr_home" "$agent" "$cat"
     fi
   done
 }
@@ -2445,7 +2189,7 @@ print_list_by_kind() {
 # @param $2 {string} 최상위 루트 경로 (asr_home)
 # @param $3 {string} 대상 (all | skill | rule)
 # @param $4 {string} 카테고리 필터 (선택)
-# @param $5 {string} 이름 필터 (선택)
+# @param $5 {string} 이름 필터 (skill 전용, 선택)
 #
 # @return 0
 ##
@@ -2456,25 +2200,43 @@ print_list_for_single_agent() {
   local category="$4"
   local name="$5"
 
-  local agent_home="${asr_home}/${agent}"
-
   if [[ "$target" == "skill" ]]; then
-    print_list_by_kind "skill" "$agent_home" "$agent" "$category" "$name"
+    print_list_by_kind "skill" "$asr_home" "$agent" "$category" "$name"
   elif [[ "$target" == "rule" ]]; then
-    print_list_by_kind "rule" "$agent_home" "$agent" "$category" "$name"
+    print_list_by_kind "rule" "$asr_home" "$agent" "$category" ""
   else
-    # skill -> rule 순서로 출력
-    print_list_by_kind "skill" "$agent_home" "$agent" "" ""
-    print_list_by_kind "rule" "$agent_home" "$agent" "" ""
+    print_list_by_kind "skill" "$asr_home" "$agent" "" ""
+    print_list_by_kind "rule" "$asr_home" "$agent" "" ""
   fi
 }
 
 ##
-# 등록된 스킬(Skill) 및 규칙(Rule) 목록을 tree 스타일로 조회합니다.
-# - '--agent'가 지정되지 않은 경우: 존재하는 모든 에이전트(antigravity, claude, codex)의 정보를 출력합니다.
-# - '--agent'가 지정된 경우: 해당 에이전트의 정보만 출력합니다.
+# 특정 에이전트에 속하는 skill 또는 rule 디렉토리가 1개 이상 존재하는지 확인합니다.
 #
-# @param $1 {string} 상위에서 전달된 에이전트 이름 (선택, 빈 값이면 전체 에이전트 조회)
+# @param $1 {string} 최상위 루트 경로 (asr_home)
+# @param $2 {string} 정규화된 에이전트 이름 (antigravity | claude | codex)
+#
+# @return 0 (존재함), 1 (없음)
+##
+agent_has_any_repo() {
+  local asr_home="$1"
+  local agent="$2"
+  [[ -d "$asr_home" ]] || return 1
+
+  local prefix
+  prefix="$(get_agent_prefix "$agent")"
+
+  local dir
+  for dir in "${asr_home}/${prefix}-skill-"* "${asr_home}/${prefix}-rule-"*; do
+    [[ -d "$dir" ]] && return 0
+  done
+  return 1
+}
+
+##
+# 등록된 스킬(Skill) 및 독립 규칙(Rule) 목록을 tree 스타일로 조회합니다.
+#
+# @param $1 {string} 상위에서 전달된 에이전트 이름 (빈 값이면 전체 에이전트 조회)
 # @param ${@:2} {array} list 서브커맨드 인자 목록
 #
 # @return 0 (성공 시)
@@ -2549,6 +2311,9 @@ cmd_list() {
     esac
   done
 
+  if [[ "$target" == "rule" && -n "$name" ]]; then
+    die "'list rule' 명령어에서는 '--name' 옵션을 사용할 수 없습니다. '--category <카테고리[,카테고리2,...]>'만 지정해 주세요." "$LINENO" "list"
+  fi
   if [[ -n "$name" && -z "$category" ]]; then
     die "'--name' 옵션을 사용할 때는 '--category' 옵션을 함께 지정해야 합니다." "$LINENO" "list"
   fi
@@ -2564,7 +2329,7 @@ cmd_list() {
     local c_line
     while IFS= read -r c_line; do
       [[ -n "$c_line" ]] && parsed_cats+=("$c_line")
-    done < <(split_csv_unique "$category" "category" "list" "$cat_norm_mode")
+    done < <(split_csv_unique "$category" "category" "list" "$cat_norm_mode" "${agent:-antigravity}")
 
     if (( ${#parsed_cats[@]} > 1 )) && [[ -n "$name" ]]; then
       die "'--category'에 여러 카테고리를 지정한 경우 '--name' 옵션을 함께 사용할 수 없습니다." "$LINENO" "list"
@@ -2584,11 +2349,11 @@ cmd_list() {
     return 0
   fi
 
-  # 2) '--agent'가 생략된 경우: 존재하는 모든 에이전트(antigravity, claude, codex) 조회
+  # 2) '--agent'가 생략된 경우: 존재하는 모든 에이전트 접두사(agy-, claude-, codex-)의 skill/rule 조회
   local -a existing_agents=()
   local ag
   for ag in "${SUPPORTED_AGENTS[@]}"; do
-    if [[ -d "${asr_home}/${ag}" ]]; then
+    if agent_has_any_repo "$asr_home" "$ag"; then
       existing_agents+=("$ag")
     fi
   done
@@ -2598,19 +2363,15 @@ cmd_list() {
     return 0
   fi
 
-  # '--category' 필터가 지정된 경우: 존재하는 에이전트 중 해당 카테고리를 보유한 에이전트에 대해 출력
+  # '--category' 필터가 지정된 경우: 해당 카테고리를 보유한 에이전트만 출력
   if [[ -n "$category" ]]; then
     local matched_any="false"
     local req_cat phys_cat cat_root
     for ag in "${existing_agents[@]}"; do
       local -a ag_matched_cats=()
       for req_cat in "${parsed_cats[@]}"; do
-        phys_cat="$(resolve_existing_category_dir_name "${asr_home}/${ag}" "$target" "$req_cat")"
-        if [[ "$target" == "skill" ]]; then
-          cat_root="${asr_home}/${ag}/skills/${phys_cat}"
-        else
-          cat_root="${asr_home}/${ag}/rules/${phys_cat}"
-        fi
+        phys_cat="$(to_physical_category_dir_name "$ag" "$target" "$req_cat")"
+        cat_root="${asr_home}/${phys_cat}"
         if [[ -d "$cat_root" ]]; then
           ag_matched_cats+=("$req_cat")
         fi
@@ -2687,7 +2448,6 @@ ensure_vim_installed() {
 
 ##
 # 대상 파일 경로가 심볼릭 링크인 경우 실제 원본 파일의 절대 경로(Canonical Path)를 반환합니다.
-# 심볼릭 링크 편집 시 링크가 해제되거나 깨지는 현상을 방지합니다.
 #
 # @param $1 {string} 파일 또는 디렉토리 경로
 #
@@ -2709,34 +2469,33 @@ resolve_canonical_path() {
 }
 
 ##
-# 에이전트 내의 모든 스킬 카테고리를 탐색하여 대상 스킬(폴더명 또는 SKILL.md name 속성)에 해당하는 SKILL.md 경로를 반환합니다.
-# 하나의 에이전트 내에서는 스킬 이름이 고유하므로 카테고리 지정 없이 검색이 가능합니다.
+# 에이전트의 모든 스킬 저장공간(<prefix>-skill-*/.agents/skills/*)을 탐색하여
+# 대상 스킬(폴더명 또는 SKILL.md name 속성)에 해당하는 SKILL.md 경로를 반환합니다.
 #
-# @param $1 {string} 에이전트 루트 디렉토리 (agent_home)
+# @param $1 {string} 최상위 루트 경로 (asr_home)
 # @param $2 {string} 정규화된 에이전트 이름 (agent)
 # @param $3 {string} 대상 스킬 식별자 (target_name)
 #
 # @return 찾은 SKILL.md 파일 경로 출력 (못 찾을 시 1 반환)
 ##
 find_skill_file_in_agent() {
-  local agent_home="$1"
+  local asr_home="$1"
   local agent="$2"
   local target_name="$3"
 
-  # 직접 유효한 파일 경로가 전달된 경우
   if [[ -f "$target_name" ]]; then
     printf "%s\n" "$target_name"
     return 0
   fi
 
-  local skills_root="${agent_home}/skills"
-  [[ -d "$skills_root" ]] || return 1
+  [[ -d "$asr_home" ]] || return 1
 
-  local skills_subpath
+  local prefix skills_subpath
+  prefix="$(get_agent_prefix "$agent")"
   skills_subpath="$(get_skills_subpath "$agent")"
 
   local cat_dir entry skill_dir skill_md fm_name
-  for cat_dir in "${skills_root}"/*; do
+  for cat_dir in "${asr_home}/${prefix}-skill-"*; do
     [[ -d "$cat_dir" && -d "${cat_dir}/${skills_subpath}" ]] || continue
 
     # 1) 스킬 디렉토리명 일치
@@ -2762,18 +2521,7 @@ find_skill_file_in_agent() {
       fi
 
       if [[ -n "$skill_md" ]]; then
-        fm_name="$(awk '
-          NR == 1 && $0 == "---" { in_fm = 1; next }
-          in_fm && $0 == "---" { exit }
-          in_fm && $0 ~ /^[[:space:]]*name:[[:space:]]*/ {
-            sub(/^[[:space:]]*name:[[:space:]]*/, "", $0)
-            sub(/[[:space:]]*$/, "", $0)
-            gsub(/^["'\''"]|["'\''"]$/, "", $0)
-            print $0
-            exit
-          }
-        ' "$skill_md" 2>/dev/null || true)"
-
+        fm_name="$(extract_skill_frontmatter_name "$skill_md")"
         if [[ -n "$fm_name" && "$fm_name" == "$target_name" ]]; then
           printf "%s\n" "$skill_md"
           return 0
@@ -2786,68 +2534,49 @@ find_skill_file_in_agent() {
 }
 
 ##
-# 에이전트 내의 모든 규칙 카테고리를 탐색하여 대상 규칙에 해당하는 마크다운 파일 경로를 반환합니다.
+# 에이전트의 규칙 저장공간(<prefix>-rule-<category>/{AGENTS.md|CLAUDE.md})에서 대상 규칙 파일 경로를 반환합니다.
 #
-# @param $1 {string} 에이전트 루트 디렉토리 (agent_home)
+# @param $1 {string} 최상위 루트 경로 (asr_home)
 # @param $2 {string} 정규화된 에이전트 이름 (agent)
-# @param $3 {string} 대상 규칙 식별자 (target_name)
+# @param $3 {string} 대상 규칙 카테고리명 또는 직접 파일 경로 (target_ref)
 #
 # @return 찾은 규칙 파일 경로 출력 (못 찾을 시 1 반환)
 ##
 find_rule_file_in_agent() {
-  local agent_home="$1"
+  local asr_home="$1"
   local agent="$2"
-  local target_name="$3"
+  local target_ref="$3"
 
-  # 직접 유효한 파일 경로가 전달된 경우
-  if [[ -f "$target_name" ]]; then
-    printf "%s\n" "$target_name"
+  if [[ -f "$target_ref" ]]; then
+    printf "%s\n" "$target_ref"
     return 0
   fi
 
-  local rule_clean
-  rule_clean="$(normalize_rule_name "$target_name")"
+  local logical_cat phys_cat rule_dir rule_filename
+  logical_cat="$(normalize_category_name "$agent" "rule" "$target_ref")"
+  phys_cat="$(to_physical_category_dir_name "$agent" "rule" "$logical_cat")"
+  rule_dir="${asr_home}/${phys_cat}"
+  rule_filename="$(get_rule_filename "$agent")"
 
-  local rules_root="${agent_home}/rules"
-  [[ -d "$rules_root" ]] || return 1
+  if [[ -f "${rule_dir}/${rule_filename}" ]]; then
+    printf "%s\n" "${rule_dir}/${rule_filename}"
+    return 0
+  fi
 
-  local cat_dir rule_file
-  if [[ "$agent" == "codex" ]]; then
-    for cat_dir in "${rules_root}"/*; do
-      [[ -d "$cat_dir" ]] || continue
-      rule_file="${cat_dir}/${rule_clean}/AGENTS.md"
-      if [[ -f "$rule_file" ]]; then
-        printf "%s\n" "$rule_file"
-        return 0
-      elif [[ -f "${cat_dir}/${rule_clean}/AGENTS.MD" ]]; then
-        printf "%s\n" "${cat_dir}/${rule_clean}/AGENTS.MD"
-        return 0
-      fi
-    done
-  else
-    local rules_subpath
-    rules_subpath="$(get_rules_subpath "$agent")"
-    for cat_dir in "${rules_root}"/*; do
-      [[ -d "$cat_dir" && -d "${cat_dir}/${rules_subpath}" ]] || continue
-      rule_file="${cat_dir}/${rules_subpath}/${rule_clean}.md"
-      if [[ -f "$rule_file" ]]; then
-        printf "%s\n" "$rule_file"
-        return 0
-      elif [[ -f "${cat_dir}/${rules_subpath}/${rule_clean}.MD" ]]; then
-        printf "%s\n" "${cat_dir}/${rules_subpath}/${rule_clean}.MD"
-        return 0
-      fi
-    done
+  # 대소문자 변형 파일 호환 탐색
+  local upper_name="${rule_filename%.md}.MD"
+  if [[ -f "${rule_dir}/${upper_name}" ]]; then
+    printf "%s\n" "${rule_dir}/${upper_name}"
+    return 0
   fi
 
   return 1
 }
 
 ##
-# 지정된 카테고리의 스킬(SKILL.md) 또는 규칙(<NAME>.md / AGENTS.md) 파일을 'vim'으로 편집합니다.
-# '--file <스킬명|규칙명>' 옵션을 통해 카테고리 지정 없이 대상을 직접 지정할 수 있습니다.
+# 지정된 스킬(SKILL.md) 또는 독립 규칙(AGENTS.md / CLAUDE.md) 파일을 'vim'으로 편집합니다.
 #
-# @param $1 {string} 상위에서 전달된 에이전트 이름 (선택, 빈 값이면 기본값 antigravity 적용)
+# @param $1 {string} 상위에서 전달된 에이전트 이름 (빈 값이면 옵션 파싱 시 필수 검증)
 # @param ${@:2} {array} edit 서브커맨드 인자 목록
 #
 # @return 0 (성공 시)
@@ -2933,37 +2662,31 @@ cmd_edit() {
   agent="$(normalize_agent_name "$agent" "edit")"
   [[ -n "$target" ]] || die "편집할 대상('skill' 또는 'rule')을 지정해야 합니다." "$LINENO" "edit"
 
+  if [[ "$target" == "rule" && -n "$name" ]]; then
+    die "'edit rule' 명령어에서는 '--name' 옵션을 사용하지 않습니다. '--category <카테고리>'(또는 '--file <카테고리|경로>')만 지정해 주세요." "$LINENO" "edit"
+  fi
   if [[ -n "$file" && ( -n "$category" || -n "$name" ) ]]; then
     die "'edit' 명령어에서는 '--file' 옵션과 '--category'/'--name' 옵션을 함께 사용할 수 없습니다. 둘 중 하나만 지정해 주세요." "$LINENO" "edit"
   fi
 
-  local agent_home
-  agent_home="$(resolve_agent_home "$cli_home" "$agent" "edit")"
+  local asr_home
+  asr_home="$(resolve_asr_home "$cli_home" "edit")"
 
   local target_file=""
 
-  # 1. '--file' 옵션이 지정된 경우 (카테고리 지정 없이 직접 탐색)
-  if [[ -n "$file" ]]; then
-    if [[ "$target" == "skill" ]]; then
-      target_file="$(find_skill_file_in_agent "$agent_home" "$agent" "$file" || true)"
+  if [[ "$target" == "skill" ]]; then
+    if [[ -n "$file" ]]; then
+      target_file="$(find_skill_file_in_agent "$asr_home" "$agent" "$file" || true)"
       [[ -n "$target_file" ]] || die "[${agent}] 스킬 파일(SKILL.md)을 찾을 수 없습니다: '${file}'" "$LINENO" "edit"
-    elif [[ "$target" == "rule" ]]; then
-      target_file="$(find_rule_file_in_agent "$agent_home" "$agent" "$file" || true)"
-      [[ -n "$target_file" ]] || die "[${agent}] 규칙 파일을 찾을 수 없습니다: '${file}'" "$LINENO" "edit"
-    fi
-  # 2. 기존 방식: '--category'와 '--name'으로 지정된 경우
-  elif [[ -n "$category" && -n "$name" ]]; then
-    category="$(normalize_category_name "$target" "$category")"
-    validate_identifier "$category" "category" "edit"
-    validate_identifier "$name" "name" "edit"
+    elif [[ -n "$category" && -n "$name" ]]; then
+      category="$(normalize_category_name "$agent" "skill" "$category")"
+      validate_identifier "$category" "category" "edit"
+      validate_identifier "$name" "name" "edit"
 
-    local phys_cat
-    phys_cat="$(resolve_existing_category_dir_name "$agent_home" "$target" "$category")"
-
-    if [[ "$target" == "skill" ]]; then
-      local skills_subpath
+      local phys_cat skills_subpath skill_dir
+      phys_cat="$(to_physical_category_dir_name "$agent" "skill" "$category")"
       skills_subpath="$(get_skills_subpath "$agent")"
-      local skill_dir="${agent_home}/skills/${phys_cat}/${skills_subpath}/${name}"
+      skill_dir="${asr_home}/${phys_cat}/${skills_subpath}/${name}"
       if [[ -f "${skill_dir}/SKILL.md" ]]; then
         target_file="${skill_dir}/SKILL.md"
       elif [[ -f "${skill_dir}/SKILL.MD" ]]; then
@@ -2971,35 +2694,26 @@ cmd_edit() {
       else
         die "편집할 스킬 파일이 존재하지 않습니다: ${skill_dir}/SKILL.md" "$LINENO" "edit"
       fi
-    elif [[ "$target" == "rule" ]]; then
-      local rule_name
-      rule_name="$(normalize_rule_name "$name")"
-      validate_identifier "$rule_name" "name" "edit"
-
-      if [[ "$agent" == "codex" ]]; then
-        local rule_dir="${agent_home}/rules/${phys_cat}/${rule_name}"
-        if [[ -f "${rule_dir}/AGENTS.md" ]]; then
-          target_file="${rule_dir}/AGENTS.md"
-        elif [[ -f "${rule_dir}/AGENTS.MD" ]]; then
-          target_file="${rule_dir}/AGENTS.MD"
-        else
-          die "편집할 Codex 규칙 파일이 존재하지 않습니다: ${rule_dir}/AGENTS.md" "$LINENO" "edit"
-        fi
-      else
-        local rules_subpath
-        rules_subpath="$(get_rules_subpath "$agent")"
-        local rules_dir="${agent_home}/rules/${phys_cat}/${rules_subpath}"
-        if [[ -f "${rules_dir}/${rule_name}.md" ]]; then
-          target_file="${rules_dir}/${rule_name}.md"
-        elif [[ -f "${rules_dir}/${rule_name}.MD" ]]; then
-          target_file="${rules_dir}/${rule_name}.MD"
-        else
-          die "편집할 규칙 파일이 존재하지 않습니다: ${rules_dir}/${rule_name}.md" "$LINENO" "edit"
-        fi
-      fi
+    else
+      die "편집할 스킬 대상을 지정해 주세요. ('--file <스킬명>' 또는 '--category <카테고리> --name <이름>')" "$LINENO" "edit"
     fi
-  else
-    die "편집할 대상을 지정해 주세요. ('--file <스킬명|규칙명>' 또는 '--category <카테고리> --name <이름>')" "$LINENO" "edit"
+  elif [[ "$target" == "rule" ]]; then
+    if [[ -n "$file" ]]; then
+      target_file="$(find_rule_file_in_agent "$asr_home" "$agent" "$file" || true)"
+      [[ -n "$target_file" ]] || die "[${agent}] 규칙 파일을 찾을 수 없습니다: '${file}'" "$LINENO" "edit"
+    elif [[ -n "$category" ]]; then
+      category="$(normalize_category_name "$agent" "rule" "$category")"
+      validate_identifier "$category" "category" "edit"
+      target_file="$(find_rule_file_in_agent "$asr_home" "$agent" "$category" || true)"
+      if [[ -z "$target_file" ]]; then
+        local phys_cat rule_filename
+        phys_cat="$(to_physical_category_dir_name "$agent" "rule" "$category")"
+        rule_filename="$(get_rule_filename "$agent")"
+        die "편집할 규칙 파일이 존재하지 않습니다: ${asr_home}/${phys_cat}/${rule_filename}" "$LINENO" "edit"
+      fi
+    else
+      die "편집할 규칙 카테고리를 지정해 주세요. ('--category <카테고리>' 또는 '--file <카테고리|파일경로>')" "$LINENO" "edit"
+    fi
   fi
 
   target_file="$(resolve_canonical_path "$target_file")"
@@ -3009,9 +2723,6 @@ cmd_edit() {
 
 ##
 # 메인 엔트리포인트 함수
-# - 'asr-cli <command> ...'
-# - 'asr-cli --agent <agent> <command> ...'
-# - 'asr-cli --agent <agent>' (단독 실행 시 특정 에이전트의 skill/rule 목록 조회)
 #
 # @param $@ {array} 전체 커맨드라인 인자
 #
@@ -3065,7 +2776,6 @@ main() {
     esac
   done
 
-  # 'asr-cli --agent <agent>' 형태로 서브커맨드 없이 실행된 경우 해당 에이전트의 list 조회 수행
   if [[ -z "$subcmd" ]]; then
     if [[ -n "$global_agent" ]]; then
       cmd_list "$global_agent" "${pre_args[@]}" "$@"
