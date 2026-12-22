@@ -20,7 +20,12 @@ INSTALL_PACKAGES=
 # ==============================================================================
 # 3. CLI Tools (<category>/<canonical-name>, 콤마 구분)
 # ==============================================================================
-TOOLS=utils/scriptctl, docker/setup-compose-service, docker/setup-docker-compose, docker/dknetcli, docker/dkcontls, docker/dockmon
+TOOLS=\
+  docker/setup-compose-service, \
+  docker/setup-docker-compose, \
+  docker/dknetcli, \
+  docker/dkcontls, \
+  docker/dockmon
 
 # ==============================================================================
 # 4. Installers (env/installers/ 식별자 또는 <category>/<tool>, 콤마 구분)

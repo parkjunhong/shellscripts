@@ -20,7 +20,10 @@ INSTALL_PACKAGES=
 # ==============================================================================
 # 3. CLI Tools (<category>/<canonical-name>, 콤마 구분)
 # ==============================================================================
-TOOLS=security/authelia-crypto-hash, security/ssl-del, security/ssl-inst
+TOOLS=\
+  security/authelia-crypto-hash, \
+  security/ssl-del, \
+  security/ssl-inst
 
 # ==============================================================================
 # 4. Installers (env/installers/ 식별자 또는 <category>/<tool>, 콤마 구분)
