@@ -1,0 +1,28 @@
+# ==============================================================================
+# External Release Tool Manifest (sciectl)
+# ==============================================================================
+TOOL_NAME=ssh-clip-bridge
+TITLE=원격 SSH CLI/TUI 도구용 공용 Write-Only SSH 클립보드 브릿지 데몬 (Go)
+DESCRIPTION=OSC 52에 의존하지 않고 SSH RemoteForward(127.0.0.1:24891)를 통해 CLIPBOARD와 PRIMARY를 동시 동기화하는 공용 Write-Only SSH 클립보드 브릿지 데몬
+HOMEPAGE=https://github.com/parkjunhong/ssh-clip-bridge
+DOCS_URL=https://github.com/parkjunhong/ssh-clip-bridge#readme
+DEPENDS=
+
+PROVIDER=github-release
+REPO=parkjunhong/ssh-clip-bridge
+RELEASE_TAG=latest
+INCLUDE_PRERELEASE=false
+
+ASSET_FORMAT=archive
+ARCHIVE_TYPE=tar.gz
+ASSET_PATTERN={tool}-{os}-{arch}.tar.gz
+CHECKSUM_ASSET=SHA256SUMS
+CHECKSUM_ALGO=sha256
+
+BINARY_PATH=ssh-clip-bridge
+COMPLETION_PATH=ssh-clip-bridge.completion
+MAN_DIR=man
+POST_INSTALL_PATH=ssh-clip-bridge.post-install
+
+VERSION_CMD={bin} --version
+VERSION_REGEX=v?([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)

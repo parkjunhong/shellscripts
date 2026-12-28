@@ -10,6 +10,7 @@
 
 | 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
 | :--- | :--- | :--- | :---: | :---: |
+| **ssh-clip-bridge** | [`ssh-clip-bridge/`](ssh-clip-bridge/ssh-clip-bridge.release) | OSC 52에 의존하지 않고 SSH RemoteForward(`127.0.0.1:24891`)로 CLIPBOARD와 PRIMARY를 동시 동기화하는 Go 기반 Write-Only SSH 클립보드 브릿지 데몬 (외부 저장소 릴리스 연동) | ✅ 지원 | [외부 저장소](https://github.com/parkjunhong/ssh-clip-bridge#readme) |
 | **ssh-proxy** | [`ssh-proxy/`](ssh-proxy/ssh-proxy) | 바스천(Jump) 프록시 경유 SSH 접속 및 목적지 서비스 별칭 관리 | ✅ 지원 | [상세보기](ssh-proxy/README.md) |
 | **sshctl** | [`sshctl/`](sshctl/sshctl) | OpenSSH 접속 자격증명 암호화 관리, 표현식 검색 및 대화형 연결 | ✅ 지원 | [상세보기](sshctl/README.md) |
 | **add-vlan-routes** | [`add-vlan-routes/`](add-vlan-routes/add-vlan-routes) | Linux 및 macOS 환경에서 물리 인터페이스 자동 감지 기반 영구 VLAN 정적 라우팅 제어 | ✅ 지원 | [상세보기](add-vlan-routes/README.md) |
@@ -57,6 +58,7 @@ sciectl install --tool net/mtr-netstat-conns --target local
 sciectl install --tool net/nicctl --target local
 sciectl install --tool net/ps-port --target local
 sciectl install --tool net/scp-dir --target local
+sciectl install --tool net/ssh-clip-bridge --target local
 sciectl install --tool net/ssh-proxy --target local
 sciectl install --tool net/sshctl --target local
 
@@ -68,6 +70,7 @@ sciectl install --tool net/mtr-netstat-conns --target global
 sciectl install --tool net/nicctl --target global
 sciectl install --tool net/ps-port --target global
 sciectl install --tool net/scp-dir --target global
+sciectl install --tool net/ssh-clip-bridge --target global
 sciectl install --tool net/ssh-proxy --target global
 sciectl install --tool net/sshctl --target global
 ```
