@@ -74,16 +74,11 @@
 `sciectl`이 설치되어 있지 않은 신규 환경에서는 아래 명령으로 `sciectl`(및 Bash 자동완성, `man` 페이지)을 먼저 시스템에 등록합니다.
 
 ```bash
-download_dir="/tmp/sciectl-init"
-mkdir -p "${download_dir}"
+# 사용자 로컬 설치 (~/.local/bin/sciectl + completion + man1/man5)
+curl -fsSL https://raw.githubusercontent.com/parkjunhong/sciectl/main/scripts/install-sciectl.sh | bash
 
-# 1) sciectl 다운로드 및 실행 권한 부여
-curl -sfLo "${download_dir}/sciectl" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/sciectl
-chmod +x "${download_dir}/sciectl"
-
-# 2) sciectl 자체 명령으로 본체, Bash 자동완성, man 페이지(man1, man5) 일괄 설치 및 임시 디렉토리 정리
-"${download_dir}/sciectl" install --tool env/sciectl --yes --force --no-update
-rm -rf "${download_dir}"
+# 시스템 전역 설치 (/usr/local/bin/sciectl)
+curl -fsSL https://raw.githubusercontent.com/parkjunhong/sciectl/main/scripts/install-sciectl.sh | bash -s -- --target global
 ```
 
 ### 2. 도구 설치
