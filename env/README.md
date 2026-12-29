@@ -2,7 +2,7 @@
 
 리눅스 서버(Ubuntu 24+, Rocky Linux 9+, RHEL 9+, CentOS Stream 9+) 및 macOS(MacBook, MacBook Pro - Homebrew 기반)의 초기 운영/개발 환경 구축, 패키지 설치, Sudoers 권한 구성(Linux), 커스텀 CLI 도구 배포, 그리고 SSH 공개키 등록을 패키지 매니저(`dnf`, `apt`, `brew`) 방식으로 일괄 제어하는 카테고리입니다.
 
-핵심 CLI 도구인 [**`sciectl`**](sciectl/README.md)(Script, Command, Installer & Environment Controller)과 선언형 카탈로그 매니페스트(`catalogs/*.catalog`), 소프트웨어 인스톨러(`installers/*.sh`), 사후 구성 명령어(`commands/*.sh`), SSH 공개키(`keys/*.pub`)로 구성되어 있습니다. OS별로 카탈로그를 분리하지 않고 단일 카탈로그 체계로 동작하며, 엔진이 대상 OS(Linux vs macOS)를 자동 판별하여 필요한 컴포넌트만 지능적으로 선택 설치/제외합니다.
+핵심 CLI/TUI 도구인 [**`sciectl`**](https://github.com/parkjunhong/sciectl#readme)(Script, Command, Installer & Environment Controller)과 선언형 카탈로그 매니페스트(`catalogs/*.catalog`), 소프트웨어 인스톨러(`installers/*.sh`), 사후 구성 명령어(`commands/*.sh`), SSH 공개키(`keys/*.pub`)로 구성되어 있습니다. OS별로 카탈로그를 분리하지 않고 단일 카탈로그 체계로 동작하며, 엔진이 대상 OS(Linux vs macOS)를 자동 판별하여 필요한 컴포넌트만 지능적으로 선택 설치/제외합니다.
 
 ---
 
@@ -10,7 +10,7 @@
 
 | 도구명 | Canonical 경로 | 주요 기능 및 특징 | Bash 자동완성 | 개별 문서 |
 | :--- | :--- | :--- | :---: | :---: |
-| **sciectl** | [`sciectl/`](sciectl/sciectl) | 카탈로그(`@catalog`) 상속·병합, 트랜잭션 요약(`--dry-run`), OS 패키지·인스톨러·커스텀 도구·Sudoers·SSH키 일괄 프로비저닝 CLI | ✅ 지원 | [상세보기](sciectl/README.md) |
+| **sciectl** | [`sciectl/`](sciectl/sciectl.release) | 목적별 환경 카탈로그(`@catalog`) 상속·병합, 8단계 트랜잭션 파이프라인, 4탭 Interactive TUI 기반 Go 정적 바이너리 통합 프로비저닝 도구 (외부 저장소 릴리스 연동) | ✅ 지원 | [외부 저장소](https://github.com/parkjunhong/sciectl#readme) |
 
 ---
 
@@ -39,14 +39,7 @@
 env/
 ├── README.md                                               # 환경 프로비저닝 카테고리 종합 안내 (본 문서)
 ├── sciectl/
-│   ├── man/
-│   │   ├── man1/
-│   │   │   └── sciectl.1                                   # sciectl CLI 매뉴얼 페이지 (섹션 1)
-│   │   └── man5/
-│   │       └── sciectl-catalog.5                           # sciectl 카탈로그 포맷 매뉴얼 페이지 (섹션 5)
-│   ├── sciectl                                             # 통합 환경 및 패키지 프로비저닝 CLI 도구
-│   ├── sciectl.completion                                  # Bash 자동완성 스크립트 (Long Option 전용)
-│   └── README.md                                           # sciectl 상세 사용 설명서
+│   └── sciectl.release                                     # 외부 GitHub Releases(Go 버전) 연동 매니페스트 (sciectl)
 ├── catalogs/
 │   ├── catalogs.ini                                        # 카탈로그 마스터 인덱스
 │   ├── default-server.catalog                              # 기본 서버 환경 매니페스트
@@ -78,9 +71,9 @@ env/
 
 ### 0. 시스템 요구사항 (Prerequisites)
 
-- **Linux**: Ubuntu 24.04+, Rocky Linux 9+, RHEL 9+, CentOS Stream 9+ (`python3` 3.8+, `bash`, `curl` 기본 제공)
+- **실행 바이너리**: `sciectl`은 Go 기반 무의존 단일 정적 바이너리(`CGO_ENABLED=0`)로 제공되며 별도의 Python 런타임이나 동적 라이브러리가 필요하지 않습니다 (`linux/amd64`, `linux/arm64`, `darwin/arm64`, `darwin/amd64` 지원).
+- **Linux**: Ubuntu 24.04+, Rocky Linux 9+, RHEL 9+, CentOS Stream 9+, Arch Linux (`bash`, `curl` 기본 제공)
 - **macOS**: macOS 13+ (Ventura, Sonoma, Sequoia 등)
-  - **Python 런타임**: `python3` 3.8 이상 필수 (표준 라이브러리만 사용하며 외부 패키지 설치 불필요)
   - **패키지 관리자**: [Homebrew](https://brew.sh) 설치 필수 (`brew`)
   - **Bash 자동완성 (선택)**: `brew install bash-completion@2`
   - **셸 환경 제약**: 환경 설정은 `$HOME/.bash_profile`에 단독 적용됩니다 (`$HOME/.bashrc` 연동 체이닝 없음).
@@ -89,25 +82,20 @@ env/
 
 ### 1. 신규 환경에서 원격 다운로드 및 초기 등록 절차
 
-저장소 전체를 Clone하지 않은 신규 서버 환경에서는 아래 코드 스니펫을 복사하여 한 번에 실행하면 `sciectl`(및 Bash 자동완성, `man` 페이지)이 시스템에 자동으로 등록됩니다.
+저장소 전체를 Clone하지 않은 신규 서버 환경에서는 아래 1줄 부트스트랩 명령을 실행하면 현재 OS/아키텍처에 맞는 Go 정적 바이너리 `sciectl`(및 Bash 자동완성, `man1`/`man5` 매뉴얼)이 `SHA256SUMS` 무결성 검증을 거쳐 자동으로 등록됩니다.
 
 ```bash
-download_dir="/tmp/sciectl-init"
-mkdir -p "${download_dir}"
+# 사용자 로컬 설치 (~/.local/bin/sciectl + completion + man1/man5)
+curl -fsSL https://raw.githubusercontent.com/parkjunhong/sciectl/main/scripts/install-sciectl.sh | bash
 
-# 1) sciectl 다운로드 및 실행 권한 부여
-curl -sfLo "${download_dir}/sciectl" https://raw.githubusercontent.com/parkjunhong/shellscripts/refs/heads/main/env/sciectl/sciectl
-chmod +x "${download_dir}/sciectl"
-
-# 2) sciectl 자체 명령으로 본체, Bash 자동완성, man 페이지(man1, man5) 일괄 설치 및 임시 디렉토리 정리
-"${download_dir}/sciectl" install --tool env/sciectl --yes --force --no-update
-rm -rf "${download_dir}"
+# 시스템 전역 설치 (/usr/local/bin/sciectl)
+curl -fsSL https://raw.githubusercontent.com/parkjunhong/sciectl/main/scripts/install-sciectl.sh | bash -s -- --target global
 ```
 
 설치가 완료된 이후에는 아래와 같이 `sciectl` 명령어를 이용하여 목적별 카탈로그 또는 개별 도구를 설치할 수 있습니다.
 
 ```bash
-# 대화형 카탈로그 선택 및 설치
+# 4탭 통합 TUI 대시보드 실행
 sciectl
 
 # 또는 특정 카탈로그 지정 일괄 설치
@@ -116,15 +104,14 @@ sciectl install --catalog default-server,docker
 
 ---
 
-### 2. 로컬 저장소(`shellscripts`) Clone 환경에서의 설치
+### 2. 로컬 저장소(`shellscripts`) Clone 환경에서의 실행
 
-저장소가 이미 로컬에 Clone되어 있는 경우, `utils/scriptctl` 유틸리티를 사용하여 개인 실행 경로(`~/.local/bin`) 또는 시스템 전역 경로(`/usr/local/bin`)에 간편하게 설치할 수 있습니다. 설치 시 연관된 Bash 자동완성 규칙이 시스템 표준 경로(Linux: `/usr/share/bash-completion/completions/`, macOS: `$(brew --prefix)/etc/bash_completion.d` 또는 `~/.bash_completion.d`)에 자동으로 등록됩니다.
+저장소가 이미 로컬에 Clone되어 있는 경우, `--local --repo-dir` 옵션을 지정하여 로컬 카탈로그·도구 레지스트리를 기준으로 조회 및 설치를 수행할 수 있습니다.
 
 ```bash
-# 개인 환경 설치 (~/.local/bin, 사용자 자동완성 등록)
-../utils/scriptctl/scriptctl install --script ./sciectl/sciectl --target local
+# 로컬 레지스트리 기준 전체 카탈로그·컴포넌트 조회
+sciectl list --type all --local --repo-dir /path/to/shellscripts
 
-# 시스템 전역 설치 (/usr/local/bin, /usr/share/bash-completion/completions/ 등록)
-# ※ 주의: scriptctl 자체의 권한 상승 차단을 위해 명령어 앞에 sudo를 붙이지 않습니다.
-../utils/scriptctl/scriptctl install --script ./sciectl/sciectl --target global
+# 로컬 레지스트리 기준 특정 카탈로그 Dry-Run 미리보기
+sciectl install --catalog default-server --local --repo-dir /path/to/shellscripts --dry-run
 ```
